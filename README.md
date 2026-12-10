@@ -57,10 +57,10 @@ Version **0.2.4** adds quota-pool failover settings, separate Argon tracking,
 confirmed account removal, a paged two-column overview, and login isolation
 fixes. Existing quota policies remain unchanged until you save pool settings.
 
-The manager runs as your normal user; it does not require root or a system
-service. Python 3.10+ must be installed. A virtual environment keeps the package
-separate from system Python, but you do not need to activate one manually when
-using `pipx`.
+Install and run the manager as the same user who runs `agy`; it does not require
+root or a system service. Choose one installation method below. Both `pipx` and
+`uv` keep the manager separate from system Python without manual activation.
+The default data directory is `~/.agy-cli-manager`.
 
 ### Recommended: user installation with pipx
 
@@ -78,15 +78,27 @@ agy-cli-manager --help
 agy-cli-manager dashboard
 ```
 
-`pipx` manages a private Python environment and exposes the command on your user
-`PATH`. No environment activation is needed. Run the manager as the same user who
-runs `agy`; its default data directory is `~/.agy-cli-manager`.
-
 To replace an existing pipx installation with this release:
 
 ```bash
 pipx install --force https://github.com/zcop/agy-cli-manager/releases/download/v0.2.4/agy_cli_manager-0.2.4-py3-none-any.whl
 ```
+
+### Alternative: user installation with uv
+
+With [uv](https://docs.astral.sh/uv/getting-started/installation/) installed,
+run the following to install the same release wheel. This requests Python 3.12;
+uv uses a matching interpreter if available or downloads one if needed.
+
+```bash
+uv tool install --python 3.12 https://github.com/zcop/agy-cli-manager/releases/download/v0.2.4/agy_cli_manager-0.2.4-py3-none-any.whl
+uv tool update-shell
+```
+
+Open a new terminal and run `agy-cli-manager --help` to verify the installation.
+To upgrade, rerun the install command with the wheel URL from the desired
+[GitHub release](https://github.com/zcop/agy-cli-manager/releases). The URL
+pins a specific release; `uv tool upgrade` won't discover a newer wheel URL.
 
 ### Alternative: explicit virtual environment
 
