@@ -43,6 +43,10 @@ def evaluate(meta, policy, now=None):
     fresh = refreshed is not None and 0 <= (now - refreshed).total_seconds() <= policy["max_age_seconds"]
     states = {}
     pools = meta.get("quota_pools") or {}
+    # Absence is account-specific, not proof of a global model retirement.
+    missing = [name for name in policy["pools"] if name not in pools] if (
+        fresh and policy["configured"] and isinstance(pools, dict) and pools
+    ) else []
     for name in policy["pools"]:
         limits = pools.get(name) if isinstance(pools, dict) else None
         statuses = []
@@ -61,7 +65,7 @@ def evaluate(meta, policy, now=None):
                         "available" if statuses and all(s == "available" for s in statuses) else "unknown")
     enabled = policy["enabled"] and bool(states)
     any_rule = policy["match"] == "any"
-    return {"pools": states, "fresh": fresh,
+    return {"pools": states, "fresh": fresh, "missing_pools": missing,
             "triggered": enabled and (any(s == "exhausted" for s in states.values()) if any_rule
                                       else all(s == "exhausted" for s in states.values())),
             "replacement_usable": enabled and (all(s == "available" for s in states.values()) if any_rule

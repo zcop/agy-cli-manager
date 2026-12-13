@@ -1351,6 +1351,8 @@ def _quota_policy_dashboard(stdscr, paths) -> None:
     # Work on a local draft. Only S writes manager policy.
     policy = get_quota_policy(paths)
     snapshot = get_status_snapshot(paths)
+    active = snapshot["accounts"].get(snapshot["active"], {})
+    missing = active.get("quota_evaluation", {}).get("missing_pools", [])
     names = sorted(set(policy["pools"]) | {
         name for meta in snapshot["accounts"].values() for name in meta.get("quota_pools", {})
     })
@@ -1368,7 +1370,8 @@ def _quota_policy_dashboard(stdscr, paths) -> None:
         start = max(0, selected - page + 1)
         for index, name in enumerate(names[start:start + page], start):
             prefix = ">" if index == selected else " "
-            _safe_addstr(stdscr, 5 + index - start, 0, f"{prefix} [{'x' if name in checked else ' '}] {name}")
+            note = " (not reported by active account)" if name in missing else ""
+            _safe_addstr(stdscr, 5 + index - start, 0, f"{prefix} [{'x' if name in checked else ' '}] {name}{note}")
         if not names:
             _safe_addstr(stdscr, 5, 0, "No discovered pools. Use V, then U to refresh an account first.")
         _safe_addstr(stdscr, height - 1, 0, message)
@@ -1409,6 +1412,8 @@ def _quota_policy_dashboard(stdscr, paths) -> None:
 
 def _quota_pool_lines(payload: dict, now: datetime) -> list[str]:
     lines = []
+    for name in payload.get("evaluation", {}).get("missing_pools", []):
+        lines.append(f"Warning: selected pool not reported by this account: {name}. Review quota policy.")
     for pool, limits in payload.get("pools", {}).items():
         lines.append(pool)
         for limit in limits:
@@ -1746,6 +1751,9 @@ def _dashboard(stdscr, paths) -> int:
 
         if accounts:
             pool_count = len(selected_meta.get("quota_pools", {}))
+            missing = selected_meta.get("quota_evaluation", {}).get("missing_pools", [])
+            if missing:
+                overview_rows.insert(0, ("Missing [F]", ", ".join(missing), _severity_attr("warn", bold=True)))
             if pool_count:
                 old_labels = {"Usage", "Gemini", "Other", "Gemini 5h", "Gemini Week", "Other 5h", "Other Week"}
                 overview_rows = [row for row in overview_rows if row[0] not in old_labels]

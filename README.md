@@ -214,8 +214,13 @@ Checking one pool targets that pool. ANY switches when at least one checked
 pool is exhausted, and requires every checked pool to be available on the
 replacement. ALL switches only when every checked pool is exhausted, and
 requires at least one checked pool available on the replacement. A pool is
-exhausted when any reported limit is at or below the threshold. Weekly-only
-Argon is evaluated on its weekly limit, independently of ordinary Gemini.
+exhausted when any current, known limit is at or below the threshold.
+
+If a fresh result omits a selected pool (for example, Gemini 4 Argon), the
+dashboard and `quota-pools` warn for that account. JSON reports the names in
+`evaluation.missing_pools`. A missing pool stays unknown, not exhausted.
+Use `F` to review the selection and uncheck obsolete pools before saving.
+The manager never removes a selection automatically.
 
 `B` on the main screen toggles the saved quota policy; on first use it opens
 settings. Quota failover also requires switch mode Auto (`W`). Authentication
@@ -237,7 +242,7 @@ CLI and Python integrations can configure the same policy:
 
 ```bash
 agy-cli-manager quota-policy --enabled on --match any \
-  --pool "Gemini Models" --pool "Gemini 4 Argon" --threshold 10 --max-age-seconds 1800 --json
+  --pool "Gemini Models" --pool "Claude and GPT models" --threshold 10 --max-age-seconds 1800 --json
 agy-cli-manager ensure-active --json
 agy-cli-manager quota-policy --enabled off --json
 ```

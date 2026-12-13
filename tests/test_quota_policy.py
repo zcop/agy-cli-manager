@@ -44,6 +44,30 @@ class QuotaPolicyTests(unittest.TestCase):
         self.assertFalse(evaluate(meta, {**self.policy, 'match': 'all'}, self.now)['triggered'])
         self.assertFalse(evaluate(meta, self.policy, self.now)['replacement_usable'])
 
+    def test_missing_selected_pool_warning_is_fresh_and_account_specific(self):
+        paths = self.setup_manager()
+        self.set_quotas(paths, {'a': (99, 99), 'b': (99, 99)})
+        state = m.load_state(paths)
+        del state['accounts']['a']['quota_pools']['Argon']
+        m.save_state(paths, state)
+        before = m.get_quota_policy(paths)
+        payload = m.get_account_quota_pools(paths, 'a')
+        self.assertEqual(payload['evaluation']['missing_pools'], ['Argon'])
+        self.assertEqual(payload['evaluation']['pools']['Argon'], 'unknown')
+        self.assertIn('not reported by this account: Argon', cli._quota_pool_lines(payload, self.now)[0])
+        for name in ('b', 'c'):
+            self.assertEqual(m.get_account_quota_pools(paths, name)['evaluation']['missing_pools'], [])
+        screen = mock.Mock()
+        screen.getmaxyx.return_value = (24, 100)
+        screen.getch.return_value = 27
+        with mock.patch.object(cli, '_color_attr', return_value=0):
+            cli._quota_policy_dashboard(screen, paths)
+        painted = '\n'.join(call.args[2] for call in screen.addstr.call_args_list)
+        self.assertIn('[x] Argon (not reported by active account)', painted)
+        self.assertEqual(m.get_quota_policy(paths), before)
+        later = self.now + timedelta(hours=1)
+        self.assertEqual(evaluate(state['accounts']['a'], before, later)['missing_pools'], [])
+
     def test_stale_future_and_expired_data_are_not_available_or_exhausted(self):
         for age in (timedelta(hours=1), timedelta(seconds=-1)):
             meta = self.meta(0, 0)
