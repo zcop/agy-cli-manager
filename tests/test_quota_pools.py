@@ -1,4 +1,5 @@
 """Dynamic pool discovery is separate from the fixed family routing model."""
+import json
 import subprocess
 import tempfile
 import unittest
@@ -20,6 +21,25 @@ Gemini 4 Argon\tGemini 4 Argon Weekly Limit\t100%\t2026-11-27T06:29:08Z
 
 
 class QuotaPoolTests(unittest.TestCase):
+    def test_missing_resets_are_visible_but_not_failover_evidence(self):
+        pool = "Claude and GPT models"
+        buckets = [{"name": "Weekly", "remaining_fraction": 1},
+                   {"name": "Five Hour", "remaining_fraction": 0},
+                   {"name": "Missing fraction"}, {"name": "Bad", "remaining_fraction": True}]
+        structured = json.dumps({"command": {"data": {"groups": [{"name": pool, "buckets": buckets}]}}})
+        legacy = f"{pool}\tWeekly\t100%\t\n{pool}\tFive Hour\t0%\t\n"
+        pools = m._parse_usage_pools(structured)
+        self.assertEqual(pools, m._parse_usage_pools(legacy))
+        self.assertEqual([row["remaining_percent"] for row in pools[pool]], [100, 0])
+        now = datetime.now(timezone.utc)
+        lines = _quota_pool_lines({"pools": pools}, now)
+        self.assertEqual(lines.count("    Reset unknown"), 2)
+        result = m.evaluate_quota_policy({"quota_pools": pools, "quota_pools_refreshed_at": now.isoformat()},
+                                         {"pools": [pool]}, now)
+        self.assertEqual(result["pools"][pool], "unknown")
+        self.assertFalse(result["triggered"])
+        self.assertFalse(result["replacement_usable"])
+
     def test_utc_suffix_is_normalized_before_python_iso_parser(self):
         # Simulate Python 3.10 even when tests run on newer interpreters.
         native_datetime = m.datetime
@@ -97,6 +117,14 @@ class QuotaPoolTests(unittest.TestCase):
                  mock.patch.object(m.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=USAGE)) as run:
                 payload = m.refresh_account_quota_pools(paths, "b")
             kwargs = run.call_args.kwargs
+            self.assertEqual(run.call_args.args[0], ["/fake/agy", "-p", "/usage"])
+            with mock.patch.object(m, "resolve_agy_binary", return_value="/fake/agy"), \
+                 mock.patch.object(m.subprocess, "run", side_effect=[
+                     mock.Mock(returncode=0, stdout="1.5.30\n"), mock.Mock(returncode=1)]) as run:
+                with self.assertRaises(ValueError):
+                    m.refresh_account_quota_pools(paths, "b")
+                self.assertEqual(run.call_args.args[0], ["/fake/agy", "usage", "--json"])
+                self.assertEqual(run.call_count, 2)
             self.assertEqual(kwargs["env"]["HOME"], str(m.account_dir(paths, "b")))
             self.assertEqual(kwargs["env"]["DBUS_SESSION_BUS_ADDRESS"],
                              "unix:path=/tmp/agy-cli-manager-isolated-no-keyring")

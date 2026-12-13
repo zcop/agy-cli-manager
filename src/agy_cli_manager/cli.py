@@ -1412,9 +1412,11 @@ def _quota_pool_lines(payload: dict, now: datetime) -> list[str]:
     for pool, limits in payload.get("pools", {}).items():
         lines.append(pool)
         for limit in limits:
+            lines.append(f"  {limit['label']}: {limit['remaining_percent']:g}% remaining")
             reset = _parse_iso_timestamp(limit.get("reset_at"))
             if reset is None:
-                countdown = "unknown"
+                lines.append("    Reset unknown")
+                continue
             else:
                 seconds = max(0, int((reset - now).total_seconds()))
                 days, seconds = divmod(seconds, 86400)
@@ -1423,7 +1425,6 @@ def _quota_pool_lines(payload: dict, now: datetime) -> list[str]:
                 countdown = f"{days}d {hours}h {minutes}m" if days else f"{hours}h {minutes}m"
                 if reset <= now:
                     countdown = "due; refresh needed"
-            lines.append(f"  {limit['label']}: {limit['remaining_percent']:g}% remaining")
             lines.append(f"    Reset in {countdown} | {limit['reset_at']}")
     return lines or ["No cached pools. Press U to fetch agy /usage."]
 
@@ -1757,8 +1758,9 @@ def _dashboard(stdscr, paths) -> int:
                         refreshed = _parse_iso_timestamp(selected_meta.get('quota_pools_refreshed_at'))
                         max_age = snapshot['quota_policy']['max_age_seconds']
                         stale = (refreshed is None or not 0 <= (now_dt - refreshed).total_seconds() <= max_age
-                                 or reset is None or reset <= now_dt)
-                        values.append(f"{window} {limit['remaining_percent']:g}%{' (stale)' if stale else ''}")
+                                 or (reset is not None and reset <= now_dt))
+                        note = " (stale)" if stale else " (reset ?)" if reset is None else ""
+                        values.append(f"{window} {limit['remaining_percent']:g}%{note}")
                     overview_rows.append((pool, " | ".join(values), _severity_attr("info")))
             overview_rows.append(("Pools [V]", f"{pool_count} cached | V view all, U inside to refresh", _severity_attr("info")))
         overview_rows.append(("Quota B/F", _quota_policy_summary(snapshot["quota_policy"]), _severity_attr("info")))

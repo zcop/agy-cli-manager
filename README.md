@@ -175,10 +175,10 @@ countdowns. Use Up/Down or Page Up/Page Down to scroll, `U` to fetch fresh data,
 and Esc to return. Opening the view and redrawing countdowns use cached data
 only; they do not launch `agy` or make network requests.
 
-With `agy` 1.5.13, the live output includes Gemini Models (five-hour and weekly),
-Claude and GPT models (five-hour and weekly), and Gemini 4 Argon (weekly only).
-Pool names and limits are discovered from `agy -p /usage`, so future pools are
-shown separately too. A missing five-hour limit is not treated as 100% available.
+Pool names and limits come from `agy usage --json` on version 1.5.22 or later
+and `agy -p /usage` on older versions. They can differ by account. If a limit
+has a percentage but no reset time, the view shows **Reset unknown**. That
+limit alone cannot trigger failover or prove that a standby is available.
 
 The same data is available from the CLI:
 

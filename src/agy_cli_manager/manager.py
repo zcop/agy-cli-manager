@@ -2208,24 +2208,44 @@ def get_account_identity(paths: ManagerPaths, name: str | None = None) -> tuple[
     return resolved_name, refresh_account_identity(paths, resolved_name)
 
 
-def _parse_usage_pools(output: str) -> dict:
-    """Read agy's tab-separated /usage output without guessing pool membership."""
-    pools: dict = {}
+def _usage_rows(output: str):
+    """Read structured quota buckets or legacy tab-separated limits."""
+    if output.lstrip().startswith("{"):
+        data = json.loads(output)
+        for key in ("command", "data", "groups"):
+            data = data.get(key) if isinstance(data, dict) else None
+        for group in data if isinstance(data, list) else []:
+            if not isinstance(group, dict) or not isinstance(group.get("buckets"), list):
+                continue
+            for bucket in group["buckets"]:
+                if not isinstance(bucket, dict):
+                    continue
+                fraction = bucket.get("remaining_fraction")
+                if type(fraction) not in (int, float) or not 0 <= fraction <= 1:
+                    continue
+                yield (group.get("name"), bucket.get("name") or bucket.get("window"),
+                       round(fraction * 100, 6), bucket.get("reset_time"))
+        return
     for line in output.splitlines():
-        fields = line.strip().split("\t")
+        fields = line.split("\t")  # An empty final column means no reset was supplied.
         if len(fields) != 4:
             continue
         pool, label, remaining, reset = (field.strip() for field in fields)
         if not pool or not label or not re.fullmatch(r"\d+(?:\.\d+)?%", remaining):
             continue
-        value = float(remaining[:-1])
-        if not 0 <= value <= 100:
+        yield pool, label, float(remaining[:-1]), reset
+
+
+def _parse_usage_pools(output: str) -> dict:
+    pools: dict = {}
+    for pool, label, value, reset in _usage_rows(output):
+        if not all(isinstance(s, str) and s.strip() for s in (pool, label)) or not 0 <= value <= 100:
+            continue
+        if reset is not None and not isinstance(reset, str):
             continue
         try:
-            reset_at = _normalize_timestamp(reset)
+            reset_at = _normalize_timestamp(reset or None)
         except (ValueError, OverflowError):
-            continue
-        if reset_at is None:
             continue
         pools.setdefault(pool, []).append({
             "label": label, "remaining_percent": value, "reset_at": reset_at,
@@ -2329,11 +2349,23 @@ def refresh_account_quota_pools(
         if sys.platform.startswith("linux"):
             env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/tmp/agy-cli-manager-isolated-no-keyring"
         try:
-            proc = subprocess.run(
-                [resolved_binary, "-p", "/usage"], cwd=source_home, env=env,
-                stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                timeout=timeout_seconds, check=False,
-            )
+            deadline = time.monotonic() + timeout_seconds
+
+            def run(*args):
+                return subprocess.run(
+                    [resolved_binary, *args], cwd=source_home, env=env,
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                    timeout=max(0, deadline - time.monotonic()), check=False,
+                )
+
+            # Older agy builds may interpret "usage" as a prompt. Probe only
+            # the local version, never repeat a live request on failure.
+            version = run("--version")
+            match = re.search(r"\bv?(\d+)\.(\d+)\.(\d+)\b", version.stdout) if version.returncode == 0 else None
+            if match and tuple(map(int, match.groups())) >= (1, 5, 22):
+                proc = run("usage", "--json")
+            else:
+                proc = run("-p", "/usage")
         except subprocess.TimeoutExpired as exc:
             raise ValueError(f"agy /usage timed out after {timeout_seconds} seconds.") from exc
         except OSError as exc:
