@@ -195,9 +195,13 @@ additive `quota_pools` and `quota_pools_refreshed_at` fields. Refresh failures k
 the previous cached values and timestamp. The view marks past reset times as
 due rather than assuming the quota has replenished.
 
-The main overview shows every cached pool for the selected account. `V` opens
-the full limits/reset view; `U` inside it explicitly refreshes pool data. `U` on
-the main screen retains the existing Cloud Code family refresh.
+Press `U` on the main screen or inside `V` to refresh the selected account.
+One quota response updates the account table (Gemini **5h/weekly**), the
+overview, the full pool view and failover. `refresh-usage` and `refresh-due`
+use the same data. If no `agy` binary is installed, these two commands can
+fall back to Cloud Code family data; that does not refresh dynamic pools.
+Native quota output does not include plan or credit metadata, so those
+optional fields are null.
 
 ### Configure quota failover
 

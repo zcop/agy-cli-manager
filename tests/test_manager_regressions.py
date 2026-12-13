@@ -211,7 +211,8 @@ class ManagerRegressionTests(unittest.TestCase):
                 return {"cloudaicompanionProject": "project-a"}
             return {"groups": []}
 
-        with mock.patch.object(m, "_cloudcode_request", side_effect=fake_cloudcode), \
+        with mock.patch.object(m, "resolve_agy_binary", side_effect=ValueError("not installed")), \
+             mock.patch.object(m, "_cloudcode_request", side_effect=fake_cloudcode), \
              mock.patch.object(m, "_best_effort_live_identity", return_value=None):
             result = m.refresh_account_usage(self.paths)
         self.assertEqual(result.account, "a")
@@ -344,7 +345,8 @@ class ManagerRegressionTests(unittest.TestCase):
                 return model_quota
             raise AssertionError(endpoint)
 
-        with mock.patch.object(m, "_cloudcode_request", side_effect=fake_cloudcode), \
+        with mock.patch.object(m, "resolve_agy_binary", side_effect=ValueError("not installed")), \
+             mock.patch.object(m, "_cloudcode_request", side_effect=fake_cloudcode), \
              mock.patch.object(m, "_best_effort_live_identity", return_value=None), \
              mock.patch.object(m, "ensure_active_account"):
             result = m.refresh_account_usage(self.paths, "a")
@@ -421,7 +423,8 @@ class ManagerRegressionTests(unittest.TestCase):
                 ]}]}
             raise ValueError("Cloud Code request failed with HTTP 500.")
 
-        with mock.patch.object(m, "_cloudcode_request", side_effect=fake_cloudcode), \
+        with mock.patch.object(m, "resolve_agy_binary", side_effect=ValueError("not installed")), \
+             mock.patch.object(m, "_cloudcode_request", side_effect=fake_cloudcode), \
              mock.patch.object(m, "_best_effort_live_identity", return_value=None), \
              mock.patch.object(m, "ensure_active_account"):
             result = m.refresh_account_usage(self.paths, "a")

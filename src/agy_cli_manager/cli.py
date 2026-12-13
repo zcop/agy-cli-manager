@@ -7,11 +7,12 @@ import textwrap
 import sys
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from queue import Empty, SimpleQueue
 
 from agy_cli_manager.manager import (
+    _account_due_for_refresh,
     add_account,
     apply_active,
     build_paths,
@@ -128,7 +129,7 @@ def build_parser() -> argparse.ArgumentParser:
     switch_policy.add_argument("--candidate-strategy", choices=("balanced", "highest-short", "round-robin"))
     switch_policy.add_argument("--family-fallback-strategy", choices=("same-family-first", "same-account-first", "strict-family"))
     switch_policy.add_argument("--json", action="store_true", help="Print machine-readable JSON")
-    refresh_usage = sub.add_parser("refresh-usage", help="Fetch real Cloud Code quota and persist cached usage metadata")
+    refresh_usage = sub.add_parser("refresh-usage", help="Refresh agy quota pools and five-hour/weekly usage")
     refresh_usage.add_argument("name", nargs="?")
     refresh_usage.add_argument("--agy-binary")
     refresh_usage.add_argument("--warmup-timeout-seconds", type=int, default=45)
@@ -936,7 +937,7 @@ def _account_table_layout(width: int) -> list[dict[str, str | int]]:
             {"key": "name", "title": "Name", "width": 30},
             {"key": "state", "title": "State", "width": 11},
             {"key": "issue", "title": "Issue", "width": 7},
-            {"key": "usage", "title": "Usage", "width": 12},
+            {"key": "usage", "title": "Gemini 5h/wk", "width": 12},
             {"key": "reset", "title": "Reset In", "width": 12},
             {"key": "next", "title": "Next Ref", "width": 9},
             {"key": "fail", "title": "Fail", "width": 5, "align": "right"},
@@ -948,7 +949,7 @@ def _account_table_layout(width: int) -> list[dict[str, str | int]]:
             {"key": "name", "title": "Name", "width": 24},
             {"key": "state", "title": "State", "width": 10},
             {"key": "issue", "title": "Issue", "width": 7},
-            {"key": "usage", "title": "Usage", "width": 11},
+            {"key": "usage", "title": "Gem 5h/wk", "width": 11},
             {"key": "reset", "title": "Reset In", "width": 10},
             {"key": "next", "title": "Next", "width": 8},
             {"key": "fail", "title": "Fail", "width": 4, "align": "right"},
@@ -958,7 +959,7 @@ def _account_table_layout(width: int) -> list[dict[str, str | int]]:
         {"key": "name", "title": "Name", "width": 22},
         {"key": "state", "title": "State", "width": 8},
         {"key": "issue", "title": "Issue", "width": 6},
-        {"key": "usage", "title": "Usage", "width": 9},
+        {"key": "usage", "title": "Gem 5h/wk", "width": 9},
         {"key": "reset", "title": "Reset", "width": 8},
         {"key": "next", "title": "Next", "width": 7},
     ]
@@ -1133,6 +1134,10 @@ def _format_age(value: str | None, now: datetime) -> str:
 
 
 def _format_next_refresh(meta: dict, now: datetime) -> str:
+    if not meta.get("enabled", True) or meta.get("status") in {"disabled", "cooldown"}:
+        return "-"
+    if _account_due_for_refresh(meta, now):
+        return "due"
     next_check = _parse_iso_timestamp(meta.get("next_live_check_at"))
     if not next_check:
         policy = int(meta.get("refresh_policy_seconds", 0) or 0)
@@ -1246,34 +1251,14 @@ def _format_last_switch_event(snapshot: dict, now: datetime) -> str:
     return f"{outcome} | {reason} | {trigger} | {when}"[:52]
 
 
-def _should_auto_refresh_usage(meta: dict, now: datetime) -> bool:
-    if not isinstance(meta, dict):
-        return False
-    if not meta.get("enabled", True):
-        return False
-    status = meta.get("status") or "standby"
-    if status in {"disabled", "cooldown"}:
-        return False
-    next_check = _parse_iso_timestamp(meta.get("next_live_check_at"))
-    if next_check is not None:
-        return next_check <= now
-    policy = int(meta.get("refresh_policy_seconds", 0) or 0)
-    if policy <= 0:
-        return False
-    last_check = _parse_iso_timestamp(meta.get("last_live_check_at"))
-    if last_check is None:
-        return True
-    return last_check + timedelta(seconds=policy) <= now
-
-
-def _pick_auto_refresh_target(snapshot: dict, now: datetime) -> tuple[str | None, dict | None]:
+def _pick_auto_refresh_target(snapshot: dict, now: datetime, backoff=None) -> tuple[str | None, dict | None]:
     active_name = snapshot.get("active")
-    if active_name:
-        active_meta = snapshot.get("accounts", {}).get(active_name)
-        if isinstance(active_meta, dict) and _should_auto_refresh_usage(active_meta, now):
-            return active_name, active_meta
-    for name, meta in snapshot.get("accounts", {}).items():
-        if isinstance(meta, dict) and _should_auto_refresh_usage(meta, now):
+    accounts = snapshot.get("accounts", {})
+    for name in sorted(accounts, key=lambda name: name != active_name):
+        if backoff and backoff.get(name, 0) > now.timestamp():
+            continue
+        meta = accounts[name]
+        if _account_due_for_refresh(meta, now):
             return name, meta
     return None, None
 
@@ -1605,8 +1590,7 @@ def _dashboard(stdscr, paths) -> int:
     message = "Live status refresh runs on due timers and manual refresh."
     snapshot = _refresh_dashboard_snapshot(paths)
     last_refresh = 0.0
-    painted_once = False
-    pending_auto_refresh_name = None
+    check_due = True
     refresh_result_queue: SimpleQueue = SimpleQueue()
     refresh_thread: threading.Thread | None = None
     refresh_inflight_name: str | None = None
@@ -1620,21 +1604,20 @@ def _dashboard(stdscr, paths) -> int:
                 refresh_event = refresh_result_queue.get_nowait()
                 refresh_inflight_name = None
                 refresh_thread = None
+                check_due = True
+                snapshot = _refresh_dashboard_snapshot(paths)
+                last_refresh = time.time()
                 account_name = refresh_event["account"]
                 if refresh_event.get("ok"):
                     refresh_backoff_until.pop(account_name, None)
-                    snapshot = _refresh_dashboard_snapshot(paths)
-                    last_refresh = time.time()
                     short_value = refresh_event.get("short_usage_value")
                     weekly_value = refresh_event.get("weekly_usage_value")
                     families = refresh_event.get("usage_families") or {}
                     other_windows = families.get("other") if isinstance(families.get("other"), dict) else {}
-                    other_short_window = other_windows.get("short") if isinstance(other_windows.get("short"), dict) else {}
-                    other_short_value = other_short_window.get("value")
+                    other_text = _format_usage({"usage_windows": other_windows})
                     short_text = "-" if short_value is None else f"{short_value:.2f}%"
                     weekly_text = "-" if weekly_value is None else f"{weekly_value:.2f}%"
-                    other_text = "-" if other_short_value is None else f"{other_short_value:.2f}%"
-                    message = f"Background refreshed {account_name}: Gemini {short_text}/{weekly_text}, Other {other_text}"
+                    message = f"Refreshed {account_name} (5h/wk): Gemini {short_text}/{weekly_text}, Other {other_text}"
                 else:
                     refresh_backoff_until[account_name] = time.time() + 60
                     message = f"Background refresh failed for {account_name}: {refresh_event.get('error', 'unknown error')}"
@@ -1646,13 +1629,7 @@ def _dashboard(stdscr, paths) -> int:
         if now - last_refresh >= interval or last_refresh == 0.0:
             snapshot = _refresh_dashboard_snapshot(paths)
             last_refresh = now
-            auto_now_dt = datetime.now(timezone.utc)
-            auto_target_name, _auto_target_meta = _pick_auto_refresh_target(snapshot, auto_now_dt)
-            if painted_once:
-                if auto_target_name and refresh_backoff_until.get(auto_target_name, 0.0) > now:
-                    pending_auto_refresh_name = None
-                else:
-                    pending_auto_refresh_name = auto_target_name
+            check_due = True
 
         verification_snapshot = verify_accounts(paths)
         verification_accounts = verification_snapshot.get("accounts", {}) if isinstance(verification_snapshot, dict) else {}
@@ -1757,19 +1734,27 @@ def _dashboard(stdscr, paths) -> int:
             if pool_count:
                 old_labels = {"Usage", "Gemini", "Other", "Gemini 5h", "Gemini Week", "Other 5h", "Other Week"}
                 overview_rows = [row for row in overview_rows if row[0] not in old_labels]
+                pool_rows = []
                 for pool, limits in selected_meta["quota_pools"].items():
                     values = []
-                    for limit in limits:
+                    for limit in sorted(limits, key=lambda row: {"5h": 0, "weekly": 1}.get(row.get("window"), 2)):
                         label = limit.get("label", "Limit")
-                        window = "5h" if "five hour" in label.lower() else "wk" if "weekly" in label.lower() else label
+                        window = {"5h": "5h", "weekly": "wk"}.get(limit.get("window"))
+                        if not window:
+                            window = "5h" if "five hour" in label.lower() else "wk" if "weekly" in label.lower() else label
                         reset = _parse_iso_timestamp(limit.get('reset_at'))
                         refreshed = _parse_iso_timestamp(selected_meta.get('quota_pools_refreshed_at'))
                         max_age = snapshot['quota_policy']['max_age_seconds']
                         stale = (refreshed is None or not 0 <= (now_dt - refreshed).total_seconds() <= max_age
                                  or (reset is not None and reset <= now_dt))
                         note = " (stale)" if stale else " (reset ?)" if reset is None else ""
-                        values.append(f"{window} {limit['remaining_percent']:g}%{note}")
-                    overview_rows.append((pool, " | ".join(values), _severity_attr("info")))
+                        values.append((f"{window} {limit['remaining_percent']:.0f}%", note))
+                    # Keep both percentages visible before any long reset notes.
+                    summary = " | ".join(value for value, _ in values)
+                    summary += "".join(dict.fromkeys(note for _, note in values))
+                    pool_rows.append((pool, summary, _severity_attr("info")))
+                offset = 2 if missing else 1
+                overview_rows[offset:offset] = pool_rows
             overview_rows.append(("Pools [V]", f"{pool_count} cached | V view all, U inside to refresh", _severity_attr("info")))
         overview_rows.append(("Quota B/F", _quota_policy_summary(snapshot["quota_policy"]), _severity_attr("info")))
         overview_layout = _overview_layout(height, width, header_y, len(overview_rows), overview_page)
@@ -1821,21 +1806,17 @@ def _dashboard(stdscr, paths) -> int:
         _safe_addstr(stdscr, height - 1, 0, f"Status: {message}"[: max(0, width - 1)], _message_attr(message))
         stdscr.refresh()
 
-        if not painted_once:
-            painted_once = True
-            auto_now_dt = datetime.now(timezone.utc)
-            auto_target_name, _auto_target_meta = _pick_auto_refresh_target(snapshot, auto_now_dt)
-            if auto_target_name and refresh_backoff_until.get(auto_target_name, 0.0) <= time.time():
-                pending_auto_refresh_name = auto_target_name
-        if pending_auto_refresh_name:
-            auto_target_name = pending_auto_refresh_name
-            pending_auto_refresh_name = None
-            if refresh_inflight_name is None and refresh_backoff_until.get(auto_target_name, 0.0) <= time.time():
+        if check_due and refresh_inflight_name is None:
+            check_due = False
+            auto_target_name, _ = _pick_auto_refresh_target(snapshot, datetime.now(timezone.utc), refresh_backoff_until)
+            if auto_target_name:
                 refresh_thread = _start_usage_refresh_worker(paths, auto_target_name, refresh_result_queue)
                 refresh_inflight_name = auto_target_name
                 message = f"Background refreshing {auto_target_name}..."
 
-        if now - last_log_poll >= 1.0:
+        # The native quota worker holds the profile lock. Don't block the
+        # curses event loop waiting for the log watcher to acquire it too.
+        if refresh_inflight_name is None and now - last_log_poll >= 1.0:
             last_log_poll = now
             try:
                 watch_result = poll_quota_logs(

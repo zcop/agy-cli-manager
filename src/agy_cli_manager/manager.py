@@ -1084,7 +1084,7 @@ def _parse_quota_families_from_model_buckets(
     buckets = quota_response.get("buckets")
     if not isinstance(buckets, list):
         return families, 0
-    candidates: dict[str, list[dict]] = {}
+    candidates: dict[tuple[str, str], list[dict]] = {}
     bucket_count = 0
     for bucket in buckets:
         if not isinstance(bucket, dict):
@@ -1099,9 +1099,17 @@ def _parse_quota_families_from_model_buckets(
             # An unreadable reset must not hide this bucket's fraction; without a
             # reset it keeps blocking until the next refresh.
             window = _parse_summary_bucket({**bucket, "resetTime": None})
-        candidates.setdefault(family, []).append(window)
-    for family, windows in candidates.items():
-        families[family]["short"] = min(
+        kind = bucket.get("window")
+        if kind not in (None, "5h", "weekly"):
+            continue
+        reset = parse_timestamp(window["reset_at"])
+        if kind is None and reset and reset > current + timedelta(hours=5):
+            # An unlabeled multi-day reset cannot describe a five-hour limit.
+            continue
+        key = "weekly" if kind == "weekly" else "short"
+        candidates.setdefault((family, key), []).append(window)
+    for (family, key), windows in candidates.items():
+        families[family][key] = min(
             windows,
             key=lambda window: _model_window_priority(window, current),
         )
@@ -1180,13 +1188,20 @@ def _account_due_for_refresh(meta: dict, now: datetime | None = None) -> bool:
     status = meta.get("status") or "standby"
     if status in {"disabled", "cooldown"}:
         return False
+    last_check = parse_timestamp(meta.get("last_live_check_at"))
+    # A pre-unification Cloud Code check could schedule a full interval
+    # without ever obtaining the weekly limit. Upgrade that cache once.
+    if (last_check and last_check <= current and not meta.get("usage_source")
+            and not meta.get("last_live_check_error") and not meta.get("refresh_fail_count")
+            and _normalize_usage_windows(meta)["weekly"]["value"] is None
+            and int(meta.get("refresh_policy_seconds", DEFAULT_REFRESH_POLICY_SECONDS)) > 0):
+        return True
     next_check = parse_timestamp(meta.get("next_live_check_at"))
     if next_check is not None:
         return next_check <= current
     policy = int(meta.get("refresh_policy_seconds", DEFAULT_REFRESH_POLICY_SECONDS) or DEFAULT_REFRESH_POLICY_SECONDS)
     if policy <= 0:
         return False
-    last_check = parse_timestamp(meta.get("last_live_check_at"))
     if last_check is None:
         return True
     return last_check + timedelta(seconds=policy) <= current
@@ -1772,6 +1787,46 @@ def refresh_account_usage(
     agy_binary: str | None = None,
     warmup_timeout_seconds: int = 45,
 ) -> UsageRefreshResult:
+    try:
+        binary = resolve_agy_binary(agy_binary)
+    except ValueError:
+        # Library users may have saved OAuth credentials but no local agy.
+        return _refresh_cloud_usage(paths, name, agy_binary=agy_binary,
+                                    warmup_timeout_seconds=warmup_timeout_seconds)
+    with manager_lock(paths):
+        state = sync_state_from_disk(paths, load_state(paths))
+        account_name, _ = _resolve_usage_refresh_target(paths, state, name)
+        source_home = account_dir(paths, account_name)
+        live_dir = get_live_dir(state) if name is None else None
+        live_token = _oauth_token_path(live_dir.parent) if live_dir else None
+        initial = None
+        if live_token and live_token.is_file():
+            initial = live_token.read_bytes()
+            _copy_managed_profile_files(_resolve_profile_source(live_dir.parent), source_home / ".gemini")
+        try:
+            result = _refresh_native_locked(paths, account_name, binary, warmup_timeout_seconds)
+        except ValueError as exc:
+            error = exc
+        else:
+            error = None
+            saved_token = _oauth_token_path(source_home)
+            if (initial is not None and live_token.is_file() and saved_token.is_file()
+                    and live_token.read_bytes() == initial):
+                shutil.copy2(saved_token, live_token)
+    if error is not None:
+        _persist_refresh_failure(paths, account_name, str(error))
+        try:
+            ensure_active_account(paths)
+        except ValueError:
+            pass
+        raise error
+    ensure_active_account(paths)
+    return result
+
+
+def _refresh_cloud_usage(
+    paths: ManagerPaths, name: str | None, *, agy_binary: str | None, warmup_timeout_seconds: int,
+) -> UsageRefreshResult:
     live_home = None
     initial_live_token = None
     with manager_lock(paths):
@@ -1887,6 +1942,7 @@ def refresh_account_usage(
                 if live_token.is_file() and saved_token.is_file() and live_token.read_bytes() == initial_live_token:
                     shutil.copy2(saved_token, live_token)
             meta["usage_families"] = result.usage_families
+            meta["usage_source"] = "cloud_code"
             meta["health_status"] = "healthy"
             meta["last_live_check_at"] = _normalize_timestamp(refreshed_at)
             meta["last_live_check_error"] = None
@@ -2224,7 +2280,7 @@ def _usage_rows(output: str):
                 if type(fraction) not in (int, float) or not 0 <= fraction <= 1:
                     continue
                 yield (group.get("name"), bucket.get("name") or bucket.get("window"),
-                       round(fraction * 100, 6), bucket.get("reset_time"))
+                       round(fraction * 100, 6), bucket.get("reset_time"), bucket.get("window"))
         return
     for line in output.splitlines():
         fields = line.split("\t")  # An empty final column means no reset was supplied.
@@ -2233,12 +2289,12 @@ def _usage_rows(output: str):
         pool, label, remaining, reset = (field.strip() for field in fields)
         if not pool or not label or not re.fullmatch(r"\d+(?:\.\d+)?%", remaining):
             continue
-        yield pool, label, float(remaining[:-1]), reset
+        yield pool, label, float(remaining[:-1]), reset, None
 
 
 def _parse_usage_pools(output: str) -> dict:
     pools: dict = {}
-    for pool, label, value, reset in _usage_rows(output):
+    for pool, label, value, reset, window in _usage_rows(output):
         if not all(isinstance(s, str) and s.strip() for s in (pool, label)) or not 0 <= value <= 100:
             continue
         if reset is not None and not isinstance(reset, str):
@@ -2247,12 +2303,35 @@ def _parse_usage_pools(output: str) -> dict:
             reset_at = _normalize_timestamp(reset or None)
         except (ValueError, OverflowError):
             continue
+        if not window:
+            lowered = label.casefold()
+            if "weekly" in lowered:
+                window = "weekly"
+            elif "five hour" in lowered or lowered == "5h":
+                window = "5h"
         pools.setdefault(pool, []).append({
             "label": label, "remaining_percent": value, "reset_at": reset_at,
+            **({"window": window} if isinstance(window, str) else {}),
         })
     if not pools:
         raise ValueError("agy /usage returned no recognized quota rows; cached quotas were preserved.")
     return pools
+
+
+def _families_from_pools(pools: dict) -> dict:
+    """Project only the two shared pools into the compatibility API."""
+    families = _default_usage_families()
+    for pool, limits in pools.items():
+        family = {"gemini models": "gemini", "claude and gpt models": "other"}.get(pool.casefold())
+        if not family:
+            continue
+        for limit in limits:
+            key = {"5h": "short", "weekly": "weekly"}.get(limit.get("window"))
+            if key:
+                families[family][key] = {
+                    "status": "known", "value": limit["remaining_percent"], "reset_at": limit["reset_at"],
+                }
+    return families
 
 
 def get_quota_policy(paths: ManagerPaths) -> dict:
@@ -2336,51 +2415,77 @@ def refresh_account_quota_pools(
     with manager_lock(paths):
         state = sync_state_from_disk(paths, load_state(paths))
         account_name, _source = _resolve_usage_refresh_target(paths, state, name)
-        source_home = account_dir(paths, account_name)
-        if not profile_has_login_artifacts(source_home / ".gemini"):
-            raise ValueError(f"Saved account has no usable credential: {account_name}")
-        env = os.environ.copy()
-        env["HOME"] = str(source_home)
-        for variable, directory in (
-            ("XDG_CONFIG_HOME", ".config"), ("XDG_DATA_HOME", ".local/share"),
-            ("XDG_CACHE_HOME", ".cache"), ("XDG_STATE_HOME", ".local/state"),
-        ):
-            env[variable] = str(source_home / directory)
-        if sys.platform.startswith("linux"):
-            env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/tmp/agy-cli-manager-isolated-no-keyring"
-        try:
-            deadline = time.monotonic() + timeout_seconds
-
-            def run(*args):
-                return subprocess.run(
-                    [resolved_binary, *args], cwd=source_home, env=env,
-                    stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                    timeout=max(0, deadline - time.monotonic()), check=False,
-                )
-
-            # Older agy builds may interpret "usage" as a prompt. Probe only
-            # the local version, never repeat a live request on failure.
-            version = run("--version")
-            match = re.search(r"\bv?(\d+)\.(\d+)\.(\d+)\b", version.stdout) if version.returncode == 0 else None
-            if match and tuple(map(int, match.groups())) >= (1, 5, 22):
-                proc = run("usage", "--json")
-            else:
-                proc = run("-p", "/usage")
-        except subprocess.TimeoutExpired as exc:
-            raise ValueError(f"agy /usage timed out after {timeout_seconds} seconds.") from exc
-        except OSError as exc:
-            raise ValueError("Unable to launch agy /usage.") from exc
-        if proc.returncode != 0:
-            raise ValueError(f"agy /usage failed with exit code {proc.returncode}; cached quotas were preserved.")
-        pools = _parse_usage_pools(proc.stdout)
-        # Reload because the profile's token may have been refreshed by agy.
-        state = sync_state_from_disk(paths, load_state(paths))
-        meta = state["accounts"][account_name]
-        meta["quota_pools"] = pools
-        meta["quota_pools_refreshed_at"] = utc_now().isoformat()
-        save_state(paths, state)
+        _refresh_native_locked(paths, account_name, resolved_binary, timeout_seconds)
     ensure_active_account(paths)
     return get_account_quota_pools(paths, account_name)
+
+
+def _refresh_native_locked(
+    paths: ManagerPaths, account_name: str, resolved_binary: str, timeout_seconds: int,
+) -> UsageRefreshResult:
+    """Save a single agy response for the table, pool view and both policy modes."""
+    source_home = account_dir(paths, account_name)
+    if not profile_has_login_artifacts(source_home / ".gemini"):
+        raise ValueError(f"Saved account has no usable credential: {account_name}")
+    env = os.environ.copy()
+    env["HOME"] = str(source_home)
+    for variable, directory in (
+        ("XDG_CONFIG_HOME", ".config"), ("XDG_DATA_HOME", ".local/share"),
+        ("XDG_CACHE_HOME", ".cache"), ("XDG_STATE_HOME", ".local/state"),
+    ):
+        env[variable] = str(source_home / directory)
+    if sys.platform.startswith("linux"):
+        env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/tmp/agy-cli-manager-isolated-no-keyring"
+    try:
+        deadline = time.monotonic() + timeout_seconds
+
+        def run(*args):
+            return subprocess.run(
+                [resolved_binary, *args], cwd=source_home, env=env,
+                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                timeout=max(0, deadline - time.monotonic()), check=False,
+            )
+
+        # Older agy builds may interpret "usage" as a prompt. Probe only
+        # the local version, never repeat a live request on failure.
+        version = run("--version")
+        match = re.search(r"\bv?(\d+)\.(\d+)\.(\d+)\b", version.stdout) if version.returncode == 0 else None
+        if match and tuple(map(int, match.groups())) >= (1, 5, 22):
+            proc = run("usage", "--json")
+        else:
+            proc = run("-p", "/usage")
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError(f"agy /usage timed out after {timeout_seconds} seconds.") from exc
+    except OSError as exc:
+        raise ValueError("Unable to launch agy /usage.") from exc
+    if proc.returncode != 0:
+        raise ValueError(f"agy /usage failed with exit code {proc.returncode}; cached quotas were preserved.")
+    pools = _parse_usage_pools(proc.stdout)
+    # Reload because the profile's token may have been refreshed by agy.
+    state = sync_state_from_disk(paths, load_state(paths))
+    meta = state["accounts"][account_name]
+    meta["quota_pools"] = pools
+    now = utc_now()
+    meta["quota_pools_refreshed_at"] = now.isoformat()
+    meta["usage_source"] = "agy"
+    families = _families_from_pools(pools)
+    meta["usage_families"] = families
+    _sync_legacy_usage_fields(meta)
+    meta["health_status"] = "healthy"
+    meta["last_live_check_at"] = now.isoformat()
+    meta["last_live_check_error"] = None
+    meta["refresh_fail_count"] = 0
+    seconds = int(meta.get("refresh_policy_seconds") or DEFAULT_REFRESH_POLICY_SECONDS)
+    meta["next_live_check_at"] = (now + timedelta(seconds=seconds)).isoformat()
+    save_state(paths, state)
+    short, weekly = families["gemini"]["short"], families["gemini"]["weekly"]
+    return UsageRefreshResult(
+        account=account_name, source_home=str(source_home), project_id=_extract_project_id({}, source_home),
+        plan_type=None, prompt_credits_available=None, prompt_credits_monthly=None,
+        short_usage_status=short["status"], short_usage_value=short["value"], short_reset_at=short["reset_at"],
+        weekly_usage_status=weekly["status"], weekly_usage_value=weekly["value"], weekly_reset_at=weekly["reset_at"],
+        usage_families=families, bucket_count=sum(map(len, pools.values())),
+    )
 
 
 def probe_profile_identity_via_usage(
@@ -2851,6 +2956,7 @@ def get_status_snapshot(paths: ManagerPaths) -> dict:
             "refresh_fail_count": int(meta.get("refresh_fail_count", 0) or 0),
             "created_at": meta.get("created_at"),
             "usage_families": _normalize_usage_families(meta),
+            "usage_source": meta.get("usage_source"),
             "quota_pools": meta.get("quota_pools", {}),
             "quota_pools_refreshed_at": meta.get("quota_pools_refreshed_at"),
             "quota_evaluation": evaluate_quota_policy(meta, state.get("quota_policy")),
