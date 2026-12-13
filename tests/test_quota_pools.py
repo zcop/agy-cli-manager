@@ -52,6 +52,10 @@ class QuotaPoolTests(unittest.TestCase):
             painted = "\n".join(call.args[2] for call in screen.addstr.call_args_list)
             self.assertIn("99%/99%", painted)
             self.assertIn("wk 99%", painted)
+            global_rows = {call.args[0] for call in screen.addstr.call_args_list
+                           if "All accounts:" in call.args[2]}
+            self.assertEqual(global_rows, {22})
+            self.assertNotIn("Issues", painted)
 
     def test_incomplete_legacy_cache_refreshes_once_before_timer(self):
         now = datetime(2026, 12, 13, 8, 54, tzinfo=timezone.utc)

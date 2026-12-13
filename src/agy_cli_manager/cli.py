@@ -688,8 +688,6 @@ def _summarize_problem_counts(verification_accounts: dict[str, dict]) -> tuple[s
         if status == "ok":
             continue
         problem_counts[status] = problem_counts.get(status, 0) + 1
-    if not problem_counts:
-        return "Issues: none", {}
     ordered = [
         "logged_out",
         "missing_auth",
@@ -698,12 +696,13 @@ def _summarize_problem_counts(verification_accounts: dict[str, dict]) -> tuple[s
         "cooldown",
         "disabled",
     ]
-    parts = [f"{problem_counts[key]} {key}" for key in ordered if key in problem_counts]
-    return f"Issues: {', '.join(parts)}", problem_counts
+    parts = [f"{len(verification_accounts) - sum(problem_counts.values())} OK"]
+    parts.extend(f"{problem_counts[key]} {key}" for key in ordered if key in problem_counts)
+    parts.extend(f"{count} {key}" for key, count in problem_counts.items() if key not in ordered)
+    return f"All accounts: {', '.join(parts)}", problem_counts
 
 
-def _draw_segments(stdscr, y: int, segments: list[tuple[str, int]]) -> None:
-    x = 0
+def _draw_segments(stdscr, y: int, segments: list[tuple[str, int]], *, x: int = 0) -> None:
     height, width = stdscr.getmaxyx()
     if y < 0 or y >= height:
         return
@@ -785,11 +784,11 @@ def _draw_labeled_value_cell(
         stdscr,
         y,
         [
-            (" " * x, 0) if x > 0 else ("", 0),
             (label_text, _severity_attr("label")),
             (separator, _severity_attr("label")),
             (value_text, value_attr),
         ],
+        x=x,
     )
 
 
@@ -916,11 +915,18 @@ def _draw_detail_block(
     return 1 + len(rows)
 
 
-def _overview_layout(height: int, width: int, header_y: int, count: int, page: int = 0) -> dict:
-    columns = 2 if width >= 110 else 1
-    # Reserve half the remaining body for the account list.
+def _overview_layout(height: int, width: int, header_y: int, count: int, page: int = 0,
+                     *, account_count: int | None = None) -> dict:
     available = max(0, height - header_y - 6)
-    detail_rows = min((count + columns - 1) // columns, available // 2)
+    # Give the list at least 60% of the body. Keep the account and both
+    # quota rows together on short screens when there is room for them.
+    room = min(available // 2, max(3, available * 2 // 5))
+    if account_count == 0:
+        room = min(count, available)
+    columns = 1
+    if room and count > room and width >= 110:
+        columns = 3 if width >= 180 and count > 2 * room else 2
+    detail_rows = min((count + columns - 1) // columns, room)
     list_rows = max(0, height - header_y - detail_rows - 6)
     capacity = detail_rows * columns
     pages = max(1, (count + capacity - 1) // capacity) if capacity else 1
@@ -1058,16 +1064,8 @@ def _refresh_dashboard_snapshot(paths):
 def _start_usage_refresh_worker(paths, name: str, result_queue: SimpleQueue) -> threading.Thread:
     def _worker() -> None:
         try:
-            result = refresh_account_usage(paths, name)
-            result_queue.put(
-                {
-                    "account": name,
-                    "ok": True,
-                    "short_usage_value": result.short_usage_value,
-                    "weekly_usage_value": result.weekly_usage_value,
-                    "usage_families": result.usage_families,
-                }
-            )
+            refresh_account_usage(paths, name)
+            result_queue.put({"account": name, "ok": True})
         except Exception as exc:
             result_queue.put(
                 {
@@ -1162,27 +1160,32 @@ def _family_usage_windows(meta: dict, family: str) -> dict:
     return windows or {}
 
 
-def _format_window_summary(meta: dict, window_name: str, now: datetime, family: str = "gemini") -> str:
-    windows = _family_usage_windows(meta, family)
-    window = windows.get(window_name) if isinstance(windows.get(window_name), dict) else {}
-    value = window.get("value")
-    status = window.get("status") or "unknown"
-    reset_at = _parse_iso_timestamp(window.get("reset_at"))
-    if value is None:
-        usage = "-" if status == "unknown" else str(status)
-    else:
-        usage = str(value)
-    if reset_at is None:
-        countdown = "-"
-    else:
-        delta = int((reset_at - now).total_seconds())
-        if delta <= 0:
-            countdown = "due"
-        else:
-            minutes, seconds = divmod(delta, 60)
-            hours, minutes = divmod(minutes, 60)
-            countdown = f"{hours}h{minutes:02}m" if hours else (f"{minutes}m{seconds:02}s" if minutes else f"{seconds}s")
-    return f"{usage} | {countdown}"
+def _overview_quotas(meta: dict, now: datetime, max_age: float) -> list[tuple[str, str]]:
+    """Use the same two summary rows regardless of account state or cache format."""
+    pools = meta.get("quota_pools") or {}
+    checked = _parse_iso_timestamp(meta.get("quota_pools_refreshed_at") if pools else meta.get("last_live_check_at"))
+    stale = checked is None or not 0 <= (now - checked).total_seconds() <= max_age
+    rows = []
+    for pool, family in (("Gemini Models", "gemini"), ("Claude and GPT models", "other")):
+        windows = {} if pools else _family_usage_windows(meta, family)
+        for limit in pools.get(pool, []):
+            key = {"5h": "short", "weekly": "weekly"}.get(limit.get("window"))
+            if not limit.get("window"):  # Legacy pool caches have labels only.
+                label = limit.get("label", "").lower()
+                key = "short" if "five hour" in label else "weekly" if "weekly" in label else None
+            if key:
+                windows[key] = {"value": limit.get("remaining_percent"), "reset_at": limit.get("reset_at")}
+        short, weekly = windows.get("short", {}), windows.get("weekly", {})
+        summary = f"5h {_format_usage_value(short)} | wk {_format_usage_value(weekly)}"
+        resets = [_parse_iso_timestamp(w.get("reset_at")) for w in (short, weekly) if w.get("value") is not None]
+        if not resets:
+            summary += " (no data)"
+        elif stale or any(reset and reset <= now for reset in resets):
+            summary += " (stale)"
+        elif None in resets:
+            summary += " (reset ?)"
+        rows.append((pool, summary))
+    return rows
 
 
 def _format_usage_value(window: dict) -> str:
@@ -1610,14 +1613,7 @@ def _dashboard(stdscr, paths) -> int:
                 account_name = refresh_event["account"]
                 if refresh_event.get("ok"):
                     refresh_backoff_until.pop(account_name, None)
-                    short_value = refresh_event.get("short_usage_value")
-                    weekly_value = refresh_event.get("weekly_usage_value")
-                    families = refresh_event.get("usage_families") or {}
-                    other_windows = families.get("other") if isinstance(families.get("other"), dict) else {}
-                    other_text = _format_usage({"usage_windows": other_windows})
-                    short_text = "-" if short_value is None else f"{short_value:.2f}%"
-                    weekly_text = "-" if weekly_value is None else f"{weekly_value:.2f}%"
-                    message = f"Refreshed {account_name} (5h/wk): Gemini {short_text}/{weekly_text}, Other {other_text}"
+                    message = f"Refreshed {account_name}."
                 else:
                     refresh_backoff_until[account_name] = time.time() + 60
                     message = f"Background refresh failed for {account_name}: {refresh_event.get('error', 'unknown error')}"
@@ -1680,84 +1676,39 @@ def _dashboard(stdscr, paths) -> int:
         if accounts:
             selected_name, selected_meta = accounts[selected_idx]
             verification = verification_accounts.get(selected_name, {}) if isinstance(verification_accounts.get(selected_name), dict) else {}
-            if compact_detail_mode:
-                overview_rows = [
-                    ("Account", selected_name, _selected_name_attr(selected_meta.get("status", "standby"), True)),
-                    ("Usage", _format_usage(selected_meta), _usage_attr(selected_meta)),
-                    ("Gemini", f"5h {_format_window_summary(selected_meta, 'short', now_dt, 'gemini')} | wk {_format_window_summary(selected_meta, 'weekly', now_dt, 'gemini')}", _detail_value_attr(selected_meta, "Gemini 5h", now_dt)),
-                    ("Other", f"5h {_format_window_summary(selected_meta, 'short', now_dt, 'other')} | wk {_format_window_summary(selected_meta, 'weekly', now_dt, 'other')}", _detail_value_attr(selected_meta, "Other 5h", now_dt)),
-                    ("Problem", f"{verification.get('problem_status') or '-'} | {verification.get('recommended_action') or '-'}", _severity_attr("bad" if verification.get("problem_status") not in {None, 'ok', 'stale'} else "info")),
-                    ("Issues", problem_summary.removeprefix("Issues: "), _problem_summary_attr(problem_counts)),
-                ]
-            elif width >= 110:
-                overview_rows = [
-                    ("Account", selected_name, _selected_name_attr(selected_meta.get("status", "standby"), True)),
-                    ("Health", _format_live_state(selected_meta, now_dt), _detail_value_attr(selected_meta, "Health", now_dt)),
-                    ("Usage", _format_usage(selected_meta), _usage_attr(selected_meta)),
-                    ("Issues", problem_summary.removeprefix("Issues: "), _problem_summary_attr(problem_counts)),
-                    ("Identity", _format_identity(selected_meta), _detail_value_attr(selected_meta, "Identity", now_dt)),
-                    ("Mode", f"{selected_meta.get('status', 'standby')} | {'enabled' if selected_meta.get('enabled', True) else 'disabled'}", _detail_value_attr(selected_meta, "State", now_dt)),
-                    ("Failures", str(int(selected_meta.get('fail_count', 0) or 0)), _detail_value_attr(selected_meta, "Failures", now_dt)),
-                    ("Next Refresh", f"{_format_next_refresh(selected_meta, now_dt)} | {int(selected_meta.get('refresh_policy_seconds', 0) or 0)}s", _detail_value_attr(selected_meta, "Next Refresh", now_dt)),
-                    ("Gemini 5h", _format_window_summary(selected_meta, 'short', now_dt, 'gemini'), _detail_value_attr(selected_meta, "Gemini 5h", now_dt)),
-                    ("Gemini Week", _format_window_summary(selected_meta, 'weekly', now_dt, 'gemini'), _detail_value_attr(selected_meta, "Gemini Week", now_dt)),
-                    ("Other 5h", _format_window_summary(selected_meta, 'short', now_dt, 'other'), _detail_value_attr(selected_meta, "Other 5h", now_dt)),
-                    ("Other Week", _format_window_summary(selected_meta, 'weekly', now_dt, 'other'), _detail_value_attr(selected_meta, "Other Week", now_dt)),
-                    ("Problem", f"{verification.get('problem_status') or '-'} | {verification.get('recommended_action') or '-'}", _severity_attr("bad" if verification.get("problem_status") not in {None, 'ok', 'stale'} else "info")),
-                    ("Problem Note", verification.get('summary') or '-', _severity_attr("bad" if verification.get("problem_status") not in {None, 'ok', 'stale'} else "info")),
-                ]
-            else:
-                overview_rows = [
-                    ("Account", selected_name, _selected_name_attr(selected_meta.get("status", "standby"), True)),
-                    ("Health", _format_live_state(selected_meta, now_dt), _detail_value_attr(selected_meta, "Health", now_dt)),
-                    ("Usage", _format_usage(selected_meta), _usage_attr(selected_meta)),
-                    ("Issues", problem_summary.removeprefix("Issues: "), _problem_summary_attr(problem_counts)),
-                    ("Mode", f"{selected_meta.get('status', 'standby')} | {'enabled' if selected_meta.get('enabled', True) else 'disabled'}", _detail_value_attr(selected_meta, "State", now_dt)),
-                    ("Next Refresh", _format_next_refresh(selected_meta, now_dt), _detail_value_attr(selected_meta, "Next Refresh", now_dt)),
-                    ("Problem", f"{verification.get('problem_status') or '-'} | {verification.get('recommended_action') or '-'}", _severity_attr("bad" if verification.get("problem_status") not in {None, 'ok', 'stale'} else "info")),
-                    ("Gemini", f"5h {_format_window_summary(selected_meta, 'short', now_dt, 'gemini')} | wk {_format_window_summary(selected_meta, 'weekly', now_dt, 'gemini')}", _detail_value_attr(selected_meta, "Gemini 5h", now_dt)),
-                    ("Other", f"5h {_format_window_summary(selected_meta, 'short', now_dt, 'other')} | wk {_format_window_summary(selected_meta, 'weekly', now_dt, 'other')}", _detail_value_attr(selected_meta, "Other 5h", now_dt)),
-                    ("Note", verification.get('summary') or '-', _severity_attr("bad" if verification.get("problem_status") not in {None, 'ok', 'stale'} else "info")),
-                ]
+            status = selected_meta.get("status", "standby")
+            overview_rows = [("Account", selected_name, _selected_name_attr(status, True))]
+            for pool, summary in _overview_quotas(selected_meta, now_dt, snapshot["quota_policy"]["max_age_seconds"]):
+                overview_rows.append((pool, summary, _severity_attr("info")))
+            missing = selected_meta.get("quota_evaluation", {}).get("missing_pools", [])
+            if missing:
+                overview_rows.append(("Missing [F]", ", ".join(missing), _severity_attr("warn", bold=True)))
+            if not compact_detail_mode:
+                overview_rows.append(("Health", _format_live_state(selected_meta, now_dt), _detail_value_attr(selected_meta, "Health", now_dt)))
+                if width >= 110:
+                    overview_rows.append(("Identity", _format_identity(selected_meta), _detail_value_attr(selected_meta, "Identity", now_dt)))
+                overview_rows.append(("Mode", status, _detail_value_attr(selected_meta, "State", now_dt)))
+                if width >= 110:
+                    overview_rows.append(("Failures", str(selected_meta.get("fail_count", 0)), _detail_value_attr(selected_meta, "Failures", now_dt)))
+                next_refresh = _format_next_refresh(selected_meta, now_dt)
+                if next_refresh != "-" and width >= 110:
+                    next_refresh += f" | {selected_meta.get('refresh_policy_seconds', 0)}s"
+                overview_rows.append(("Next Refresh", next_refresh, _detail_value_attr(selected_meta, "Next Refresh", now_dt)))
+            problem = verification.get("problem_status")
+            attr = _severity_attr("bad" if problem not in {None, "ok", "stale", "disabled"} else "info")
+            overview_rows.append(("Problem", f"{problem or '-'} | {verification.get('recommended_action') or '-'}", attr))
+            if not compact_detail_mode:
+                overview_rows.append(("Problem Note", verification.get("summary") or "-", attr))
+            pool_count = len(selected_meta.get("quota_pools", {}))
+            overview_rows.append(("Pools [V]", f"{pool_count} cached | V view all, U inside to refresh", _severity_attr("info")))
         else:
             overview_rows = [
                 ("Status", "No saved accounts.", _severity_attr("muted")),
                 ("Hint", "Add one with login/import-current.", _severity_attr("info")),
-                ("Issues", "none", _severity_attr("good", bold=True)),
             ]
-
-        if accounts:
-            pool_count = len(selected_meta.get("quota_pools", {}))
-            missing = selected_meta.get("quota_evaluation", {}).get("missing_pools", [])
-            if missing:
-                overview_rows.insert(0, ("Missing [F]", ", ".join(missing), _severity_attr("warn", bold=True)))
-            if pool_count:
-                old_labels = {"Usage", "Gemini", "Other", "Gemini 5h", "Gemini Week", "Other 5h", "Other Week"}
-                overview_rows = [row for row in overview_rows if row[0] not in old_labels]
-                pool_rows = []
-                for pool, limits in selected_meta["quota_pools"].items():
-                    values = []
-                    for limit in sorted(limits, key=lambda row: {"5h": 0, "weekly": 1}.get(row.get("window"), 2)):
-                        label = limit.get("label", "Limit")
-                        window = {"5h": "5h", "weekly": "wk"}.get(limit.get("window"))
-                        if not window:
-                            window = "5h" if "five hour" in label.lower() else "wk" if "weekly" in label.lower() else label
-                        reset = _parse_iso_timestamp(limit.get('reset_at'))
-                        refreshed = _parse_iso_timestamp(selected_meta.get('quota_pools_refreshed_at'))
-                        max_age = snapshot['quota_policy']['max_age_seconds']
-                        stale = (refreshed is None or not 0 <= (now_dt - refreshed).total_seconds() <= max_age
-                                 or (reset is not None and reset <= now_dt))
-                        note = " (stale)" if stale else " (reset ?)" if reset is None else ""
-                        values.append((f"{window} {limit['remaining_percent']:.0f}%", note))
-                    # Keep both percentages visible before any long reset notes.
-                    summary = " | ".join(value for value, _ in values)
-                    summary += "".join(dict.fromkeys(note for _, note in values))
-                    pool_rows.append((pool, summary, _severity_attr("info")))
-                offset = 2 if missing else 1
-                overview_rows[offset:offset] = pool_rows
-            overview_rows.append(("Pools [V]", f"{pool_count} cached | V view all, U inside to refresh", _severity_attr("info")))
         overview_rows.append(("Quota B/F", _quota_policy_summary(snapshot["quota_policy"]), _severity_attr("info")))
-        overview_layout = _overview_layout(height, width, header_y, len(overview_rows), overview_page)
+        overview_layout = _overview_layout(height, width, header_y, len(overview_rows), overview_page,
+                                           account_count=len(accounts))
         overview_page = overview_layout['page']
         overview_top = overview_layout['top']
         max_list_rows = overview_layout['list_rows']
@@ -1783,7 +1734,9 @@ def _dashboard(stdscr, paths) -> int:
             )
 
         _draw_hline(stdscr, overview_top - 1, "=")
-        title = f"Overview | Details {overview_page + 1}/{overview_layout['pages']} | Left/Right: page"
+        title = "Overview"
+        if overview_layout["pages"] > 1:
+            title += f" | Details {overview_page + 1}/{overview_layout['pages']} | Left/Right: page"
         _safe_addstr(stdscr, overview_top, 0, title, _color_attr(COLOR_SECTION, curses.A_BOLD))
         overview_y = overview_top + 1
         start = overview_layout['start']
@@ -1803,6 +1756,7 @@ def _dashboard(stdscr, paths) -> int:
             )
 
         _draw_hline(stdscr, height - 2, "=")
+        _safe_addstr(stdscr, height - 2, 0, f"{problem_summary} ", _problem_summary_attr(problem_counts))
         _safe_addstr(stdscr, height - 1, 0, f"Status: {message}"[: max(0, width - 1)], _message_attr(message))
         stdscr.refresh()
 
