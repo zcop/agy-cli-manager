@@ -223,6 +223,12 @@ replacement. ALL switches only when every checked pool is exhausted, and
 requires at least one checked pool available on the replacement. A pool is
 exhausted when any current, known limit is at or below the threshold.
 
+With one pool selected, the table shows its five-hour and weekly limits and
+reset countdowns. With multiple pools, each heading, pair of brackets and
+overview label share a color. Read each group as `[5h/wk]`. The numbers use
+separate health colors; stale or unknown resets are muted. Press `V` for all
+limits and reset times.
+
 If a fresh result omits a selected pool (for example, Gemini 4 Argon), the
 dashboard and `quota-pools` warn for that account. JSON reports the names in
 `evaluation.missing_pools`. A missing pool stays unknown, not exhausted.

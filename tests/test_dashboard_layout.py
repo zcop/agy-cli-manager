@@ -3,10 +3,53 @@ import unittest
 from datetime import datetime, timezone
 from unittest import mock
 
+from agy_cli_manager import cli
 from agy_cli_manager.cli import _overview_layout, _draw_labeled_value_cell, _summarize_problem_counts, _overview_quotas
 
 
 class OverviewLayoutTests(unittest.TestCase):
+    def test_single_pool_keeps_plain_values_and_matching_resets(self):
+        screen = mock.Mock()
+        screen.getmaxyx.return_value = (24, 120)
+        now = datetime(2026, 12, 13, tzinfo=timezone.utc)
+        meta = {"quota_pools": {"Claude and GPT models": [
+            {"window": "weekly", "remaining_percent": 90, "reset_at": "2026-12-14T00:00:00+00:00"}]}}
+        layout = cli._account_table_layout(120, ["Claude and GPT models"])
+        with mock.patch.object(cli, "_color_attr", return_value=0), mock.patch.object(cli, "_pool_color") as color:
+            cli._draw_account_table_header(screen, 0, layout)
+            cli._draw_account_row(screen, 1, meta, "a", False, layout, None, now, {})
+            color.assert_not_called()
+        text = "".join(call.args[2] for call in screen.addstr.call_args_list)
+        self.assertIn("Claude/GPT", text)
+        self.assertIn("-/90%", text)
+        self.assertIn("-/24h", text)
+        self.assertNotIn("[", text)
+
+    def test_multiple_pool_colors_match_headers_and_brackets(self):
+        now = datetime(2026, 12, 13, tzinfo=timezone.utc)
+        meta = {"quota_pools_refreshed_at": now.isoformat(), "quota_pools": {
+            pool: [{"window": key, "remaining_percent": value, "reset_at": "2026-12-14T00:00:00+00:00"}
+                   for key, value in zip(("5h", "weekly"), values)]
+            for pool, values in (("Gemini Models", (69, 90)), ("Claude and GPT models", (100, 100)))}}
+        for match in ("any", "all"):
+            policy = {"configured": True, "match": match, "pools": sorted(meta["quota_pools"]),
+                      "max_age_seconds": 1800, "threshold_percent": 70}
+            pools = cli._table_pools({"quota_policy": policy})
+            layout = cli._account_table_layout(80, pools)
+            screen = mock.Mock()
+            screen.getmaxyx.return_value = (24, 80)
+            with mock.patch.object(cli, "_color_attr", side_effect=lambda pair, extra=0: pair | extra):
+                cli._draw_account_table_header(screen, 0, layout)
+                cli._draw_account_row(screen, 1, meta, "a", True, layout, None, now, policy)
+                colors = [cli._pool_color(i) for i in range(2)]
+            cells = [call.args for call in screen.addstr.call_args_list]
+            self.assertNotEqual(*colors)
+            self.assertEqual([attr for _, _, text, attr in cells if text == "["], colors)
+            self.assertEqual([attr for _, _, text, attr in cells if text.strip() in ("Gemini", "Claude/GPT")],
+                             [c | cli.curses.A_UNDERLINE for c in colors])
+            self.assertIn("[69%/90%][100%/100%]", "".join(t for y, _, t, _ in cells if y).replace(" ", ""))
+            self.assertTrue(any(t == "69%" and attr == cli.COLOR_BAD | cli.curses.A_BOLD for _, _, t, attr in cells))
+
     def test_quota_rows_are_stable_for_disabled_and_uncached_profiles(self):
         now = datetime(2026, 12, 13, tzinfo=timezone.utc)
         active = {"status": "active", "quota_pools_refreshed_at": now.isoformat(),

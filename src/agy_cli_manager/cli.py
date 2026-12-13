@@ -474,6 +474,7 @@ COLOR_MUTED = 8
 COLOR_INFO = 9
 COLOR_SELECTED = 10
 COLOR_LABEL = 11
+COLOR_POOL_BLUE = 12
 
 
 def _init_dashboard_colors() -> None:
@@ -497,6 +498,7 @@ def _init_dashboard_colors() -> None:
             COLOR_INFO: 14,
             COLOR_SELECTED: 15,
             COLOR_LABEL: 13,
+            COLOR_POOL_BLUE: 12,
         }
         for pair_id, color_id in palette.items():
             curses.init_pair(pair_id, color_id, -1)
@@ -512,6 +514,7 @@ def _init_dashboard_colors() -> None:
     curses.init_pair(COLOR_INFO, curses.COLOR_BLUE, -1)
     curses.init_pair(COLOR_SELECTED, curses.COLOR_YELLOW, -1)
     curses.init_pair(COLOR_LABEL, curses.COLOR_MAGENTA, -1)
+    curses.init_pair(COLOR_POOL_BLUE, curses.COLOR_BLUE, -1)
 
 
 def _color_attr(pair_id: int, extra: int = 0) -> int:
@@ -772,6 +775,7 @@ def _draw_labeled_value_cell(
     value: str,
     value_attr: int = 0,
     label_width: int | None = None,
+    label_attr: int | None = None,
 ) -> None:
     if cell_width <= 0:
         return
@@ -784,7 +788,7 @@ def _draw_labeled_value_cell(
         stdscr,
         y,
         [
-            (label_text, _severity_attr("label")),
+            (label_text, _severity_attr("label") if label_attr is None else label_attr),
             (separator, _severity_attr("label")),
             (value_text, value_attr),
         ],
@@ -936,7 +940,53 @@ def _overview_layout(height: int, width: int, header_y: int, count: int, page: i
             "top": height - 3 - detail_rows, "list_rows": list_rows}
 
 
-def _account_table_layout(width: int) -> list[dict[str, str | int]]:
+def _pool_color(index: int) -> int:
+    # Keep identity separate from red/yellow/green quota health.
+    return _color_attr((COLOR_ACTIVE, COLOR_SECTION, COLOR_POOL_BLUE)[index % 3], curses.A_BOLD)
+
+
+def _table_pools(snapshot: dict) -> list[str]:
+    policy = snapshot["quota_policy"]
+    if policy["configured"] and policy["pools"]:
+        return sorted(policy["pools"], key=lambda p: (p != "Gemini Models", p))
+    return ["Gemini Models"]
+
+
+def _account_table_layout(width: int, pools: list[str]) -> list[dict]:
+    layout = _base_table_layout(width)
+    usage = next(i for i, col in enumerate(layout) if col["key"] == "usage")
+    titles = {"Gemini Models": "Gemini", "Claude and GPT models": "Claude/GPT"}
+    if len(pools) == 1:
+        col = layout[usage]
+        col["pool"] = pools[0]
+        if pools[0] != "Gemini Models":
+            col["title"] = titles.get(pools[0], pools[0])
+        return layout
+
+    # Replace usage and reset with contiguous [5h/wk] groups. Keep the
+    # name and state visible, even if more pools are configured than fit.
+    del layout[usage:usage + 2]
+    def space():
+        return width - 1 - sum(col["width"] + 2 for col in layout)
+
+    for key in ("error", "fail", "next", "issue"):
+        if space() >= len(pools) * 11:
+            break
+        layout = [col for col in layout if col["key"] != key]
+    layout[1]["width"] = max(8, layout[1]["width"] - max(0, 11 * len(pools) - space()))
+    visible = max(1, min(len(pools), space() // 11))
+    insert = next(i for i, col in enumerate(layout) if col["key"] == "state") + 1
+    if any(col["key"] == "issue" for col in layout):
+        insert += 1
+    layout[insert:insert] = [
+        {"key": "usage", "pool": pool, "title": titles.get(pool, pool), "width": 11,
+         "index": i, "align": "center"}
+        for i, pool in enumerate(pools[:visible])
+    ]
+    return layout
+
+
+def _base_table_layout(width: int) -> list[dict[str, str | int]]:
     if width >= 116:
         return [
             {"key": "marker", "title": "Sel", "width": 4, "align": "right"},
@@ -974,12 +1024,13 @@ def _account_table_layout(width: int) -> list[dict[str, str | int]]:
 def _draw_account_table_header(stdscr, y: int, layout: list[dict[str, str | int]]) -> None:
     segments: list[tuple[str, int]] = []
     for idx, col in enumerate(layout):
-        if idx:
+        if idx and not col.get("index"):
             segments.append(("  ", 0))
+        attr = (_pool_color(col["index"]) if "index" in col else _color_attr(COLOR_SECTION, curses.A_BOLD))
         segments.append(
             (
                 _fit_cell(str(col["title"]), int(col["width"]), str(col.get("align") or "left")),
-                _color_attr(COLOR_SECTION, curses.A_BOLD | curses.A_UNDERLINE),
+                attr | curses.A_UNDERLINE,
             )
         )
     _draw_segments(stdscr, y, segments)
@@ -994,6 +1045,7 @@ def _draw_account_row(
     layout: list[dict[str, str | int]],
     problem_status: str | None,
     now_dt: datetime,
+    policy: dict,
 ) -> None:
     state = meta.get("status", "standby")
     marker = ">" if selected else ("*" if state == "active" else ".")
@@ -1002,8 +1054,6 @@ def _draw_account_row(
         "name": name,
         "state": state,
         "issue": _problem_badge(problem_status),
-        "usage": _format_usage(meta),
-        "reset": _format_countdown(meta, now_dt),
         "next": _format_next_refresh(meta, now_dt),
         "fail": str(int(meta.get("fail_count", 0) or 0)),
         "error": _format_last_error(meta),
@@ -1011,7 +1061,7 @@ def _draw_account_row(
     fail_count = int(meta.get("fail_count", 0) or 0)
     segments: list[tuple[str, int]] = []
     for idx, col in enumerate(layout):
-        if idx:
+        if idx and not col.get("index"):
             segments.append(("  ", 0))
         key = str(col["key"])
         width = int(col["width"])
@@ -1026,9 +1076,16 @@ def _draw_account_row(
         elif key == "issue":
             attr = _problem_attr(problem_status, selected)
         elif key == "usage":
-            attr = _usage_attr(meta, selected)
+            windows = _pool_windows(meta, col["pool"])
+            display = {"usage_windows": windows}
+            if "index" in col:
+                segments.extend(_pool_segments(meta, windows, col["index"], policy, now_dt, selected))
+                continue
+            values["usage"] = _format_usage(display)
+            values["reset"] = _format_countdown(display, now_dt)
+            attr = _usage_attr(display, selected)
         elif key == "reset":
-            attr = _reset_attr(meta, now_dt, selected)
+            attr = _reset_attr(display, now_dt, selected)
         elif key == "next":
             attr = _next_refresh_attr(meta, now_dt, selected)
         elif key == "fail":
@@ -1160,21 +1217,48 @@ def _family_usage_windows(meta: dict, family: str) -> dict:
     return windows or {}
 
 
-def _overview_quotas(meta: dict, now: datetime, max_age: float) -> list[tuple[str, str]]:
+def _pool_windows(meta: dict, pool: str) -> dict:
+    pools = meta.get("quota_pools") or {}
+    family = {"Gemini Models": "gemini", "Claude and GPT models": "other"}.get(pool)
+    if not pools and family:
+        return _family_usage_windows(meta, family)
+    windows = {}
+    for limit in pools.get(pool, []):
+        key = {"5h": "short", "weekly": "weekly"}.get(limit.get("window"))
+        if not limit.get("window"):
+            label = limit.get("label", "").lower()
+            key = "short" if "five hour" in label else "weekly" if "weekly" in label else None
+        if key:
+            windows[key] = {"value": limit.get("remaining_percent"), "reset_at": limit.get("reset_at")}
+    return windows
+
+
+def _pool_segments(meta, windows, index, policy, now, selected):
+    color = _pool_color(index)
+    checked = _parse_iso_timestamp(meta.get("quota_pools_refreshed_at"))
+    fresh = checked is not None and 0 <= (now - checked).total_seconds() <= policy["max_age_seconds"]
+    limits = []
+    for key in ("short", "weekly"):
+        window = windows.get(key, {})
+        value = window.get("value")
+        reset = _parse_iso_timestamp(window.get("reset_at"))
+        severity = "muted"
+        if fresh and reset and reset > now and value is not None:
+            severity = "bad" if value <= policy["threshold_percent"] else "warn" if value <= 35 else "good"
+        limits.append((_format_usage_value(window), _severity_attr(severity, selected)))
+    pieces = [("[", color), limits[0], ("/", color), limits[1], ("]", color)]
+    padding = 11 - sum(len(text) for text, _ in pieces)
+    return [(" " * (padding // 2), 0), *pieces, (" " * (padding - padding // 2), 0)]
+
+
+def _overview_quotas(meta: dict, now: datetime, max_age: float, selected_pools=()) -> list[tuple[str, str]]:
     """Use the same two summary rows regardless of account state or cache format."""
     pools = meta.get("quota_pools") or {}
     checked = _parse_iso_timestamp(meta.get("quota_pools_refreshed_at") if pools else meta.get("last_live_check_at"))
     stale = checked is None or not 0 <= (now - checked).total_seconds() <= max_age
     rows = []
-    for pool, family in (("Gemini Models", "gemini"), ("Claude and GPT models", "other")):
-        windows = {} if pools else _family_usage_windows(meta, family)
-        for limit in pools.get(pool, []):
-            key = {"5h": "short", "weekly": "weekly"}.get(limit.get("window"))
-            if not limit.get("window"):  # Legacy pool caches have labels only.
-                label = limit.get("label", "").lower()
-                key = "short" if "five hour" in label else "weekly" if "weekly" in label else None
-            if key:
-                windows[key] = {"value": limit.get("remaining_percent"), "reset_at": limit.get("reset_at")}
+    for pool in dict.fromkeys([*selected_pools, "Gemini Models", "Claude and GPT models"]):
+        windows = _pool_windows(meta, pool)
         short, weekly = windows.get("short", {}), windows.get("weekly", {})
         summary = f"5h {_format_usage_value(short)} | wk {_format_usage_value(weekly)}"
         resets = [_parse_iso_timestamp(w.get("reset_at")) for w in (short, weekly) if w.get("value") is not None]
@@ -1667,8 +1751,19 @@ def _dashboard(stdscr, paths) -> int:
         _draw_hline(stdscr, divider_y, "=")
 
         header_y = divider_y + 1
-        _safe_addstr(stdscr, header_y, 0, "Accounts", _color_attr(COLOR_SECTION, curses.A_BOLD))
-        account_layout = _account_table_layout(width)
+        pools = _table_pools(snapshot)
+        policy = snapshot["quota_policy"]
+        account_layout = _account_table_layout(width, pools)
+        pool_colors = {}
+        title = "Accounts"
+        if len(pools) > 1:
+            pool_colors = {pool: _pool_color(i) for i, pool in enumerate(pools)}
+            mode = policy["match"].upper() if policy["enabled"] and snapshot["switch_mode"] == "auto" else "OFF"
+            title += f" | Failover: {mode} | <= {policy['threshold_percent']:g}% | [5h/wk]"
+            hidden = len(pools) - sum("index" in col for col in account_layout)
+            if hidden:
+                title += f" | +{hidden} more (V)"
+        _safe_addstr(stdscr, header_y, 0, title, _color_attr(COLOR_SECTION, curses.A_BOLD))
         _draw_account_table_header(stdscr, header_y + 1, account_layout)
 
         compact_detail_mode = height <= 26
@@ -1678,7 +1773,7 @@ def _dashboard(stdscr, paths) -> int:
             verification = verification_accounts.get(selected_name, {}) if isinstance(verification_accounts.get(selected_name), dict) else {}
             status = selected_meta.get("status", "standby")
             overview_rows = [("Account", selected_name, _selected_name_attr(status, True))]
-            for pool, summary in _overview_quotas(selected_meta, now_dt, snapshot["quota_policy"]["max_age_seconds"]):
+            for pool, summary in _overview_quotas(selected_meta, now_dt, policy["max_age_seconds"], pools):
                 overview_rows.append((pool, summary, _severity_attr("info")))
             missing = selected_meta.get("quota_evaluation", {}).get("missing_pools", [])
             if missing:
@@ -1731,6 +1826,7 @@ def _dashboard(stdscr, paths) -> int:
                 account_layout,
                 problem_status,
                 now_dt,
+                policy,
             )
 
         _draw_hline(stdscr, overview_top - 1, "=")
@@ -1753,6 +1849,7 @@ def _dashboard(stdscr, paths) -> int:
                 value,
                 value_attr,
                 label_width=min(24, max(len(row[0]) for row in overview_rows)),
+                label_attr=pool_colors.get(label),
             )
 
         _draw_hline(stdscr, height - 2, "=")
