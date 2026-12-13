@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.2.5 - 2026-12-13
+
+- Fix weekly Gemini quota appearing in the five-hour column. The dashboard, CLI and failover now use the same quota response.
+- Prefer `agy usage --json` on agy 1.5.22 and newer. Older clients use `agy -p /usage`. Native usage does not include plan or prompt-credit metadata, so those optional fields are null.
+- Show remaining percentages even when reset times are missing. Warn when a fresh result omits a selected failover pool, without changing the saved policy.
+- Refresh incomplete legacy caches once before the next scheduled check and keep disabled accounts out of automatic refresh.
+- Keep account overviews consistent, move global counts to the footer and reserve more space for the account list.
+- Add uv installation instructions and a permanent latest-release source archive for pipx, uv and pip.
+
 ## v0.2.4 - 2026-11-23
 
 - query the daily Cloud Code backend and fill missing family quota from per-model buckets, preferring current limits and later resets
