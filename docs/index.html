@@ -205,18 +205,24 @@
     <section class="section">
       <h2>Install</h2>
       <p>Requires Python 3.10+ and a working <code>agy</code> binary. Run as your normal user; no root or system service is required.</p>
-      <p>Recommended: with <code>pipx</code> installed, install the release into an automatically managed environment:</p>
-      <pre><code>pipx install https://github.com/zcop/agy-cli-manager/releases/download/v0.2.4/agy_cli_manager-0.2.4-py3-none-any.whl
+      <p>These commands build from the latest stable source archive. For a prebuilt wheel or a specific version, see <a href="https://github.com/zcop/agy-cli-manager/releases">GitHub Releases</a>.</p>
+      <p>Recommended: install with <code>pipx</code> in an automatically managed environment:</p>
+      <pre><code>pipx install https://github.com/zcop/agy-cli-manager/releases/latest/download/agy-cli-manager.tar.gz
 pipx ensurepath</code></pre>
       <p>Open a new terminal, then run <code>agy-cli-manager dashboard</code>. No environment activation is needed. Run the manager as the same user who runs <code>agy</code>; data defaults to <code>~/.agy-cli-manager</code>.</p>
-      <p>To replace an existing pipx installation with this release:</p>
-      <pre><code>pipx install --force https://github.com/zcop/agy-cli-manager/releases/download/v0.2.4/agy_cli_manager-0.2.4-py3-none-any.whl</code></pre>
-      <p>Alternatively, use an explicit virtual environment:</p>
+      <p>To upgrade an existing pipx installation:</p>
+      <pre><code>pipx install --force https://github.com/zcop/agy-cli-manager/releases/latest/download/agy-cli-manager.tar.gz</code></pre>
+      <p>Alternatively, install with <code>uv</code>, which can download Python 3.12 if needed:</p>
+      <pre><code>uv tool install --python 3.12 https://github.com/zcop/agy-cli-manager/releases/latest/download/agy-cli-manager.tar.gz
+uv tool update-shell</code></pre>
+      <p>To upgrade an existing uv installation:</p>
+      <pre><code>uv tool install --python 3.12 --force --refresh https://github.com/zcop/agy-cli-manager/releases/latest/download/agy-cli-manager.tar.gz</code></pre>
+      <p>Or use an explicit virtual environment:</p>
       <pre><code>python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install https://github.com/zcop/agy-cli-manager/releases/download/v0.2.4/agy_cli_manager-0.2.4-py3-none-any.whl</code></pre>
+python -m pip install https://github.com/zcop/agy-cli-manager/releases/latest/download/agy-cli-manager.tar.gz</code></pre>
       <p>Activate it in each new terminal, or run <code>.venv/bin/agy-cli-manager</code> directly. Avoid <code>sudo pip install</code> into system Python.</p>
-      <p><strong>Safety notice:</strong> v0.2.0 can delete files in <code>~/.gemini</code>, <code>~/.local</code>, <code>~/.cache</code>, and <code>~/.config</code> during login or account switching. If you installed v0.2.0, upgrade to v0.2.4 before using those commands.</p>
+      <p><strong>Safety notice:</strong> v0.2.0 can delete files in <code>~/.gemini</code>, <code>~/.local</code>, <code>~/.cache</code>, and <code>~/.config</code> during login or account switching. If you installed v0.2.0, upgrade to the latest stable release before using those commands.</p>
     </section>
 
     <section class="section">

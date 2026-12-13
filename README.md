@@ -53,9 +53,9 @@ Project links:
 
 ## Install
 
-Version **0.2.4** adds quota-pool failover settings, separate Argon tracking,
-confirmed account removal, a paged two-column overview, and login isolation
-fixes. Existing quota policies remain unchanged until you save pool settings.
+The commands below build from the latest stable release's source archive.
+For a prebuilt wheel or a specific version, choose the `.whl` file from
+[GitHub Releases](https://github.com/zcop/agy-cli-manager/releases).
 
 Install and run the manager as the same user who runs `agy`; it does not require
 root or a system service. Choose one installation method below. Both `pipx` and
@@ -64,10 +64,10 @@ The default data directory is `~/.agy-cli-manager`.
 
 ### Recommended: user installation with pipx
 
-With `pipx` installed, install the release wheel:
+With `pipx` installed:
 
 ```bash
-pipx install https://github.com/zcop/agy-cli-manager/releases/download/v0.2.4/agy_cli_manager-0.2.4-py3-none-any.whl
+pipx install https://github.com/zcop/agy-cli-manager/releases/latest/download/agy-cli-manager.tar.gz
 pipx ensurepath
 ```
 
@@ -78,42 +78,44 @@ agy-cli-manager --help
 agy-cli-manager dashboard
 ```
 
-To replace an existing pipx installation with this release:
+To upgrade an existing pipx installation to the latest stable release:
 
 ```bash
-pipx install --force https://github.com/zcop/agy-cli-manager/releases/download/v0.2.4/agy_cli_manager-0.2.4-py3-none-any.whl
+pipx install --force https://github.com/zcop/agy-cli-manager/releases/latest/download/agy-cli-manager.tar.gz
 ```
 
 ### Alternative: user installation with uv
 
 With [uv](https://docs.astral.sh/uv/getting-started/installation/) installed,
-run the following to install the same release wheel. This requests Python 3.12;
+run the following to install the same release. This requests Python 3.12;
 uv uses a matching interpreter if available or downloads one if needed.
 
 ```bash
-uv tool install --python 3.12 https://github.com/zcop/agy-cli-manager/releases/download/v0.2.4/agy_cli_manager-0.2.4-py3-none-any.whl
+uv tool install --python 3.12 https://github.com/zcop/agy-cli-manager/releases/latest/download/agy-cli-manager.tar.gz
 uv tool update-shell
 ```
 
 Open a new terminal and run `agy-cli-manager --help` to verify the installation.
-To upgrade, rerun the install command with the wheel URL from the desired
-[GitHub release](https://github.com/zcop/agy-cli-manager/releases). The URL
-pins a specific release; `uv tool upgrade` won't discover a newer wheel URL.
+To upgrade a uv installation, refresh the cached archive and reinstall:
+
+```bash
+uv tool install --python 3.12 --force --refresh https://github.com/zcop/agy-cli-manager/releases/latest/download/agy-cli-manager.tar.gz
+```
 
 ### Alternative: explicit virtual environment
 
-From a GitHub release wheel:
+To install in a new virtual environment:
 
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install https://github.com/zcop/agy-cli-manager/releases/download/v0.2.4/agy_cli_manager-0.2.4-py3-none-any.whl
+python -m pip install https://github.com/zcop/agy-cli-manager/releases/latest/download/agy-cli-manager.tar.gz
 ```
 
-To upgrade an existing installation to this release:
+To upgrade in the activated environment:
 
 ```bash
-python -m pip install --upgrade https://github.com/zcop/agy-cli-manager/releases/download/v0.2.4/agy_cli_manager-0.2.4-py3-none-any.whl
+python -m pip install --upgrade https://github.com/zcop/agy-cli-manager/releases/latest/download/agy-cli-manager.tar.gz
 ```
 
 Activate that environment in each new terminal, or run `.venv/bin/agy-cli-manager`

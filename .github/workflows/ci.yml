@@ -70,11 +70,28 @@ jobs:
           python-version: "3.13"
           cache: pip
 
-      - name: Install build frontend
-        run: python -m pip install --upgrade pip build
+      - name: Install build and installer tools
+        run: python -m pip install --upgrade pip build pipx uv
 
       - name: Build wheel and source distribution
-        run: python -m build
+        run: |
+          python -m build
+          # Attach all three files to each stable release. The guides use
+          # releases/latest/download/agy-cli-manager.tar.gz.
+          cp dist/agy_cli_manager-*.tar.gz dist/agy-cli-manager.tar.gz
+
+      - name: Test stable source archive in isolated environments
+        env:
+          PIPX_HOME: ${{ runner.temp }}/pipx-home
+          PIPX_BIN_DIR: ${{ runner.temp }}/pipx-bin
+          UV_TOOL_DIR: ${{ runner.temp }}/uv-tools
+          UV_TOOL_BIN_DIR: ${{ runner.temp }}/uv-bin
+        run: |
+          archive="file://$PWD/dist/agy-cli-manager.tar.gz"
+          pipx install "$archive"
+          "$PIPX_BIN_DIR/agy-cli-manager" --help
+          uv tool install "$archive"
+          "$UV_TOOL_BIN_DIR/agy-cli-manager" --help
 
       - name: Verify built wheel installs
         run: |
