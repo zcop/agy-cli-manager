@@ -52,7 +52,7 @@ class RelaySettingsTests(unittest.TestCase):
         rule = self.invoke("graceful", "--mode", "auto", "--json")["rule"]
         original = self.paths.state_file.read_bytes()
         self.assertEqual(self.settings(), self.defaults)
-        self.assertIn("text", self.invoke("settings").lower())
+        self.assertIn("Before work starts", self.invoke("settings"))
         self.assertEqual(self.paths.state_file.read_bytes(), original)
         self.assertEqual(self.settings("--failover", "on"), dict(failover=True, continuation="text"))
         self.assertEqual(self.settings("--continuation", "tools"), dict(failover=True, continuation="tools"))
@@ -63,6 +63,37 @@ class RelaySettingsTests(unittest.TestCase):
         state = manager.load_state(self.paths)
         self.assertEqual(state["switch_mode"], "manual")
         self.assertEqual(state["relay_graceful"], rule)
+
+    def test_plain_language_choices_preserve_old_commands_and_json(self):
+        for name, old, title, example in [
+            ("manual", "off", "Manual", "waits for you"),
+            ("before-reply-or-tools", "text", "Before work starts", "editing a file"),
+            ("including-tools", "tools", "Include work in progress", "running tests"),
+        ]:
+            with self.subTest(name=name):
+                expected = {"failover": True, "continuation": old}
+                self.assertEqual(self.settings("--failover", "on", "--continuation", name), expected)
+                self.assertEqual(self.settings("--continuation", old), expected)
+                output = self.invoke("settings")
+                self.assertIn("After switching accounts", output)
+                self.assertIn(title, output)
+                self.assertIn(example, output)
+                if sys.platform.startswith("linux"):
+                    self.settings("--continuation", "manual" if old != "off" else "including-tools")
+                    self.assertEqual(self.launch("--continuation", name), (True, old))
+
+    def test_help_explains_the_choices_for_saved_and_temporary_settings(self):
+        for command in ("settings", "run"):
+            with (self.subTest(command=command), redirect_stdout(io.StringIO()) as stdout,
+                  self.assertRaises(SystemExit) as exit_code):
+                cli.build_parser().parse_args(["relay", command, "--help"])
+            self.assertEqual(exit_code.exception.code, 0)
+            output = stdout.getvalue()
+            for name in ("manual", "before-reply-or-tools", "including-tools"):
+                self.assertIn("--continuation " + name, output)
+            self.assertIn("Wait for me to resume", output)
+            self.assertIn("editing a file", output)
+            self.assertIn("AGY may repeat an action", output)
 
     def test_incomplete_or_invalid_records_cannot_enable_failover(self):
         state = manager.load_state(self.paths)
@@ -127,7 +158,16 @@ class RelaySettingsTests(unittest.TestCase):
         draft = [ord("L"), ord(" "), cli.curses.KEY_DOWN, cli.curses.KEY_RIGHT]
         text = self.dashboard(*draft, 27, ord("q"))
         self.assertIn("Relay Settings", text)
+        self.assertIn("After switching accounts", text)
+        self.assertIn("( ) Manual", text)
+        self.assertIn("(*) Before work starts", text)
+        self.assertIn("(*) Include work in progress", text)
+        self.assertIn("editing a file", text)
+        self.assertIn("running tests", text)
         self.assertIn("AGY may repeat an action", text)
+        narrow = self.dashboard(*draft, 27, ord("q"), size=(14, 42))
+        self.assertIn("(*) Include work in progress", narrow)
+        self.assertIn("AGY may repeat an action", narrow)
         self.assertEqual(self.paths.state_file.read_bytes(), before)
         self.dashboard(*draft, ord("S"), ord("q"))
         self.assertEqual(self.settings(), {"failover": True, "continuation": "tools"})

@@ -115,7 +115,7 @@ only changes the selection on screen. Press Enter to make it active.
 | `W` | Toggle manual and automatic switching. |
 | `U`, `V` | Request a live usage check or view cached quota pools. |
 | `F`, `B` | Edit the quota policy or toggle it on and off. |
-| `L` | Open [Relay Settings](docs/RELAY.md#save-relay-settings) to set failover and continuation defaults. |
+| `L` | Open [Relay Settings](docs/RELAY.md#save-relay-settings) to choose whether to switch accounts and when to resume interrupted work. |
 | `?` | Preview the next `ensure-active` decision using local data. |
 | `M`, `C` | Mark an account bad with a one-hour cooldown or clear its failure state. |
 | `E`, `D` | Enable or disable an account, or remove a standby with confirmation. |
@@ -200,12 +200,17 @@ By default, the manager waits for `/relay switch`. To allow automatic switches,
 enable Auto mode in both the manager and the relay. Check the effective rule
 with `agy-cli-manager relay graceful`.
 
-For verified exhaustion, `agy-cli-manager relay run --failover` allows
-mid-turn switches for one launch. To [save relay settings](docs/RELAY.md#save-relay-settings)
-for future launches, press `L` in the dashboard or run
-`agy-cli-manager relay settings --failover on --continuation text`.
-We recommend [`tools` continuation](docs/RELAY.md#choose-when-agy-continues)
-only for repeatable tasks. AGY may repeat an interrupted action.
+Use `agy-cli-manager relay run --failover` to let this session trigger an
+account switch if quota runs out during a task. By default, AGY resumes
+automatically only if it hasn't started replying or using tools.
+
+To [save this choice](docs/RELAY.md#save-relay-settings) for future sessions,
+press `L` in the dashboard or run
+`agy-cli-manager relay settings --failover on --continuation before-reply-or-tools`.
+Under [After switching accounts](docs/RELAY.md#choose-when-agy-continues),
+choose **Manual** to review every interruption. **Before work starts** is the
+default. Choose **Include work in progress** only for tasks that are safe
+to repeat, such as running tests.
 
 ### Watch for exhaustion in standalone AGY
 

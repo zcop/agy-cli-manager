@@ -191,10 +191,22 @@ With no settings saved, the command returns
 {"failover": false, "continuation": "text"}
 ```
 
-Set either or both values with `--failover on|off` and
-`--continuation off|text|tools`. Omitted values stay unchanged. Use
-`--reset` alone or with `--json` to restore both defaults. Combining
-`--reset` with an update is an error.
+Use `relay settings --failover on` or `--failover off` to enable or disable
+automatic switches when quota runs out. Use `--continuation` with
+`relay settings` or `relay run` to choose what happens after a switch.
+Both commands still accept the shorter values returned by `--json`.
+
+| After switching accounts | `--continuation` value | JSON and older commands |
+|---|---|---|
+| Manual | `manual` | `off` |
+| Before work starts (default) | `before-reply-or-tools` | `text` |
+| Include work in progress | `including-tools` | `tools` |
+
+See [what happens to an interrupted task](RELAY.md#choose-when-agy-continues)
+for examples of each choice.
+
+`relay settings` leaves omitted values unchanged. Use `--reset` alone or with
+`--json` to restore both defaults. Combining `--reset` with an update is an error.
 
 These [relay settings](RELAY.md#save-relay-settings) apply to future
 `relay run` launches under the same manager root. Use `relay status --json`
@@ -215,7 +227,7 @@ agy-cli-manager relay graceful --mode auto --wait hold --preview --json
 - `status` counts `frontends`, `workers`, `busy_workers` and `idle_workers`
   in this workspace. Of the `failover_frontends`, the counts
   `text_continuation_frontends` and `tool_continuation_frontends` show how
-  many enabled each [continuation mode](RELAY.md#choose-when-agy-continues).
+  many chose each option for [resuming automatically](RELAY.md#choose-when-agy-continues).
   Account state and switch decisions span workspaces
   under the same root. Check `active_account`, `quota_fresh`, `switch_pending`
   and `history_migration_pending` before starting work.

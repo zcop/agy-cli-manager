@@ -20,7 +20,7 @@ def effective_mode(failover, mode, *, decisions=False):
         if mode not in ("off", "text", "tools"):
             raise ValueError("Unknown relay continuation mode.")
         if decisions and mode != "off":
-            raise ValueError(f"--continuation {mode} cannot be used with --decisions.")
+            raise ValueError("Automatic resume cannot be used with --decisions. Use --continuation manual.")
     if not failover or decisions:
         return "off"
     return mode or "text"

@@ -7,8 +7,8 @@ from . import coordination
 
 DEFAULTS = {"failover": False, "continuation": "text"}
 MODES = ("off", "text", "tools")
-REQUIREMENTS = ("Switching on verified exhaustion requires Auto mode, auto-refresh, an enabled quota policy, "
-                "shared history and a verified standby.")
+REQUIREMENTS = ("Failover needs Auto mode, auto-refresh, an enabled quota policy and shared history. "
+                "The manager checks that another account has quota before switching.")
 
 
 def _valid(values):

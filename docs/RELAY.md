@@ -242,64 +242,73 @@ failover also satisfies any pending graceful request.
 ### Save relay settings
 
 Press `L` in the [dashboard](../GUIDE.md#dashboard) to open **Relay Settings**.
-Select failover or continuation with Up/Down or `j`/`k`. Press Space or
-Left/Right to change the value. Press `D` to restore the defaults in the
-draft. Save with `S` or discard changes with Esc.
+Select **Failover** or **After switching accounts** with Up/Down or
+`j`/`k`. Press Space or Left/Right to change the value. Press `D` to restore
+the defaults in the draft. Save with `S` or discard changes with Esc.
 
-In a terminal, run `agy-cli-manager relay settings` to inspect the same
-values. For example, to enable failover with text continuation and launch
-a chat using those settings, run
+Run `agy-cli-manager relay settings` to see the same choices in a terminal.
+The following commands enable failover and start a chat. If quota runs out,
+AGY resumes automatically only if it hasn't started replying or using tools.
 
 ```bash
-agy-cli-manager relay settings --failover on --continuation text
+agy-cli-manager relay settings --failover on --continuation before-reply-or-tools
 agy-cli-manager relay run
 ```
 
 Changes apply to future launches in every workspace using this manager
 root. Open frontends keep their settings. The [graceful switch rule](#graceful-switching)
-stays independent. Use `agy-cli-manager relay settings --reset` to restore
-failover off and continuation `text`. See the [command reference](REFERENCE.md#relay-launch-defaults)
-for JSON output.
+stays independent. Use `agy-cli-manager relay settings --reset` to turn
+failover off and restore the default choice below. See the
+[command reference](REFERENCE.md#relay-launch-defaults) for JSON output.
 
 ### Choose when AGY continues
 
+**After switching accounts** controls when the relay sends one `continue`
+prompt to an interrupted chat. Idle chats always wait for your next message.
+
+| Dashboard choice | What happens in an interrupted chat | `--continuation` value |
+|---|---|---|
+| **Manual** | AGY waits for you to resume, even if it was just preparing an answer. | `manual` |
+| **Before work starts** (default) | AGY can continue if it hasn't started replying or using tools. If it started editing a file, it waits. | `before-reply-or-tools` |
+| **Include work in progress** | AGY can also continue if a tool is running or has finished. It might run a command again. | `including-tools` |
+
+To let running tasks finish **before** changing accounts, use
+[graceful switching](#graceful-switching). The choices above apply **after**
+a quota limit interrupts a task and the manager switches accounts.
+
 On `relay run`, use `--failover` or `--no-failover` to override the saved
 choice for one frontend. With failover enabled, `--continuation` overrides
-the saved mode for that launch. These flags leave the defaults unchanged.
-With failover disabled, the frontend ignores the saved continuation mode
-and never sends an automatic prompt, even if another frontend triggers a switch.
+the saved choice for that launch. These flags leave the defaults unchanged.
+With failover disabled, the frontend never sends an automatic prompt,
+even if another frontend triggers a switch.
 
-| Choice | After a verified switch on exhaustion |
-|---|---|
-| `off` | Switch accounts and leave interrupted turns for review. |
-| `text` (default) | Send one `continue` if AGY saved the prompt and had yet to produce output or start a tool. |
-| `tools` | Include eligible turns with a completed or running tool. AGY can check progress and decide what to do next. |
-
-**We recommend `tools` for trusted, repeatable work**, such as running tests.
+**We recommend continuing after tool use only for work that's safe to
+repeat.** For example, if AGY started a test run before the switch, this
+setting lets it check progress and decide what to do next.
 
 ```bash
-agy-cli-manager relay run --failover --continuation tools
+agy-cli-manager relay run --failover --continuation including-tools
 ```
 
 **AGY may perform an action twice.** An external job can outlive its worker,
-or a completed action may have no saved result. Use `text` or `off` for work
-such as publishing a release or sending a message. To switch accounts while
-keeping all continuation decisions manual, run
-`agy-cli-manager relay run --failover --continuation off`.
+or a completed action may have no saved result. If AGY was publishing a
+release or sending a message, check whether the action succeeded before
+resuming. To switch accounts and wait for your review every time, run
+`agy-cli-manager relay run --failover --continuation manual`.
 
-Continuation requires an existing shared chat, an ordinary text prompt,
+Automatic resumption requires an existing shared chat, an ordinary text prompt,
 and matching worker events and saved history. The replacement resumes the
 same conversation ID. AGY records the extra `continue` in history. The relay
 never replays the original prompt or makes a second automatic attempt.
 
-- Idle and completed chats wait for your next prompt. Graceful switches
+- Completed chats wait for your next prompt. Graceful switches
   never send `continue`. A prompt blocked before generation stays local.
 - Partial replies, pending decisions, interrupted first turns, slash
   commands and uncertain history require [review](#recovery). A failed tool
   also requires review unless AGY already moved on to another tool.
-- With `--decisions`, the relay ignores saved continuation settings and
-  rejects explicit `--continuation text` or `--continuation tools`. Review
-  interrupted turns before resuming. The active backend profile controls permissions.
+- With `--decisions`, the relay always waits for your review after a switch.
+  It ignores the saved choice and rejects any command-line request to
+  resume automatically. The active backend profile controls permissions.
 
 Failed or unavailable switches [pause new work](#recovery).
 
