@@ -237,15 +237,44 @@ independent or unverified AGY sessions can block credential replacement.
 stops them and confirms shutdown before replacing credentials. One successful
 failover also satisfies any pending graceful request.
 
-| State when the switch happens | Result |
-|---|---|
-| Previously mapped chat, ordinary text saved, no output or tool activity | If this frontend enabled `--failover` and worker events agree with saved history, the replacement resumes the same ID and sends one `continue`. AGY records that prompt in history. |
-| Partial response, tool step, pending decision, interrupted first turn, slash command or `--decisions` turn | Review the interrupted turn before continuing. |
-| Idle or completed chat | Waits for your next prompt. |
-| Cached zero blocked generation before it started | Your prompt stays local. Send a fresh prompt once ready. |
+### Choose when AGY continues
 
-The relay never replays the original prompt. A failed continuation gets no
-second automatic attempt. Failed or unavailable switches [pause new work](#recovery).
+Each frontend chooses independently for this launch. Use `--continuation`
+with `--failover`. A frontend launched without `--failover` never sends an
+automatic prompt, even if another frontend triggers the switch.
+
+| Choice | After a verified switch on exhaustion |
+|---|---|
+| `off` | Switch accounts and leave interrupted turns for review. |
+| `text` (default) | Send one `continue` if AGY saved the prompt and had yet to produce output or start a tool. |
+| `tools` | Include eligible turns with a completed or running tool. AGY can check progress and decide what to do next. |
+
+**We recommend `tools` for trusted, repeatable work**, such as running tests.
+
+```bash
+agy-cli-manager relay run --failover --continuation tools
+```
+
+**AGY may perform an action twice.** An external job can outlive its worker,
+or a completed action may have no saved result. Use `text` or `off` for work
+such as publishing a release or sending a message. To switch accounts while
+keeping all continuation decisions manual, run
+`agy-cli-manager relay run --failover --continuation off`.
+
+Continuation requires an existing shared chat, an ordinary text prompt,
+and matching worker events and saved history. The replacement resumes the
+same conversation ID. AGY records the extra `continue` in history. The relay
+never replays the original prompt or makes a second automatic attempt.
+
+- Idle and completed chats wait for your next prompt. Graceful switches
+  never send `continue`. A prompt blocked before generation stays local.
+- Partial replies, pending decisions, interrupted first turns, slash
+  commands and uncertain history require [review](#recovery). A failed tool
+  also requires review unless AGY already moved on to another tool.
+- With `--decisions`, continuation is always off. Review interrupted turns
+  before resuming. The active backend profile controls permissions.
+
+Failed or unavailable switches [pause new work](#recovery).
 
 ## Chat commands
 

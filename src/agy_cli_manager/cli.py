@@ -140,7 +140,13 @@ def build_parser() -> argparse.ArgumentParser:
     relay_run.add_argument("--worker-idle-seconds", type=int, default=None,
                            help="Keep the backend warm between turns (default 300, 0 launches per turn)")
     relay_run.add_argument("--failover", action="store_true",
-                           help="Allow automatic quota switching and one 'continue' for eligible shared chats")
+                           help="Allow automatic account switching on verified quota exhaustion")
+    relay_run.add_argument("--continuation", choices=("off", "text", "tools"),
+                           help="With --failover, choose when to send one 'continue' in eligible shared chats. "
+                                "Use off to switch without continuing, text (default) to continue only before "
+                                "output or tool use, or tools to include interrupted tool work. We recommend "
+                                "tools only for trusted, repeatable work because AGY may repeat actions. "
+                                "With --decisions, continuation is always off.")
     relay_run.add_argument("agy_args", nargs=argparse.REMAINDER, help="Pass agy options after --")
     sub.add_parser("init", help="Create initial manager layout")
     sub.add_parser("dashboard", help="Open the full-screen dashboard")
@@ -2538,6 +2544,8 @@ def main() -> int:
 
             forwarded = args.agy_args
             options = {"failover": True} if args.failover else {}
+            if args.continuation is not None:
+                options["continuation_mode"] = args.continuation
             if args.titles:
                 options["keep_titles"] = True
             if args.decisions:

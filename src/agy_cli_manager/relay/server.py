@@ -125,10 +125,11 @@ class ManagedWorker:
     idle_seconds: int = 0
     persistent: PersistentWorker | None = None
     decisions: bool = False
+    continuation_mode: str | None = None
 
     def __call__(self, prompt, previous, **options):
         return backend(self.binary, prompt, previous, root=self.root, failover=self.failover,
-                       persistent=self.persistent, **options)
+                       persistent=self.persistent, continuation_mode=self.continuation_mode, **options)
 
 
 def _validate_choices(choices):
@@ -138,8 +139,9 @@ def _validate_choices(choices):
 
 
 def backend(binary, prompt, previous, *, root=None, turn=None, emit=None, peer=None, failover=False, registration=None,
-            choices=None, persistent=None, images=None):
+            choices=None, persistent=None, images=None, continuation_mode=None):
     _validate_choices(choices)
+    mode = continuation.effective_mode(failover, continuation_mode, decisions=isinstance(persistent, ACPWorker))
     content = prompt
     if images is not None:
         if not isinstance(persistent, ACPWorker) or prompt.lstrip().startswith("/"):
@@ -189,9 +191,9 @@ def backend(binary, prompt, previous, *, root=None, turn=None, emit=None, peer=N
             turn.begin(home.name, shared=(home / CONVERSATIONS).is_symlink())
             if previous != turn.previous:
                 raise AccountError("Conversation changed. Check relay history.")
-            if (failover and previous and not isinstance(persistent, ACPWorker)
+            if (mode != "off" and previous
                     and not prompt.lstrip().startswith("/") and (home / CONVERSATIONS).is_symlink()):
-                turn.checkpoint = continuation.checkpoint(home, previous)
+                turn.checkpoint = continuation.checkpoint(home, previous, mode=mode)
         try:
             control = (registration.cancellable(turn.request, peer)
                        if registration and turn and peer is not None else nullcontext())
@@ -472,7 +474,11 @@ def run(binary, root, args, worker, *, keep_titles=False):
                                            "projectResources": {}}))
         args = resolve_resume_args(args, selection, aliases)
         path = tmp + "/relay.sock"
-        registration = Registration(state, failover=isinstance(worker, ManagedWorker) and worker.failover)
+        if isinstance(worker, ManagedWorker):
+            mode = continuation.effective_mode(worker.failover, worker.continuation_mode, decisions=worker.decisions)
+            registration = Registration(state, failover=worker.failover, continuation_mode=mode)
+        else:
+            registration = Registration(state)
         with socketserver.UnixStreamServer(path, Request) as relay, registration.active():
             registration.bind_frontend(path)
             if isinstance(worker, ManagedWorker) and worker.decisions:
@@ -525,10 +531,12 @@ def run(binary, root, args, worker, *, keep_titles=False):
                     worker.persistent = None
 
 
-def main(args, *, root=None, failover=False, worker_idle_seconds=300, decisions=False, keep_titles=False):
+def main(args, *, root=None, failover=False, worker_idle_seconds=300, decisions=False, keep_titles=False,
+         continuation_mode=None):
     # Reject unsupported options before reading any profile or resolving AGY.
     # Direct callers of run() also enter through the same argument check.
     commands.launch_choices(args)
+    continuation.effective_mode(failover, continuation_mode, decisions=decisions)
     if not sys.platform.startswith("linux"):
         raise ValueError("Relay mode requires Linux and /usr/bin/bwrap.")
     if not 0 <= worker_idle_seconds <= 86400:
@@ -550,7 +558,8 @@ def main(args, *, root=None, failover=False, worker_idle_seconds=300, decisions=
         # Single print requests gain nothing from an idle worker.
         if any(arg.partition("=")[0] in ("-p", "--print", "--prompt") for arg in args):
             worker_idle_seconds = 0
-        return run(binary, root, args, ManagedWorker(binary, root, failover, worker_idle_seconds, decisions=decisions),
-                   keep_titles=keep_titles)
+        worker = ManagedWorker(binary, root, failover, worker_idle_seconds, decisions=decisions,
+                               continuation_mode=continuation_mode)
+        return run(binary, root, args, worker, keep_titles=keep_titles)
     finally:
         os.umask(previous_mask)

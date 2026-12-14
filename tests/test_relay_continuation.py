@@ -113,6 +113,90 @@ class ContinuationTests(unittest.TestCase):
         replacement.replace(self.path)
         self.assertFalse(self.cp.saved(self.home, "task"))
 
+    def step(self, cp, index, kind, state="DONE", **fields):
+        step = dict(conversation_id=self.sid, step_index=index, step_type=kind, state=state)
+        if kind == "tool":
+            name = fields.get("tool_name", "call_mcp_tool")
+            step.update(tool_name=name, tool_info={"name": name})
+        cp.observe(dict(event="step_update", step_update={**step, **fields}))
+
+    def tool_chat(self, mode="tools"):
+        cp = continuation.checkpoint(self.home, self.sid, mode=mode)
+        self.step(cp, 1, "user_input")
+        self.step(cp, 2, "system_message")
+        self.step(cp, 3, "agent_response")
+        return cp
+
+    def test_tool_interruption_requires_matching_active_or_completed_step(self):
+        cp = self.tool_chat()
+        self.assertFalse(cp.eligible(self.state, "a", self.request, interrupted=True))
+        self.step(cp, 4, "tool", "ACTIVE")
+        self.assertTrue(cp.eligible(self.state, "a", self.request, interrupted=True))
+        self.assertFalse(cp.eligible(self.state, "a", self.request))
+        with closing(sqlite3.connect(self.path)) as db:
+            with db:
+                db.executemany("INSERT INTO steps VALUES (?,?,?,?)", [
+                    (1, 14, 3, b"\x12\x04task"), (2, 101, 3, None), (3, 15, 3, None), (4, 132, 2, None)])
+            self.assertTrue(cp.saved(self.home, "task"))
+            self.assertFalse(cp.saved(self.home, "another"))
+            with db:
+                db.execute("UPDATE steps SET status=3 WHERE idx=4")
+            self.assertFalse(cp.saved(self.home, "task"))
+            self.step(cp, 4, "tool")
+            self.assertTrue(cp.eligible(self.state, "a", self.request, interrupted=True))
+            self.assertTrue(cp.saved(self.home, "task"))
+            with db:
+                db.execute("INSERT INTO steps VALUES (5,15,3,NULL)")
+            self.assertFalse(cp.saved(self.home, "task"))
+
+    def test_earlier_tool_error_must_be_followed_by_new_work(self):
+        cp = self.tool_chat()
+        self.step(cp, 4, "tool", "ACTIVE")
+        self.step(cp, 4, "tool", "ERROR")
+        self.assertFalse(cp.eligible(self.state, "a", self.request, interrupted=True))
+        self.step(cp, 5, "agent_response")
+        self.assertFalse(cp.eligible(self.state, "a", self.request, interrupted=True))
+        self.step(cp, 6, "tool", "ACTIVE")
+        self.assertTrue(cp.eligible(self.state, "a", self.request, interrupted=True))
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.executemany("INSERT INTO steps VALUES (?,?,?,?)", [
+                (1, 14, 3, b"\x12\x04task"), (2, 101, 3, None), (3, 15, 3, None),
+                (4, 132, 7, None), (5, 15, 3, None), (6, 132, 2, None)])
+        self.assertTrue(cp.saved(self.home, "task"))
+
+    def test_tools_mode_still_blocks_ambiguous_or_interactive_output(self):
+        for fields in ({"tool_name": "ask_question"}, {"tool_name": "request_permission"},
+                       {"tool_name": None}, {"tool_info": {"name": "another"}},
+                       {"state": "WAITING"}, {"text_delta": "partial"}):
+            with self.subTest(fields=fields):
+                cp = self.tool_chat()
+                self.step(cp, 4, "tool", **{"state": "ACTIVE", **fields})
+                self.assertTrue(cp.unsafe)
+        for args, fields in [((4, "tool"), {"tool_name": "different"}), ((5, "tool"), {}),
+                             ((4, "tool", "ACTIVE"), {}), ((5, "error_message"), {}),
+                             ((5, "agent_response"), {"text_delta": "partial"})]:
+            with self.subTest(args=args, fields=fields):
+                cp = self.tool_chat()
+                self.step(cp, 4, "tool", "ACTIVE")
+                self.step(cp, *args, **fields)
+                self.assertFalse(cp.eligible(self.state, "a", self.request, interrupted=True))
+                self.assertTrue(cp.unsafe)
+
+    def test_tool_mode_requires_explicit_opt_in_and_confirmed_switch(self):
+        self.assertIsNone(continuation.checkpoint(self.home, self.sid, mode="off"))
+        self.assertTrue(self.tool_chat("text").unsafe)
+        cp = self.tool_chat()
+        self.step(cp, 4, "tool", "ACTIVE")
+        self.step(cp, 4, "tool")
+        self.step(cp, 5, "error_message")
+        self.assertFalse(cp.eligible(self.state, "a", self.request))
+        cp.observe(dict(event="result", result=dict(status="ERROR", conversation_id=self.sid, response="")))
+        self.assertTrue(cp.eligible(self.state, "a", self.request))
+        self.assertFalse(cp.eligible(self.state, "a", str(uuid4())))
+        self.assertFalse(cp.eligible(self.state, "a", self.request, interrupted=True))
+        manual = dict(self.state, switch_runtime=dict(self.state["switch_runtime"], reason="manual"))
+        self.assertFalse(cp.eligible(manual, "a", self.request))
+
     def test_disconnect_or_pending_output_wins_over_switch(self):
         peer, frontend = socket.socketpair()
         stop, trigger = socket.socketpair()

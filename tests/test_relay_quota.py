@@ -94,10 +94,81 @@ else:
             db.execute("INSERT INTO steps VALUES (0,15,3,NULL)")
         return front, sid
 
-    def send(self, front, *, failover=True):
+    def send(self, front, *, failover=True, **options):
         with closing(sqlite3.connect(self.database)) as db:
             turn = Turn(db, front, str(uuid4()), resumed=True)
-            return server.backend(self.bin, "task", None, root=self.paths.root, turn=turn, failover=failover)
+            return server.backend(self.bin, "task", None, root=self.paths.root, turn=turn,
+                                  failover=failover, **options)
+
+    def quota_events(self, sid, turn, *, tool=False, peers_ready=None):
+        """Save the same native steps that the worker reports before exhaustion or interruption."""
+        steps = [("user_input", 14, 3, b"\x12\x04task")]
+        if tool:
+            steps.extend([("agent_response", 15, 3, None), ("tool", 132, 2 if peers_ready else 3, None)])
+        if not peers_ready:
+            steps.append(("error_message", 17, 3, None))
+        with closing(sqlite3.connect(self.home / CONVERSATIONS / (sid + ".db"))) as db, db:
+            db.executemany("INSERT INTO steps VALUES (?,?,?,?)",
+                           [(i, kind, status, payload) for i, (_, kind, status, payload) in enumerate(steps, 1)])
+        yield dict(event="init", conversation_id=sid)
+        for idx, (name, _, status, _) in enumerate(steps, 1):
+            step = dict(conversation_id=sid, step_index=idx, step_type=name)
+            if name == "tool":
+                step.update(tool_name="write_file", tool_info={"name": "write_file"})
+                yield dict(event="step_update", step_update=dict(step, state="ACTIVE"))
+            if status == 3:
+                yield dict(event="step_update", step_update=dict(step, state="DONE"))
+        if peers_ready:
+            peers_ready.wait()
+            self.assertTrue(select.select([turn.stop], [], [], 4)[0])
+            raise coordination.SwitchInterrupted
+        yield dict(event="result", result=dict(status="ERROR", conversation_id=sid, response="",
+                                                error="Individual quota reached"))
+
+    def test_tool_continuation_is_independent_for_owner_and_peers(self):
+        owner, peer, default = [self.mapped_chat() for _ in range(3)]
+        ready = threading.Barrier(3, timeout=5)
+        calls = []
+
+        def worker(binary, prompt, sid, env, *, turn, **kwargs):
+            account = Path(env["HOME"]).name
+            calls.append((account, sid, prompt))
+            if account == "b":
+                return sid, "done"
+            events = self.quota_events(sid, turn, tool=True, peers_ready=None if sid == owner[1] else ready)
+            return response(events, sid, turn)
+
+        with patch.object(server, "worker_turn", worker), ThreadPoolExecutor(2) as pool:
+            opted_in = pool.submit(self.send, peer[0], continuation_mode="tools")
+            unchanged = pool.submit(self.send, default[0])
+            ready.wait()
+            self.assertEqual(self.send(owner[0], continuation_mode="tools"), (owner[1], "done"))
+            self.assertEqual(opted_in.result(timeout=5), (peer[1], "done"))
+            with self.assertRaisesRegex(server.AccountError, "interrupted"):
+                unchanged.result(timeout=5)
+        self.assertCountEqual(calls, [("a", owner[1], "task"), ("a", peer[1], "task"), ("a", default[1], "task"),
+                                      ("b", owner[1], "continue"), ("b", peer[1], "continue")])
+        self.assertEqual(self.calls.read_text().splitlines(), ["usage a", "usage b"])
+        sessions = {row["conversation_id"]: row for row in list_sessions(self.database)}
+        for _, sid in (owner, peer):
+            self.assertEqual(sessions[sid]["account"], "b")
+            self.assertEqual(sessions[sid]["completed_turns"], 1)
+            self.assertIsNone(sessions[sid]["pending_request"])
+        self.assertTrue(sessions[default[1]]["pending_request"])
+
+    def test_continuation_off_switches_without_continuing_saved_text(self):
+        front, sid = self.mapped_chat()
+
+        def worker(binary, prompt, previous, env, *, turn, **kwargs):
+            self.assertEqual((Path(env["HOME"]).name, previous, prompt), ("a", sid, "task"))
+            return response(self.quota_events(sid, turn), sid, turn)
+
+        with patch.object(server, "worker_turn", worker), self.assertRaisesRegex(server.AccountError, "switched"):
+            self.send(front, continuation_mode="off")
+        self.assertEqual(manager.load_state(self.paths)["active"], "b")
+        row, = list_sessions(self.database)
+        self.assertTrue(row["pending_request"])
+        self.assertEqual(row["account"], "a")
 
     def test_simultaneous_limits_and_new_turn_during_switch(self):
         first, second, queued = [self.mapped_chat() for _ in range(3)]
@@ -116,15 +187,11 @@ else:
             calls.append((account, sid, prompt))
             if account == "b":
                 return sid, "done"
-            with closing(sqlite3.connect(turn.checkpoint.source)) as db, db:
-                db.executemany("INSERT INTO steps VALUES (?,?,3,?)", [(1, 14, b"\x12\x04task"), (2, 17, None)])
-            for idx, kind in enumerate(("user_input", "error_message"), 1):
-                turn.checkpoint.observe(dict(event="step_update", step_update=dict(
-                    conversation_id=sid, step_index=idx, step_type=kind, state="DONE")))
-            turn.checkpoint.observe(dict(event="result", result=dict(
-                status="ERROR", conversation_id=sid, response="")))
-            both.wait()
-            raise quota.WorkerFailure("quota")
+            try:
+                return response(self.quota_events(sid, turn), sid, turn)
+            except quota.WorkerFailure:
+                both.wait()
+                raise
 
         with (patch.object(server, "worker_turn", worker),
               patch.object(manager, "_activate_account_locked", paused_activation), ThreadPoolExecutor(3) as pool):

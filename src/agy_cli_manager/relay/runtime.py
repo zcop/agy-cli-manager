@@ -15,8 +15,9 @@ from agy_cli_manager.watch import get_log_watch_snapshot
 
 
 class Registration:
-    def __init__(self, state, *, failover=False):
+    def __init__(self, state, *, failover=False, continuation_mode="text"):
         self.failover = failover
+        self.continuation_mode = continuation_mode if failover else "off"
         self.stopped = False
         self.frontend_socket = None
         self.directory = state / "running"
@@ -36,7 +37,8 @@ class Registration:
         scratch = self.slot.with_suffix(".tmp")
         scratch.write_text(json.dumps({"id": self.id, "relay_pid": os.getpid(), "stopped": self.stopped,
                                        "frontend_socket": self.frontend_socket,
-                                       "started_at": self.started, "worker": worker, "failover": self.failover}))
+                                       "started_at": self.started, "worker": worker, "failover": self.failover,
+                                       "continuation_mode": self.continuation_mode}))
         scratch.replace(self.info)
 
     @contextmanager
@@ -182,6 +184,8 @@ def status(paths, workspace):
         "idle_workers": idle,
         "busy_workers": len(active_workers) - idle,
         "failover_frontends": sum(bool(item.get("failover")) for item in running),
+        "tool_continuation_frontends": sum(item.get("continuation_mode") == "tools" for item in running),
+        "text_continuation_frontends": sum(item.get("continuation_mode") == "text" for item in running),
         "live_restart_required": get_log_watch_snapshot(paths)["restart_required"],
         "active_account": active,
         "switch_mode": get_switch_mode(state),

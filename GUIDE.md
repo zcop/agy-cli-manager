@@ -199,6 +199,11 @@ By default, the manager waits for `/relay switch`. To allow automatic switches,
 enable Auto mode in both the manager and the relay. Check the effective rule
 with `agy-cli-manager relay graceful`.
 
+For verified exhaustion, `agy-cli-manager relay run --failover` can switch
+accounts mid-turn. [Choose when AGY continues](docs/RELAY.md#choose-when-agy-continues)
+with `--continuation off`, `text` (default) or `tools`. We recommend `tools`
+for repeatable tasks. AGY may repeat an interrupted action.
+
 ### Watch for exhaustion in standalone AGY
 
 With Auto mode enabled, keep the dashboard open or run `agy-cli-manager watch`

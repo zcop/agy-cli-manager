@@ -195,7 +195,10 @@ agy-cli-manager relay graceful --mode auto --wait hold --preview --json
 ```
 
 - `status` counts `frontends`, `workers`, `busy_workers` and `idle_workers`
-  in this workspace. Account state and switch decisions span workspaces
+  in this workspace. Of the `failover_frontends`, the counts
+  `text_continuation_frontends` and `tool_continuation_frontends` show how
+  many enabled each [continuation mode](RELAY.md#choose-when-agy-continues).
+  Account state and switch decisions span workspaces
   under the same root. Check `active_account`, `quota_fresh`, `switch_pending`
   and `history_migration_pending` before starting work.
 - `workers` lists running processes under `workers`. `sessions` maps

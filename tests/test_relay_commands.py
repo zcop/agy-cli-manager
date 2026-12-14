@@ -225,6 +225,37 @@ class SlashCommandTests(unittest.TestCase):
         self.assertEqual(commands.launch_choices(["--model", "gemini-3.1-pro-high", "--", "--effort=low"]),
                          {"model": "gemini-3.1-pro-high"})
 
+    def test_continuation_is_an_explicit_frontend_option(self):
+        from agy_cli_manager import cli
+
+        base = ["agy-cli-manager", "--root", str(self.paths.root), "relay", "run", "--failover"]
+        for mode in (None, "off", "text", "tools"):
+            flags = ["--continuation", mode] if mode else []
+            expected = {"continuation_mode": mode} if mode else {}
+            argv = [*base, *flags, "--", "--continue"]
+            with (self.subTest(mode=mode), patch("sys.argv", argv),
+                  patch.object(server, "main", return_value=0) as launch):
+                self.assertEqual(cli.main(), 0)
+                launch.assert_called_once_with(["--continue"], root=self.paths.root, failover=True, **expected)
+
+    def test_invalid_continuation_settings_stop_before_launch(self):
+        from agy_cli_manager import cli
+
+        base = ["agy-cli-manager", "--root", str(self.paths.root), "relay", "run"]
+        for flags, message in [
+            (["--continuation", "tools"], "requires --failover"),
+            (["--failover", "--decisions", "--continuation", "text"], "cannot be used with --decisions"),
+            (["--failover", "--decisions", "--continuation", "tools"], "cannot be used with --decisions"),
+            (["--failover", "--continuation", "unknown"], "invalid choice"),
+        ]:
+            with (self.subTest(flags=flags), patch("sys.argv", [*base, *flags]),
+                  patch.object(server, "run") as launch, redirect_stderr(io.StringIO()) as output):
+                with self.assertRaises(SystemExit) as error:
+                    cli.main()
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn(message, output.getvalue())
+                launch.assert_not_called()
+
     def test_launch_rejects_unsupported_permission_overrides(self):
         for args in (["--mode", "plan"], ["--mode=accept-edits"], ["-mode", "auto"],
                      ["--permission-mode=plan"], ["--approval-mode", "default"], ["--sandbox"],

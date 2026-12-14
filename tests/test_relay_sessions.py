@@ -149,14 +149,18 @@ class RuntimeTests(unittest.TestCase):
             paths = build_paths(Path(tmp))
             workspace = server.workspace_dir(paths.root)
             reg = runtime.Registration(workspace, failover=True)
-            with reg.active(), runtime.Registration(workspace).active():
+            tools = runtime.Registration(workspace, failover=True, continuation_mode="tools")
+            off = runtime.Registration(workspace, failover=True, continuation_mode="off")
+            with reg.active(), tools.active(), off.active(), runtime.Registration(workspace).active():
                 with reg.worker(1234, "sample"):
                     status = runtime.status(paths, workspace)
-                    self.assertEqual(status["frontends"], 2)
+                    self.assertEqual(status["frontends"], 4)
                     self.assertEqual(status["workers"], 1)
                     self.assertEqual(status["busy_workers"], 1)
                     self.assertEqual(status["idle_workers"], 0)
-                    self.assertEqual(status["failover_frontends"], 1)
+                    self.assertEqual(status["failover_frontends"], 3)
+                    self.assertEqual(status["tool_continuation_frontends"], 1)
+                    self.assertEqual(status["text_continuation_frontends"], 1)
                 self.assertEqual(runtime.workers(workspace), [])
             reg.slot.touch()
             reg.publish()
