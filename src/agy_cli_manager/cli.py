@@ -137,10 +137,28 @@ def _resume_details(mode: str) -> list[str]:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    from agy_cli_manager.failover_setup import PRESETS, TIMING
+
     parser = argparse.ArgumentParser(prog="agy-cli-manager")
     parser.add_argument("--root", type=Path, default=default_root(), help="Manager root directory")
 
     sub = parser.add_subparsers(dest="command")
+
+    setup = sub.add_parser(
+        "setup", help="Choose a failover preset or customize switching and resume",
+        description="Open guided setup in a terminal. --preset saves the choice for this manager root. "
+                    "Add --preview to check the changes without saving. Setup never shares history or switches profiles.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="\n".join(f"{name:<12} {description}" for name, description in PRESETS.items()))
+    setup.add_argument("--preset", choices=tuple(PRESETS), help="Balanced is recommended for most users")
+    setup.add_argument("--preview", action="store_true", help="Inspect a preset using local data only")
+    setup.add_argument("--json", action="store_true", help="Print the plan and prerequisite checks as JSON")
+    custom = setup.add_argument_group("Custom preset")
+    custom.add_argument("--threshold", dest="threshold_percent", type=float, metavar="PERCENT",
+                        help="Act at or below this percentage of remaining quota")
+    custom.add_argument("--at-threshold", choices=tuple(TIMING), help="How to handle low quota")
+    custom.add_argument("--on-exhaustion", choices=("notify", "switch"), help="How to handle a verified limit")
+    _resume_arguments(custom)
 
     features = sub.add_parser("features", help="List or configure optional features")
     features.add_argument("action", nargs="?", choices=("list", "enable", "disable"), default="list")
@@ -185,8 +203,8 @@ def build_parser() -> argparse.ArgumentParser:
     graceful.add_argument("--window", choices=("either", "short", "weekly"), help="Short means five hours")
     graceful.add_argument("--threshold", dest="threshold_percent", type=float, metavar="N",
                           help="Match at or below this percentage remaining (0 to 100)")
-    graceful.add_argument("--wait", choices=("hold", "idle"),
-                          help="Hold new prompts or keep accepting them until all workers are idle")
+    graceful.add_argument("--wait", choices=("hold", "idle", "immediate"),
+                          help="Hold new prompts, accept them until idle, or interrupt busy chats in auto mode")
     graceful.add_argument("--preview", action="store_true", help="Show the proposed rule without saving it")
     graceful.add_argument("--json", action="store_true")
     relay_switch = relay_commands.add_parser("switch", help="Request a graceful switch across relay workspaces")
@@ -962,6 +980,7 @@ def _draw_legend(stdscr, y: int) -> int:
 
 def _draw_action_bar(stdscr, y: int) -> int:
     actions = [
+        ("1", "Setup"),
         ("N", "Login"),
         ("I", "Import"),
         ("P", "Proxies"),
@@ -1670,6 +1689,162 @@ def _feature_dashboard(stdscr, paths) -> str:
             time.sleep(0.1)
 
 
+def _setup_command(paths, args):
+    from agy_cli_manager import failover_setup as setup
+
+    changes = {key: getattr(args, key) for key in ("threshold_percent", "at_threshold", "on_exhaustion")
+               if getattr(args, key) is not None}
+    mode = _resume_mode(args)
+    if mode is not None:
+        changes.update(resume="manual" if mode == "off" else "automatic", include_tool_work=mode == "tools")
+    if changes and args.preset != "custom":
+        raise ValueError("Use --preset custom for individual choices.")
+    if not args.preset and not args.json and not args.preview and sys.stdin.isatty() and sys.stdout.isatty():
+        if paths.state_file.exists():
+            require_feature(load_state(paths), "dashboard")
+        print(curses.wrapper(_setup_dashboard, paths, standalone=True))
+        return 0
+    apply = bool(args.preset) and not args.preview
+    if apply and args.preset == "custom" and not changes:
+        raise ValueError("Choose custom settings, or use setup without arguments for the guided menu.")
+    result = setup.configure(paths, args.preset or "balanced", apply=apply, **changes)
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        if not args.preset:
+            for name, description in setup.PRESETS.items():
+                print(f"{name.title():<12} {description}")
+            print("Use agy-cli-manager setup --preset NAME to save a choice.\n")
+        status = "Applied" if result["applied"] else "Cannot apply" if apply else "Preview"
+        print(f"{status} | {result['preset'].title()}")
+        print("\n".join(setup.summary(result)))
+        if not result["applied"]:
+            print("No changes saved.")
+    return 1 if apply and not result["applied"] else 0
+
+
+def _setup_dashboard(stdscr, paths, *, standalone=False):
+    """Guide the user from a preset through an optional draft to an explicit save."""
+    from agy_cli_manager import failover_setup as setup
+
+    if standalone:
+        _init_dashboard_colors()
+        curses.curs_set(0)
+        stdscr.keypad(True)
+    presets = tuple(setup.PRESETS)
+    index = presets.index("balanced")
+    page = "choose"
+    row = offset = 0
+    changes = {}
+    while True:
+        height, width = stdscr.getmaxyx()
+        stdscr.erase()
+        title = "Failover setup"
+        lines = []
+        preset = presets[index]
+        if page == "choose":
+            footer = "Up/Down choose | Enter review | Esc cancel"
+            lines.append(("How should the manager handle low quota?", "info"))
+            for i, (name, detail) in enumerate(setup.PRESETS.items()):
+                label = name.title() + (" (recommended)" if name == "balanced" else "")
+                lines.append((("> " if i == index else "  ") + label, "selected" if i == index else "label"))
+                lines.append(("    " + detail, "muted"))
+        elif page == "custom":
+            title += " | Custom"
+            footer = "Up/Down select | Left/Right change | Enter review | Esc back"
+            values = [
+                ("Quota remaining", f"{changes['threshold_percent']:g}%"),
+                ("At threshold", setup.TIMING[changes["at_threshold"]]),
+                ("At a verified limit", "Switch immediately" if changes["on_exhaustion"] == "switch" else "Notify me"),
+            ]
+            if changes["on_exhaustion"] == "switch":
+                values.append(("After failover", changes["resume"].title() + " resume"))
+                if changes["resume"] == "automatic":
+                    values.append(("Include tasks that used tools", "Yes" if changes["include_tool_work"] else "No"))
+            for i, (name, value) in enumerate(values):
+                lines.append((f"{'>' if i == row else ' '} {name:<30} {value}", "selected" if i == row else "info"))
+            lines.append(("", "muted"))
+            lines.append(("Idle chats wait for your next message.", "muted"))
+            if changes["include_tool_work"]:
+                lines.append((TOOL_WARNING, "warn"))
+        else:
+            title += " | Review " + preset.title()
+            footer = "Up/Down scroll | Esc back"
+            if not result["blockers"]:
+                footer = "S apply | " + footer
+            for line in setup.summary(result):
+                style = "bad" if line.startswith("Required ") else "warn" if line.startswith("Warning ") else "info"
+                lines.append((line, style))
+            if result["blockers"]:
+                title = "Setup incomplete | " + preset.title()
+
+        body = [(part, style) for line, style in lines
+                for part in textwrap.wrap(line, max(1, width - 1), break_on_hyphens=False) or [""]]
+        capacity = max(1, height - 3)
+        if page != "review":
+            cursor = next(i for i, (_, style) in enumerate(body) if style == "selected")
+            offset = max(0, min(cursor, max(offset, cursor + 1 - capacity)))
+        offset = max(0, min(offset, len(body) - capacity))
+        if len(body) > capacity:
+            title += f" | {offset + 1}-{offset + capacity}/{len(body)}"
+        _safe_addstr(stdscr, 0, 0, title, _color_attr(COLOR_SECTION, curses.A_BOLD))
+        for y, (line, style) in enumerate(body[offset:offset + capacity], 2):
+            _safe_addstr(stdscr, y, 0, line, _severity_attr(style))
+        _safe_addstr(stdscr, height - 1, 0, footer, _color_attr(COLOR_ACTIONS, curses.A_BOLD))
+        stdscr.refresh()
+        key = stdscr.getch()
+        if key == -1:
+            time.sleep(.1)
+            continue
+        if key in (27, ord("q"), ord("Q")):
+            if page == "choose" or key != 27:
+                return "Setup cancelled. No settings changed."
+            page = "custom" if page == "review" and preset == "custom" else "choose"
+            offset = 0
+            continue
+        if key in (curses.KEY_UP, ord("k"), curses.KEY_DOWN, ord("j")):
+            step = -1 if key in (curses.KEY_UP, ord("k")) else 1
+            if page == "choose":
+                index = max(0, min(index + step, len(presets) - 1))
+            elif page == "custom":
+                row = max(0, min(row + step, len(values) - 1))
+            else:
+                offset += step
+        elif page == "custom" and key in (curses.KEY_LEFT, curses.KEY_RIGHT, ord(" "), ord("+"), ord("-")):
+            direction = -1 if key in (curses.KEY_LEFT, ord("-")) else 1
+            if row == 0:
+                changes["threshold_percent"] = max(0, min(100, changes["threshold_percent"] + direction))
+            elif row == 1:
+                choices = tuple(setup.TIMING)
+                pos = choices.index(changes["at_threshold"])
+                changes["at_threshold"] = choices[(pos + direction) % len(choices)]
+            elif row == 2:
+                switch = changes["on_exhaustion"] == "notify"
+                changes["on_exhaustion"] = "switch" if switch else "notify"
+                changes["resume"] = "automatic" if switch else "manual"
+                changes["include_tool_work"] = False
+            elif row == 3:
+                changes["resume"] = "manual" if changes["resume"] == "automatic" else "automatic"
+                changes["include_tool_work"] = False
+            else:
+                changes["include_tool_work"] = not changes["include_tool_work"]
+        elif page != "review" and key in (10, 13, curses.KEY_ENTER):
+            offset = 0
+            if page == "choose":
+                changes = {}
+                if preset == "custom":
+                    changes = setup.configure(paths, preset)["settings"]
+                    page, row = "custom", 0
+                    continue
+            result = setup.configure(paths, preset, **changes)
+            page = "review"
+        elif page == "review" and key in (ord("s"), ord("S")) and not result["blockers"]:
+            result = setup.configure(paths, preset, apply=True, expected=result, **changes)
+            if result["applied"]:
+                message = f"{preset.title()} failover settings saved."
+                return message + (" Start a new relay to use all changes." if result["relay"] else "")
+
+
 def _relay_settings_dashboard(stdscr, paths) -> str:
     from agy_cli_manager.relay import settings
 
@@ -2016,7 +2191,7 @@ def _dashboard(stdscr, paths) -> int:
     refresh_idx = 0
     selected_idx = 0
     sort_idx = 0
-    message = "G opens feature settings. U refreshes usage manually."
+    message = "Press 1 for failover setup, G for features or U to check usage."
     snapshot = _refresh_dashboard_snapshot(paths)
     last_refresh = 0.0
     check_due = True
@@ -2283,8 +2458,15 @@ def _dashboard(stdscr, paths) -> int:
             continue
         if key in (ord("p"), ord("P")):
             return _proxy_dashboard(stdscr, paths)
-        if refresh_inflight_name is not None and key in map(ord, "?bBfFlL"):
+        if refresh_inflight_name is not None and key in map(ord, "1?bBfFlL"):
             message = f"Refresh in progress for {refresh_inflight_name}. Press {chr(key)} again when it finishes."
+            continue
+        if key == ord("1"):
+            try:
+                message = _setup_dashboard(stdscr, paths)
+                snapshot = _refresh_dashboard_snapshot(paths)
+            except (OSError, ValueError) as exc:
+                message = f"Setup failed. {exc}"
             continue
         if key in (ord("l"), ord("L")):
             if not features["relay"]:
@@ -2534,6 +2716,8 @@ def main() -> int:
     paths = build_paths(args.root)
 
     try:
+        if args.command == "setup":
+            return _setup_command(paths, args)
         if args.command == "features":
             if args.action == "list":
                 if args.names:

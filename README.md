@@ -36,7 +36,7 @@ See [first account setup](GUIDE.md#save-your-first-account) or [other installati
 
 | Guide | What you'll find |
 | --- | --- |
-| [User guide](GUIDE.md) | Install, add accounts, use the dashboard and [configure quota switching](GUIDE.md#quota-policy). |
+| [User guide](GUIDE.md) | Install, add accounts, use the dashboard, [choose a failover preset](GUIDE.md#set-up-failover) and [select quota pools](GUIDE.md#quota-policy). |
 | [Linux relay](docs/RELAY.md) | Start a chat, share history across accounts and recover from an interrupted switch. Requires Bubblewrap. |
 | [CLI and Python reference](docs/REFERENCE.md) | Use JSON output and the Python API in scripts and other applications. |
 

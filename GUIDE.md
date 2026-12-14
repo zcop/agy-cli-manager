@@ -4,8 +4,8 @@
 
 Start with [installation](#installation) and [save your first account](#save-your-first-account).
 Then use the [dashboard](#dashboard) or [switch from the command line](#switch-accounts).
-You can [check usage](#check-usage), [set a quota policy](#quota-policy) and
-[choose which features to use](#optional-features).
+You can [set up failover](#set-up-failover), [check usage](#check-usage),
+[set a quota policy](#quota-policy) and [choose which features to use](#optional-features).
 
 ## Installation
 
@@ -55,8 +55,8 @@ replace the final `.` in the install command with the path to the downloaded
 ## Save your first account
 
 Close existing AGY sessions first. The manager keeps one account active at
-a time. New setups default to automatic switching. Start in manual mode while
-you check your profiles.
+a time. The standalone manager defaults to automatic switching. Start in
+manual mode while you check your profiles.
 
 ```bash
 agy-cli-manager init
@@ -112,6 +112,7 @@ only changes the selection on screen. Press Enter to make it active.
 | `S`, `T` | Change sorting or the local redraw interval. |
 | `N`, `I` | Sign in to a new account or import the live profile. |
 | Enter or `A`, `R` | Activate the selected account or rotate to a standby. |
+| `1` | [Set up failover](#set-up-failover) with a preset. |
 | `W` | Toggle manual and automatic switching. |
 | `U`, `V` | Request a live usage check or view cached quota pools. |
 | `F`, `B` | Edit the quota policy or toggle it on and off. |
@@ -121,6 +122,48 @@ only changes the selection on screen. Press Enter to make it active.
 | `E`, `D` | Enable or disable an account, or remove a standby with confirmation. |
 | `P`, `G` | Open the proxy dashboard or feature settings. |
 | `Y`, `Q` | Acknowledge an AGY restart or quit the dashboard. |
+
+## Set up failover
+
+Press `1` in the dashboard or run `agy-cli-manager setup` in a terminal.
+Use ↑/↓ to choose a preset and Enter to review it. For **Custom**, use
+↑/↓ to select a setting and ←/→ to change it, then press Enter to review.
+Press `S` to apply. Esc goes back or cancels. Your saved settings stay
+unchanged until you apply.
+
+| Preset | At 10% remaining | Confirmed exhaustion | Interrupted tasks |
+| --- | --- | --- | --- |
+| Manual | Warn you | Notify you | You decide when to resume. |
+| **Balanced (recommended)** | Hold new prompts and let running tasks finish before switching | Switch immediately | Automatically resume eligible tasks before a reply or tool use. |
+| Aggressive | Interrupt running tasks and switch immediately | Switch immediately | Also resume eligible tasks that used tools. **AGY may repeat an action.** |
+
+The relay checks the threshold when a prompt arrives or a turn finishes.
+The manager verifies a standby before switching. If you selected specific
+quota pools, their ANY/ALL rule must also match when a model runs out.
+Only [eligible interrupted
+chats](docs/RELAY.md#choose-when-agy-continues) can receive `continue`. Idle chats stay idle.
+If a task's saved progress is unclear, [review it before resuming](docs/RELAY.md#recovery).
+
+Automatic setup needs the [Linux relay](docs/RELAY.md#start-a-chat) enabled,
+a usable active account and standby, and [shared history](docs/RELAY.md#share-history-between-accounts).
+Setup never migrates chats. Preview sharing with `agy-cli-manager share-history`.
+Every linked account can read the same chats. If that's appropriate, close
+the affected AGY workers and run `agy-cli-manager share-history --apply`.
+
+To inspect Balanced from the command line, run
+
+```bash
+agy-cli-manager setup --preset balanced --preview
+```
+
+Remove `--preview` to save directly. Applying a preset enables the quota
+policy and sets the manager's switching mode and threshold **even for
+standalone use**. It keeps your selected pools and ANY/ALL rule or your
+chosen family and window. Automatic presets enable scheduled usage
+checks, which can contact Google. Open relay windows keep their exhaustion
+and resume settings. Start a new chat with `agy-cli-manager relay run`
+to use all the new defaults. See [custom setup options](docs/REFERENCE.md#failover-setup)
+for other thresholds and timing choices.
 
 ## Check usage
 
@@ -195,10 +238,10 @@ stays in place. `agy-cli-manager switch-mode manual` returns control to you.
 
 With a relay open, the manager still evaluates your pool rule and chooses
 the standby. The relay shows the manager's warning inside AGY and coordinates
-the [graceful switch](docs/RELAY.md#graceful-switching) across running chats.
-By default, the manager waits for `/relay switch`. To allow automatic switches,
-enable Auto mode in both the manager and the relay. Check the effective rule
-with `agy-cli-manager relay graceful`.
+[when chats switch](docs/RELAY.md#build-an-automatic-rule). The relay waits
+for `/relay switch` by default. To allow automatic switches at the threshold,
+enable Auto mode in both the manager and the relay. Check the effective
+rule with `agy-cli-manager relay graceful`.
 
 Use `agy-cli-manager relay run --failover` to let this session trigger an
 account switch if quota runs out during a task. **Only interrupted chats

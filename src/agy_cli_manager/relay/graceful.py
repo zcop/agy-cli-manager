@@ -1,4 +1,4 @@
-"""Manual and rule-based relay switches at completed turn boundaries."""
+"""Manual and rule-based relay switches at turn boundaries."""
 from contextlib import contextmanager
 import select
 import sys
@@ -41,7 +41,7 @@ def _valid_request(pending):
 
 
 def _advance(paths, group, state, *, manual=False, binary=None):
-    """Decide under admission without interrupting or waiting on running turns."""
+    """Decide under admission and interrupt peers only for an immediate automatic rule."""
     active = state.get("active")
     if MIGRATION in state:
         return _result("blocked", RESUME, reason="history_migration")
@@ -115,21 +115,29 @@ def _advance(paths, group, state, *, manual=False, binary=None):
     if not target:
         return switch_pause.block(paths, state, trigger=manual_trigger if manual else "threshold",
                                   family=family, candidates=candidates, minimum=minimum)
+    immediate = not manual and rule["wait"] == "immediate"
     if not pending:
+        if manual and rule["wait"] == "immediate":
+            # An explicit /relay switch always lets running work finish.
+            rule = dict(rule, wait="hold")
         pending = dict(source=active, target=target, request_id=str(uuid4()), automatic=not manual,
                        rule=rule, quota_policy=policy, quota_family=quota_family,
                        started_at=manager.utc_now().isoformat())
-    if busy:
+    if busy and not immediate:
         state.pop(switch_pause.PAUSE, None)
         state[PENDING] = pending
         manager.save_state(paths, state)
         return _waiting(pending)
     try:
         quota.activate_locked(paths, state, target, pending["request_id"], family=family,
-                              reason="manual" if manual else "threshold", trigger="relay-graceful",
+                              reason="manual" if manual else "threshold",
+                              trigger="relay-threshold" if immediate else "relay-graceful",
+                              before_switch=group.interrupt if immediate and busy else None,
                               pause_trigger=manual_trigger if manual else "threshold")
     except quota.ActivationError as exc:
         return switch_pause.status(manager.load_state(paths)) or _result("blocked", str(exc))
+    if immediate:
+        return _result("switched", "Quota threshold reached. Switched to a verified standby.")
     return _result("switched", "Graceful switch complete. Chats resume on the next prompt.")
 
 

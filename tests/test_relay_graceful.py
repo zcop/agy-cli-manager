@@ -5,11 +5,12 @@ from datetime import timedelta
 import io
 import json
 from pathlib import Path
+import select
 import socket
 import sqlite3
 import sys
 import tempfile
-from threading import Event
+from threading import Barrier, Event
 from time import monotonic
 from types import SimpleNamespace
 import unittest
@@ -126,6 +127,120 @@ class GracefulTests(unittest.TestCase):
         self.assertEqual(running.result(timeout=3), "ok")
         self.assertEqual(self.state()["active"], "a")
         self.assertNotIn(graceful.PENDING, self.state())
+
+    def test_immediate_switch_resumes_only_interrupted_opted_in_work(self):
+        self.configure("immediate")
+        manager.update_quota_policy(self.paths, pools=["Argon"])
+        standby = {"Gemini Models": 90, "Argon": 90}
+        self.set_pools({"Gemini Models": 9, "Argon": 60}, standby)
+        database = self.paths.root / "sessions.sqlite"
+        chats = [(str(uuid4()), str(uuid4())) for _ in range(3)]
+        opted_in, manual, idle = chats
+        history = manager.account_dir(self.paths, "a") / server.CONVERSATIONS
+        with closing(sqlite3.connect(database)) as db:
+            completed = Turn(db, idle[0], str(uuid4()), resumed=True)
+            with db:
+                db.executemany("INSERT INTO sessions VALUES (?,?)", chats)
+            completed.begin("a", shared=True)
+            completed.complete(idle[1])
+        for _, sid in chats:
+            with closing(sqlite3.connect(history / (sid + ".db"))) as db, db:
+                db.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type, status, step_payload)")
+                db.execute("INSERT INTO steps VALUES (0,15,3,NULL)")
+
+        def start(front, failover):
+            with closing(sqlite3.connect(database)) as db:
+                turn = Turn(db, front, str(uuid4()), resumed=True)
+                return server.backend("fake", "task", None, root=self.paths.root, turn=turn, failover=failover)
+
+        ready = Barrier(3, timeout=5)
+
+        def worker(binary, prompt, sid, env, *, turn, **kwargs):
+            self.calls.append((Path(env["HOME"]).name, sid, prompt))
+            if prompt == "task":
+                with closing(sqlite3.connect(history / (sid + ".db"))) as db, db:
+                    db.execute("INSERT INTO steps VALUES (1,14,3,?)", (b"\x12\x04task",))
+                if turn.checkpoint:
+                    turn.checkpoint.observe(dict(event="step_update", step_update=dict(
+                        conversation_id=sid, step_index=1, step_type="user_input", state="DONE")))
+                ready.wait()
+                self.assertTrue(select.select([turn.stop], [], [], 4)[0])
+                self.assertEqual(self.state()["active"], "a")
+                raise coordination.SwitchInterrupted
+            return sid or str(uuid4()), "ok"
+
+        with patch.object(server, "worker_turn", worker):
+            resume = self.pool.submit(start, opted_in[0], True)
+            review = self.pool.submit(start, manual[0], False)
+            ready.wait()
+            self.set_pools({"Gemini Models": 9, "Argon": 9}, standby)
+            # The rule is global, even when this frontend has no automatic resume.
+            self.assertEqual(self.send("boundary"), "ok")
+            self.assertEqual(resume.result(timeout=3), (opted_in[1], "ok"))
+            with self.assertRaisesRegex(server.AccountError, "interrupted"):
+                review.result(timeout=3)
+        self.assertCountEqual(self.calls, [("a", opted_in[1], "task"), ("a", manual[1], "task"),
+                                          ("b", opted_in[1], "continue"), ("b", None, "boundary")])
+        with closing(sqlite3.connect(database)) as db:
+            rows = db.execute("SELECT front,account,completed IS NOT NULL FROM turns").fetchall()
+            self.assertCountEqual(rows, [(opted_in[0], "b", 1), (manual[0], "a", 0), (idle[0], "a", 1)])
+        state = self.state()
+        switch, = state["switch_history"]
+        self.assertEqual(switch["request_id"], state["switch_runtime"]["request_id"])
+        for record in (switch, state["switch_runtime"]):
+            self.assertEqual((record["trigger"], record["reason"]), ("relay-threshold", "threshold"))
+        self.refresh.assert_not_called()
+
+    def test_manual_request_still_holds_with_immediate_rule(self):
+        running = self.busy()
+        self.configure("immediate")
+        with patch.object(coordination.Group, "interrupt", side_effect=AssertionError("interrupted")):
+            result = graceful.request(self.paths)
+            self.assertEqual((result["status"], result["wait"]), ("waiting", "hold"))
+            self.release.set()
+            self.assertEqual(running.result(timeout=3), "ok")
+        switch, = self.state()["switch_history"]
+        self.assertEqual((switch["trigger"], switch["reason"]), ("relay-graceful", "manual"))
+
+    def test_immediate_on_completion_never_resumes_finished_work(self):
+        running = self.busy(failover=True)
+        self.configure("immediate")
+        with patch.object(coordination.Group, "interrupt", side_effect=AssertionError("no running peers")):
+            self.release.set()
+            self.assertEqual(running.result(timeout=3), "ok")
+        self.assertEqual(self.calls, [("a", "busy")])
+        switch, = self.state()["switch_history"]
+        self.assertEqual((switch["trigger"], switch["active"]), ("relay-threshold", "b"))
+
+    def test_immediate_without_standby_keeps_work_running_and_can_be_cancelled(self):
+        running = self.busy()
+        accounts = self.state()["accounts"]
+        accounts["b"]["enabled"] = False
+        self.configure("immediate", accounts=accounts)
+        with patch.object(coordination.Group, "interrupt", side_effect=AssertionError("interrupted")):
+            with self.assertRaisesRegex(TurnBlocked, "No eligible standby"):
+                self.send("blocked")
+            self.assertFalse(running.done())
+            self.assertEqual(graceful.status(self.state())["trigger"], "threshold")
+            self.assertIn("cancelled", self.local(" cancel"))
+            self.release.set()
+            self.assertEqual(running.result(timeout=3), "ok")
+            self.assertEqual(self.send("fresh"), "ok")
+        self.assertEqual(self.calls, [("a", "busy"), ("a", "fresh")])
+        self.assertEqual(self.state()["switch_history"], [])
+
+    def test_immediate_shutdown_failure_pauses_before_activation(self):
+        running = self.busy()
+        self.configure("immediate")
+        with patch.object(coordination.Group, "interrupt", side_effect=TimeoutError):
+            with self.assertRaisesRegex(TurnBlocked, "shutdown"):
+                self.send("blocked")
+        self.release.set()
+        self.assertEqual(running.result(timeout=3), "ok")
+        self.assertEqual(graceful.status(self.state())["reason"], "shutdown_failed")
+        self.assertEqual(self.state()["active"], "a")
+        self.assertEqual(self.state()["switch_history"], [])
+        self.assertEqual(self.calls, [("a", "busy")])
 
     def test_switch_without_accounts_explains_setup_and_stops_locally(self):
         empty = manager.build_paths(self.paths.root / "empty")

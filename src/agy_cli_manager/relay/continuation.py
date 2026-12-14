@@ -121,10 +121,13 @@ class Checkpoint:
     def eligible(self, state, previous, request, *, interrupted=False):
         switch = state.get("switch_runtime") or {}
         active = state.get("active")
+        cause = switch.get("reason"), switch.get("trigger")
+        # Only an actual stop notice can link a peer to a threshold switch.
+        if cause != ("quota", "relay") and not (interrupted and cause == ("threshold", "relay-threshold")):
+            return False
         if (self.unsafe or not self.steps or not active or active == previous
                 or state.get("pending_relay_switch") or not state.get("shared_conversations")
-                or switch.get("status") != "ready" or switch.get("reason") != "quota"
-                or switch.get("trigger") != "relay" or switch.get("request_id") != request
+                or switch.get("status") != "ready" or switch.get("request_id") != request
                 or switch.get("active") != active or switch.get("previous_active") != previous):
             return False
         # Known AGY 1.5.30 trajectories only. Do not infer safety from silence.

@@ -116,6 +116,19 @@ class RelayRuleCLITests(unittest.TestCase):
         self.assertIn("/relay switch", manual)
         self.assertEqual(self.invoke("graceful", "--json")["rule"], dict(result["rule"], mode="manual"))
 
+    def test_immediate_requires_auto_and_returning_to_manual_restores_hold(self):
+        initial = self.paths.state_file.read_bytes()
+        with redirect_stderr(io.StringIO()) as message, self.assertRaises(SystemExit) as error:
+            self.invoke("graceful", "--wait", "immediate")
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("requires --mode auto", message.getvalue())
+        self.assertEqual(self.paths.state_file.read_bytes(), initial)
+        description = self.invoke("graceful", "--mode", "auto", "--wait", "immediate")
+        self.assertIn("interrupts other running chats", description)
+        self.assertIn("Manual requests wait", description)
+        self.assertEqual(self.invoke("graceful", "--json")["rule"]["wait"], "immediate")
+        self.assertEqual(self.invoke("graceful", "--mode", "manual", "--json")["rule"], rules.DEFAULT)
+
     def test_only_changed_rules_clear_automatic_requests(self):
         for automatic in (True, False):
             state = manager.load_state(self.paths)

@@ -182,6 +182,43 @@ agy-cli-manager update-meta account1 --short-usage-status known --short-usage-va
 relay enabled or disabled. See [history sharing and recovery](RELAY.md#share-history-between-accounts)
 for privacy, backups and interrupted operations.
 
+## Failover setup
+
+Use `setup --preset` with `manual`, `balanced`, `aggressive` or `custom`.
+See [preset behavior and prerequisites](../GUIDE.md#set-up-failover).
+`--preview` checks local data only. **Omit it to save immediately.**
+
+```bash
+agy-cli-manager setup --preset balanced --preview --json
+agy-cli-manager setup --preset custom --threshold 15 --at-threshold wait \
+  --on-exhaustion switch --continuation automatic --preview --json
+```
+
+Without a preset, `setup` opens the chooser in a terminal. With `--preview`,
+`--json` or redirected input or output, it previews Balanced instead.
+Read `current` for the saved preferences and `preset` and `settings` for
+the proposed choices. A preview exits 0
+even with entries in `blockers`. A blocked save exits 1 and leaves
+`applied` false. Review `warnings` even if `applied` is true.
+Setup never switches profiles or migrates chats. The manager verifies
+standby availability again when a switch is due.
+
+`--preset custom` starts from the current settings. Specify at least one
+override to save it.
+
+| Option | Choices |
+| --- | --- |
+| `--threshold` | Percentage remaining, from 0 to 100 inclusive. |
+| `--at-threshold` | `notify` waits for your request. `wait` holds new prompts until current tasks finish. `idle` accepts prompts until all chats are idle. `immediate` interrupts running chats at the next matching check. |
+| `--on-exhaustion` | `notify` reports the limit. `switch` requests an immediate switch on confirmed exhaustion. The threshold rule can still match at zero. |
+| `--continuation` | `manual` leaves interrupted tasks for review. `automatic` lets eligible tasks resume and requires `--on-exhaustion switch`. |
+| `--include-tool-work` | Extend automatic resume to interrupted tasks that used tools. **AGY may repeat actions.** |
+
+The manager applies the switching mode and threshold to standalone use too.
+Relay [threshold rules](RELAY.md#build-an-automatic-rule) apply when a prompt
+arrives or a turn finishes. [Launch defaults](#relay-launch-defaults) apply
+to future sessions.
+
 ## Relay launch defaults
 
 Run `agy-cli-manager relay settings --json` to read the saved defaults.
@@ -250,7 +287,9 @@ agy-cli-manager relay graceful --mode auto --wait hold --preview --json
   identifies the limiting readings when the rule matches. The manager's
   `action` is `stay`, `warn` or `switch`. Status reports `graceful_quota_source`,
   `graceful_matches` and `graceful_action` for the saved configuration.
-  A `switch` decision still requires an eligible standby and a safe handoff.
+  A `switch` decision still requires an eligible standby. With
+  `--mode auto --wait immediate`, a matching check can interrupt busy
+  workers across workspaces. An explicit `relay switch` always waits.
   `graceful_switch` in the status report can be `idle`, `waiting` or
   `blocked`. While waiting, `graceful_wait` indicates whether new prompts
   are held (`hold`) or accepted until all workers are idle (`idle`).

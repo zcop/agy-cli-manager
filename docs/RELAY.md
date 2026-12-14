@@ -8,7 +8,8 @@ runs AGY in your project, uses the active saved account and saves the conversati
 
 - [Start a chat](#start-a-chat) with one account.
 - [Share history](#share-history-between-accounts) to resume a conversation across accounts.
-- [Switch between turns](#graceful-switching) or [enable failover on exhaustion](#failover-on-exhaustion).
+- [Choose a failover preset](../GUIDE.md#set-up-failover) or [build an automatic rule](#build-an-automatic-rule).
+- [Request a graceful switch](#graceful-switching) or [enable failover on exhaustion](#failover-on-exhaustion).
 - [Save relay settings](#save-relay-settings) for future launches.
 - [Use chat commands](#chat-commands), [resume a chat](#resume-a-chat) or [review tool requests](#tool-approvals).
 - [Recover a paused switch or interrupted turn](#recovery).
@@ -107,12 +108,12 @@ The original `relay share-history` command remains available with relay enabled.
 
 ## Graceful switching
 
-A graceful switch waits for current work, including tools and approvals, to
-finish. It never adds a `continue` prompt. All workspaces using the same
-manager root share one active account and one graceful rule. If you use
-`--root PATH`, put it before the subcommand in every terminal.
+An explicit `/relay switch` always waits for current work, including tools
+and approvals, to finish. It never adds a `continue` prompt. All workspaces
+using the same manager root share one active account and one threshold
+rule. If you use `--root PATH`, put it before the subcommand in every terminal.
 
-**Manual is the default.** Interactive AGY shows a local warning when the
+**The relay waits for your request by default.** Interactive AGY shows a local warning when the
 manager's [quota policy](../GUIDE.md#quota-policy) matches. The warning names
 the low pools, their limiting windows when known and the remaining percentages.
 You can keep working or request a switch with `/relay switch`. The warning
@@ -164,11 +165,13 @@ Manual requests use cached readings and can be made before the active account
 is low. The standby needs valid credentials, shared history and enough quota
 under the applicable rule. The manager rechecks eligibility before switching.
 
-### Build an automatic rule
+## Build an automatic rule
 
-Automatic switching requires manager Auto mode and an enabled
-[quota policy](../GUIDE.md#quota-policy). Check the current settings first.
-The last command previews a rule without saving it or making a live check.
+For a guided setup, [choose a preset](../GUIDE.md#set-up-failover).
+To change just the threshold rule, use `relay graceful`. Automatic switching
+requires manager Auto mode, shared history and an enabled
+[quota policy](../GUIDE.md#quota-policy). The last command below previews
+a rule without saving it or making a live check.
 
 ```bash
 agy-cli-manager switch-mode
@@ -176,8 +179,9 @@ agy-cli-manager quota-policy
 agy-cli-manager relay graceful --mode auto --wait hold --preview
 ```
 
-Remove `--preview` to save. The first frontend to observe a match at a turn
-boundary requests one switch for the whole manager root.
+Remove `--preview` to save. The first frontend to observe a match when a
+prompt arrives or a turn finishes requests one switch for the whole manager
+root. The manager rechecks the rule and verifies a standby before switching.
 
 | Setting | Options |
 |---|---|
@@ -187,10 +191,18 @@ boundary requests one switch for the whole manager root.
 | `--threshold` | Family rule only. Percentage remaining, from 0 to 100. |
 | `--wait hold` | Keep new prompts local while current turns finish. A successful switch runs held prompts on the new account. Disconnecting drops them. |
 | `--wait idle` | Accept more work on the current account until all workers are idle together. Continuous traffic can postpone the switch indefinitely. |
+| `--wait immediate` | Interrupt other running chats as soon as the relay observes a match and the manager verifies a standby. Requires `--mode auto`. |
+
+Use `agy-cli-manager relay graceful --mode auto --wait immediate` to change
+the timing without changing [resume settings](#choose-when-agy-continues).
+**A switch can interrupt tools in other workspaces.** Check for side effects
+before repeating work. A manual `/relay switch` still waits. If quota runs
+out while waiting, [failover on exhaustion](#failover-on-exhaustion) can
+interrupt the remaining tasks if enabled.
 
 The family rule requires both standby windows to exceed the manager's family
 threshold and, for automatic requests, the relay threshold. A selected pool
-policy takes precedence over those family settings for graceful switches.
+policy takes precedence over those family settings for threshold switches.
 While a relay is open, a matching pool rule found by a dashboard refresh
 or the log watcher waits for a relay turn boundary. The manager rechecks
 quota before changing accounts. Closing the last frontend restores standalone
@@ -257,7 +269,7 @@ agy-cli-manager relay run
 ```
 
 Changes apply to future launches in every workspace using this manager
-root. Open frontends keep their settings. The [graceful switch rule](#graceful-switching)
+root. Open frontends keep their settings. The [threshold rule](#build-an-automatic-rule)
 stays independent. Use `agy-cli-manager relay settings --reset` to turn
 failover off and restore the default choice below. See the
 [command reference](REFERENCE.md#relay-launch-defaults) for JSON output.
@@ -265,7 +277,8 @@ failover off and restore the default choice below. See the
 ### Choose when AGY continues
 
 **Only interrupted chats can resume automatically.** This includes the chat
-that hit the quota limit and other chats whose work the switch interrupted.
+that hit the quota limit and other chats interrupted by exhaustion or an
+[immediate threshold switch](#build-an-automatic-rule).
 Idle chats and chats that finished before the switch wait for your next message.
 
 Each open AGY window follows its own **After failover** setting.
@@ -293,8 +306,9 @@ On `relay run`, use `--failover` or `--no-failover` to override the saved
 choice for one frontend. With failover enabled, `--include-tool-work` selects
 automatic resume and checks the box. `--continuation automatic` alone clears
 the box for that launch. These flags leave the defaults unchanged.
-With failover disabled, the frontend never sends an automatic prompt,
-even if another frontend triggers a switch.
+With failover disabled, the frontend never sends an automatic prompt.
+It can still be interrupted by an immediate threshold switch or by
+another frontend triggering failover.
 
 Automatic resumption requires an existing shared chat, an ordinary text prompt,
 and matching worker events and saved history. The replacement resumes the

@@ -1,0 +1,253 @@
+"""Preview and apply a complete failover configuration without changing profiles."""
+import sys
+
+from . import manager
+from .account_readiness import AccountBlock, active_account
+from .profile_history import MIGRATION, RESUME, history_home
+
+
+PRESETS = {
+    "manual": "Warn me at 10% remaining. I choose when to switch.",
+    "balanced": "At 10%, switch after tasks finish. At zero, switch immediately.",
+    "aggressive": "Switch at 10% even during tasks. AGY may repeat tool actions.",
+    "custom": "Choose the threshold, switch timing and how to resume.",
+}
+TIMING = {
+    "notify": "Notify me and wait",
+    "wait": "Hold new prompts. Switch when tasks finish.",
+    "idle": "Accept new prompts. Switch when all chats are idle.",
+    "immediate": "Switch immediately, interrupting running tasks",
+}
+WAIT = {"notify": "hold", "wait": "hold", "idle": "idle", "immediate": "immediate"}
+
+
+def _snapshot(paths):
+    # A first look at setup must not initialize a manager or probe an account.
+    if not paths.state_file.exists():
+        return {"active": None, "accounts": {}}
+    return manager._read_state(paths)
+
+
+def _current(state, flags):
+    """Compare only preferences affected by setup, never profiles or usage samples."""
+    current = dict(switch_mode=manager.get_switch_mode(state), auto_refresh=flags["auto-refresh"],
+                   quota_policy=manager._quota_policy(state.get("quota_policy")),
+                   family_thresholds=manager._state_switch_policy(state)["family_thresholds"])
+    if flags["relay"]:
+        from .relay import rules, settings
+        current.update(relay_rule=rules.get_rule(state), relay_settings=settings.get_settings(state))
+    return current
+
+
+def _custom(current):
+    rule = current.get("relay_rule", {})
+    launch = current.get("relay_settings", {})
+    policy = current["quota_policy"]
+    threshold = rule.get("threshold_percent", current["family_thresholds"]["gemini"])
+    automatic = current["switch_mode"] == "auto" and policy["enabled"]
+    timing = "notify"
+    if automatic and rule.get("mode") == "auto":
+        timing = {"hold": "wait", "idle": "idle", "immediate": "immediate"}[rule["wait"]]
+    switch = automatic and launch.get("failover")
+    mode = launch["continuation"] if switch else "off"
+    return dict(threshold_percent=policy["threshold_percent"] if policy["configured"] else threshold,
+                at_threshold=timing, on_exhaustion="switch" if switch else "notify",
+                resume="manual" if mode == "off" else "automatic", include_tool_work=mode == "tools")
+
+
+def _choices(current, preset, changes):
+    if not isinstance(preset, str) or preset not in PRESETS:
+        raise ValueError("Unknown failover preset.")
+    if preset != "custom":
+        if changes:
+            raise ValueError("Use --preset custom to change individual choices.")
+        manual = preset == "manual"
+        return dict(threshold_percent=10.0,
+                    at_threshold={"manual": "notify", "balanced": "wait", "aggressive": "immediate"}[preset],
+                    on_exhaustion="notify" if manual else "switch",
+                    resume="manual" if manual else "automatic", include_tool_work=preset == "aggressive")
+    values = _custom(current)
+    if changes.keys() - values.keys():
+        raise ValueError("Unknown setup setting.")
+    values.update(changes)
+    threshold = values["threshold_percent"]
+    if type(threshold) not in (float, int) or not 0 <= threshold <= 100:
+        raise ValueError("Quota remaining must be between 0 and 100 percent.")
+    if (not isinstance(values["at_threshold"], str) or values["at_threshold"] not in TIMING
+            or values["on_exhaustion"] not in ("notify", "switch")
+            or values["resume"] not in ("automatic", "manual") or type(values["include_tool_work"]) is not bool):
+        raise ValueError("Invalid failover setting.")
+    if values["on_exhaustion"] == "notify":
+        if changes.get("resume") == "automatic" or changes.get("include_tool_work"):
+            raise ValueError("Automatic resume requires --on-exhaustion switch.")
+        values["resume"] = "manual"
+    if values["resume"] == "manual":
+        if changes.get("include_tool_work"):
+            raise ValueError("Including tool work requires automatic resume.")
+        values["include_tool_work"] = False
+    return values
+
+
+def _check_accounts(paths, state, family, minimum, blockers, warnings):
+    """Use the manager's local eligibility checks. Only runtime may refresh quota."""
+    if MIGRATION in state:
+        blockers.append(RESUME)
+        return
+    shared = state.get("shared_conversations")
+    active = active_account(paths, state)
+    if isinstance(active, AccountBlock):
+        if active.reason in ("empty_pool", "no_active_account"):
+            blockers.append("Add accounts with agy-cli-manager login NAME and select one with agy-cli-manager switch NAME.")
+        else:
+            blockers.append("The selected profile is unavailable. Check agy-cli-manager verify-accounts.")
+    elif shared:
+        try:
+            history_home(paths, state, active.home)
+        except (OSError, ValueError):
+            blockers.append("Check the active account's shared history with agy-cli-manager share-history.")
+
+    def linked(name):
+        if not shared:
+            return True  # Report missing accounts independently of missing history.
+        try:
+            history_home(paths, state, manager.account_dir(paths, name))
+            return True
+        except (OSError, ValueError):
+            return False
+
+    target, eligible, stale = manager._select_quota_standby(
+        paths, state, required_family=family, minimum=minimum, can_resume=linked)
+    if not eligible or len(state["accounts"]) < 2:
+        blockers.append("Add or enable a standby account and check its login and history link.")
+    elif not target:
+        reason = "Standby usage needs verification." if stale else "No standby currently meets the quota rule."
+        warnings.append(reason + " The manager must verify a standby before it can switch.")
+    if not shared:
+        blockers.append("Preview shared history with agy-cli-manager share-history. "
+                        "All linked accounts can read these chats. If you agree, run agy-cli-manager share-history --apply.")
+
+
+def _plan(paths, state, preset, changes):
+    flags = manager._feature_flags(state)
+    current = _current(state, flags)
+    values = _choices(current, preset, changes)
+    threshold = values["threshold_percent"]
+    timing = values["at_threshold"]
+    failover = values["on_exhaustion"] == "switch"
+    automatic = failover or timing != "notify"
+    policy = dict(current["quota_policy"], enabled=True, threshold_percent=threshold)
+    result = dict(preset=preset, current=current, settings=values, applied=False, blockers=[], warnings=[],
+                  switch_mode="auto" if automatic else "manual",
+                  auto_refresh=automatic or flags["auto-refresh"], relay=flags["relay"],
+                  quota_source="pools" if policy["configured"] else "family")
+    blockers, warnings = result["blockers"], result["warnings"]
+    if state.get("pending_relay_switch"):
+        blockers.append(manager.SWITCH_RECOVERY_MESSAGE)
+    if policy["configured"] and not policy["pools"]:
+        blockers.append("Select at least one quota pool with agy-cli-manager quota-policy --pool NAME.")
+    if automatic and not flags["relay"]:
+        blockers.append("Relay is disabled. Run agy-cli-manager features enable relay to use automatic relay presets.")
+    if automatic and not flags["auto-refresh"]:
+        warnings.append("This preset enables auto-refresh, which can contact Google for usage checks.")
+    if not current["quota_policy"]["enabled"]:
+        warnings.append("This preset enables the quota policy.")
+    if values["include_tool_work"]:
+        warnings.append("AGY may repeat a tool action. Choose this only for work that is safe to repeat.")
+    if timing == "immediate":
+        warnings.append("At the next matching quota check the relay can interrupt other running chats.")
+    if timing != "notify" and not failover:
+        warnings.append("A quota error only notifies you. Threshold checks can still switch at zero.")
+    if state.get("relay_switch_pause"):
+        warnings.append("A paused switch stays paused. Check agy-cli-manager relay status.")
+    proposed = dict(state, switch_mode=result["switch_mode"], quota_policy=policy)
+    if flags["relay"]:
+        from .relay import rules
+        rule = dict(current["relay_rule"], mode="manual" if timing == "notify" else "auto",
+                    threshold_percent=threshold, wait=WAIT[timing])
+        proposed["relay_graceful"] = rules.validate(rule)
+        mode = "tools" if values["include_tool_work"] else "text"
+        proposed["relay_settings"] = dict(failover=failover, continuation=mode if values["resume"] == "automatic" else "off")
+        if rule != current["relay_rule"] or policy != current["quota_policy"]:
+            proposed.pop("relay_graceful_suppressed", None)
+            pending = state.get("relay_graceful_pending")
+            if isinstance(pending, dict) and pending.get("automatic"):
+                proposed.pop("relay_graceful_pending")
+                warnings.append("Applying this change cancels the queued automatic switch.")
+        if not policy["configured"]:
+            result.update(family=rule["family"], window=rule["window"])
+    if policy["configured"]:
+        result.update(pool_count=len(policy["pools"]), match=policy["match"])
+    else:
+        result.setdefault("family", "gemini")
+        switch = manager._state_switch_policy(state)
+        switch["family_thresholds"][result["family"]] = threshold
+        proposed["switch_policy"] = switch
+    if automatic and flags["relay"]:
+        from .relay.doctor import inspect_relay
+        if not flags["auto-refresh"]:
+            features = state.get("features")
+            proposed["features"] = dict(features) if isinstance(features, dict) else {}
+            proposed["features"]["auto-refresh"] = True
+        _check_accounts(paths, proposed, result.get("family"), threshold, blockers, warnings)
+        if not inspect_relay(paths.root)["static_checks_passed"]:
+            warnings.append("Some relay prerequisites are missing. Run agy-cli-manager relay doctor before starting a chat.")
+    return result, proposed
+
+
+def configure(paths, preset, *, apply=False, expected=None, **changes):
+    """Preview locally, then recheck and commit all fields together on explicit apply."""
+    state = _snapshot(paths)
+    if not apply or not paths.state_file.exists():
+        result, _ = _plan(paths, state, preset, changes)
+        if not apply or result["blockers"]:
+            return result
+    lock = manager.manager_lock
+    if sys.platform.startswith("linux") and manager._feature_flags(state)["relay"]:
+        from .relay.coordination import admission
+        lock = admission
+    with lock(paths):
+        state = manager.load_state(paths)
+        result, proposed = _plan(paths, state, preset, changes)
+        if expected is not None and expected != result:
+            raise ValueError("Setup changed elsewhere. Review the updated choices before applying.")
+        if not result["blockers"]:
+            manager.save_state(paths, proposed)
+            result["applied"] = True
+    return result
+
+
+def summary(result):
+    """The same short review is shown in the terminal and before dashboard apply."""
+    values = result["settings"]
+    if result["quota_source"] == "pools":
+        count = result["pool_count"]
+        scope = "one selected pool" if count == 1 else f"{result['match'].upper()} of {count} selected pools"
+    else:
+        scope = "Gemini" if result["family"] == "gemini" else "Claude/GPT"
+        scope += {"either": " (either window)", "short": " (five hours)", "weekly": " (weekly)",
+                  None: ""}[result.get("window")]
+    mode = "Automatic" if result["switch_mode"] == "auto" else "Manual"
+    lines = [f"Manager switching     {mode} (also applies outside relay)",
+             f"Quota rule            {values['threshold_percent']:g}% remaining or less, {scope}"]
+    if result["relay"]:
+        lines.append(f"Relay at threshold    {TIMING[values['at_threshold']]}")
+        switch = values["on_exhaustion"] == "switch"
+        lines.append("At a verified limit   " + ("Switch immediately" if switch else "Notify me"))
+        if switch and result["quota_source"] == "pools":
+            lines.append("The selected pool rule must also match when a model runs out of quota.")
+        resume = "Manual resume"
+        if values["resume"] == "automatic":
+            resume = "Automatic resume" + (" including tool work" if values["include_tool_work"]
+                                            else " unless tools were used")
+        lines.append("Interrupted chats     " + resume)
+        if values["resume"] == "automatic":
+            lines.append("Eligible chats get one 'continue'. Review partial replies and approvals.")
+        lines.append("Idle chats wait for your next message.")
+        lines.append("The threshold applies to open chats. Restart the relay for other changes.")
+    if result["current"]["auto_refresh"]:
+        lines.append("Auto-refresh is enabled. Usage checks can contact Google.")
+    elif not result["auto_refresh"]:
+        lines.append("Auto-refresh stays off. Refresh usage manually to check the threshold.")
+    lines.extend("Warning  " + note for note in result["warnings"])
+    lines.extend("Required  " + issue for issue in result["blockers"])
+    return lines

@@ -54,6 +54,19 @@ class ContinuationTests(unittest.TestCase):
         for change in (dict(pending_relay_switch={"target": "b"}), dict(shared_conversations=None), dict(active="a")):
             self.assertFalse(self.cp.eligible(dict(self.state, **change), "a", self.request))
 
+    def test_threshold_requires_interruption_by_that_immediate_switch(self):
+        switch = dict(self.state["switch_runtime"], reason="threshold", trigger="relay-threshold")
+        state = dict(self.state, switch_runtime=switch)
+        self.step(self.cp, 1, "user_input")
+        self.assertTrue(self.cp.eligible(state, "a", self.request, interrupted=True))
+        for change in (dict(trigger="relay-graceful"), dict(reason="manual"), dict(status="switching"),
+                       dict(previous_active="c"), dict(request_id=str(uuid4()))):
+            other = dict(state, switch_runtime={**switch, **change})
+            self.assertFalse(self.cp.eligible(other, "a", self.request, interrupted=True))
+        self.turn.checkpoint = continuation.checkpoint(self.home, self.sid)
+        self.assertTrue(self.observe("user_input", "error_message"))
+        self.assertFalse(self.turn.checkpoint.eligible(state, "a", self.request))
+
     def test_unsupported_or_incomplete_turns(self):
         for extra in ["tool_call", "agent_response", "ask_question", "unknown", "user_input"]:
             self.turn.checkpoint = continuation.checkpoint(self.home, self.sid)

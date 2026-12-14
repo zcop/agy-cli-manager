@@ -1,4 +1,4 @@
-"""Local, manager-wide rules for requesting a graceful relay switch."""
+"""Local, manager-wide rules for switching at a quota threshold."""
 import sys
 
 from agy_cli_manager import manager
@@ -11,7 +11,7 @@ CHOICES = {
     "mode": ("manual", "auto"),
     "family": manager.USAGE_FAMILY_NAMES,
     "window": ("either", *manager.USAGE_WINDOW_NAMES),
-    "wait": ("hold", "idle"),
+    "wait": ("hold", "idle", "immediate"),
 }
 
 
@@ -25,6 +25,8 @@ def validate(rule):
     for key, options in CHOICES.items():
         if rule[key] not in options:
             raise ValueError(f"Invalid graceful relay {key}.")
+    if rule["wait"] == "immediate" and rule["mode"] != "auto":
+        raise ValueError("Immediate switching requires --mode auto.")
     if not _percent(rule["threshold_percent"]):
         raise ValueError("The graceful relay threshold must be between 0 and 100.")
     return dict(rule, threshold_percent=float(rule["threshold_percent"]))
@@ -74,6 +76,8 @@ def configure(paths, *, preview=False, **changes):
         state = manager.load_state(paths)
         manager.require_feature(state, "relay")
         current = get_rule(state)
+        if changes.get("mode") == "manual" and current["wait"] == "immediate":
+            changes.setdefault("wait", "hold")
         rule = validate({**current, **changes})
         saved = bool(changes) and not preview
         if saved:
@@ -109,6 +113,11 @@ def describe(rule, policy=None):
     if policy and policy["enabled"]:
         action += (f"\nManager quota policy: {policy_summary(policy)}\n"
                    "Use quota-policy to change the pools or threshold. Family and window settings are inactive.")
+    if rule["wait"] == "immediate":
+        if policy is None or policy["enabled"]:
+            action += ("\nWhen a turn starts or finishes, an automatic switch interrupts other running chats "
+                       "after verifying a standby.")
+        return action + "\nManual requests wait for current turns to finish."
     wait = ("hold new prompts until current turns finish and the switch is resolved."
             if rule["wait"] == "hold" else
             "keep accepting prompts until all workers are idle together. Continuous traffic may delay the switch indefinitely.")
