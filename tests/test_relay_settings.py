@@ -52,7 +52,7 @@ class RelaySettingsTests(unittest.TestCase):
         rule = self.invoke("graceful", "--mode", "auto", "--json")["rule"]
         original = self.paths.state_file.read_bytes()
         self.assertEqual(self.settings(), self.defaults)
-        self.assertIn("Before work starts", self.invoke("settings"))
+        self.assertIn("Automatic resume", self.invoke("settings"))
         self.assertEqual(self.paths.state_file.read_bytes(), original)
         self.assertEqual(self.settings("--failover", "on"), dict(failover=True, continuation="text"))
         self.assertEqual(self.settings("--continuation", "tools"), dict(failover=True, continuation="tools"))
@@ -66,16 +66,17 @@ class RelaySettingsTests(unittest.TestCase):
 
     def test_plain_language_choices_preserve_old_commands_and_json(self):
         for name, old, title, example in [
-            ("manual", "off", "Manual", "waits for you"),
-            ("before-reply-or-tools", "text", "Before work starts", "editing a file"),
-            ("including-tools", "tools", "Include work in progress", "running tests"),
+            ("manual", "off", "Manual resume", "wait for you to resume"),
+            ("before-reply-or-tools", "text", "Automatic resume", "editing a file"),
+            ("including-tools", "tools", "Automatic resume", "run the same tests again"),
         ]:
             with self.subTest(name=name):
                 expected = {"failover": True, "continuation": old}
                 self.assertEqual(self.settings("--failover", "on", "--continuation", name), expected)
                 self.assertEqual(self.settings("--continuation", old), expected)
                 output = self.invoke("settings")
-                self.assertIn("After switching accounts", output)
+                self.assertIn("After failover", output)
+                self.assertIn("Idle and finished chats wait for your next message.", output)
                 self.assertIn(title, output)
                 self.assertIn(example, output)
                 if sys.platform.startswith("linux"):
@@ -89,11 +90,31 @@ class RelaySettingsTests(unittest.TestCase):
                 cli.build_parser().parse_args(["relay", command, "--help"])
             self.assertEqual(exit_code.exception.code, 0)
             output = stdout.getvalue()
-            for name in ("manual", "before-reply-or-tools", "including-tools"):
-                self.assertIn("--continuation " + name, output)
-            self.assertIn("Wait for me to resume", output)
-            self.assertIn("editing a file", output)
+            self.assertIn("--continuation {manual,automatic}", output)
+            self.assertIn("Manual resume", output)
+            self.assertIn("Automatic resume", output)
+            self.assertIn("--include-tool-work", output)
+            self.assertIn("Idle and finished chats wait", output)
             self.assertIn("AGY may repeat an action", output)
+
+    def test_automatic_resume_and_tool_checkbox_are_independent(self):
+        self.assertEqual(self.settings("--continuation", "automatic"), self.defaults)
+        automatic = self.settings("--failover", "on", "--continuation", "automatic")
+        self.assertEqual(automatic, {"failover": True, "continuation": "text"})
+        opted_in = self.settings("--continuation", "automatic", "--include-tool-work")
+        self.assertEqual(opted_in, {"failover": True, "continuation": "tools"})
+        self.reject("settings", "--continuation", "manual", "--include-tool-work")
+        self.reject("settings", "--reset", "--include-tool-work")
+        self.assertEqual(self.settings(), opted_in)
+        if sys.platform.startswith("linux"):
+            self.assertEqual(self.launch("--continuation", "automatic"), (True, "text"))
+            self.assertEqual(self.launch("--continuation", "manual"), (True, "off"))
+            self.assertEqual(self.launch("--continuation", "automatic", "--include-tool-work"), (True, "tools"))
+            self.reject("run", "--continuation", "manual", "--include-tool-work")
+            self.reject("run", "--decisions", "--include-tool-work")
+            self.reject("run", "--no-failover", "--include-tool-work")
+        self.assertEqual(self.settings("--continuation", "automatic"), automatic)
+        self.assertEqual(self.settings("--include-tool-work"), opted_in)
 
     def test_incomplete_or_invalid_records_cannot_enable_failover(self):
         state = manager.load_state(self.paths)
@@ -155,25 +176,32 @@ class RelaySettingsTests(unittest.TestCase):
     def test_dashboard_saves_only_on_request_and_shares_defaults_with_cli(self):
         manager.update_features(self.paths, {"log-watch": False, "auto-refresh": False})
         before = self.paths.state_file.read_bytes()
-        draft = [ord("L"), ord(" "), cli.curses.KEY_DOWN, cli.curses.KEY_RIGHT]
+        draft = [ord("L"), ord(" "), cli.curses.KEY_DOWN, cli.curses.KEY_DOWN, cli.curses.KEY_RIGHT]
         text = self.dashboard(*draft, 27, ord("q"))
         self.assertIn("Relay Settings", text)
-        self.assertIn("After switching accounts", text)
-        self.assertIn("( ) Manual", text)
-        self.assertIn("(*) Before work starts", text)
-        self.assertIn("(*) Include work in progress", text)
+        self.assertIn("After failover", text)
+        self.assertIn("( ) Manual resume", text)
+        self.assertIn("(*) Automatic resume", text)
+        self.assertIn("[ ] Include tasks that used tools", text)
+        self.assertIn("[x] Include tasks that used tools", text)
+        self.assertIn("Idle and finished chats wait", text)
         self.assertIn("editing a file", text)
-        self.assertIn("running tests", text)
+        self.assertIn("run the same tests again", text)
         self.assertIn("AGY may repeat an action", text)
         narrow = self.dashboard(*draft, 27, ord("q"), size=(14, 42))
-        self.assertIn("(*) Include work in progress", narrow)
+        self.assertIn("Automatic resume", narrow)
+        self.assertIn("[x] Include tasks that used tools", narrow)
         self.assertIn("AGY may repeat an action", narrow)
         self.assertEqual(self.paths.state_file.read_bytes(), before)
         self.dashboard(*draft, ord("S"), ord("q"))
         self.assertEqual(self.settings(), {"failover": True, "continuation": "tools"})
-        self.settings("--continuation", "off")
         self.dashboard(ord("l"), ord("j"), cli.curses.KEY_LEFT, ord("s"), ord("q"))
-        self.assertEqual(self.settings(), {"failover": True, "continuation": "tools"})
+        self.assertEqual(self.settings(), {"failover": True, "continuation": "off"})
+        manual = self.dashboard(ord("l"), 27, ord("q"))
+        self.assertIn("(*) Manual resume", manual)
+        self.assertNotIn("Include tasks that used tools", manual)
+        self.dashboard(ord("l"), ord("j"), ord(" "), ord("s"), ord("q"))
+        self.assertEqual(self.settings(), {"failover": True, "continuation": "text"})
         self.dashboard(ord("l"), ord("D"), 27, ord("q"))
         self.assertTrue(self.settings()["failover"])
         self.dashboard(ord("l"), ord("D"), ord("s"), ord("q"))

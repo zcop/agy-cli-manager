@@ -127,6 +127,14 @@ else:
 
     def test_tool_continuation_is_independent_for_owner_and_peers(self):
         owner, peer, default = [self.mapped_chat() for _ in range(3)]
+        idle_front, idle_sid = self.mapped_chat()
+        idle = Turn(self.db, idle_front, str(uuid4()), resumed=True)
+        idle.begin("a", shared=True)
+        idle.complete(idle_sid)
+        idle_history = self.home / CONVERSATIONS / (idle_sid + ".db")
+        saved_history = idle_history.read_bytes()
+        idle_query = "SELECT * FROM turns WHERE front=?"
+        saved_turns = self.db.execute(idle_query, (idle_front,)).fetchall()
         ready = threading.Barrier(3, timeout=5)
         calls = []
 
@@ -155,6 +163,10 @@ else:
             self.assertEqual(sessions[sid]["completed_turns"], 1)
             self.assertIsNone(sessions[sid]["pending_request"])
         self.assertTrue(sessions[default[1]]["pending_request"])
+        # The exact call list above excludes the idle chat, even on the replacement account.
+        self.assertEqual(sessions[idle_sid]["frontend_id"], idle_front)
+        self.assertEqual(self.db.execute(idle_query, (idle_front,)).fetchall(), saved_turns)
+        self.assertEqual(idle_history.read_bytes(), saved_history)
 
     def test_continuation_off_switches_without_continuing_saved_text(self):
         front, sid = self.mapped_chat()

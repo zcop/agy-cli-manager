@@ -192,15 +192,21 @@ With no settings saved, the command returns
 ```
 
 Use `relay settings --failover on` or `--failover off` to enable or disable
-automatic switches when quota runs out. Use `--continuation` with
-`relay settings` or `relay run` to choose what happens after a switch.
-Both commands still accept the shorter values returned by `--json`.
+automatic switches when quota runs out. Both `relay settings` and `relay run`
+accept `--continuation manual` or `--continuation automatic`. The choice
+applies only to interrupted chats. Idle and completed chats stay idle.
 
-| After switching accounts | `--continuation` value | JSON and older commands |
+With automatic resume, `--include-tool-work` checks **Include tasks that
+used tools**. The flag also selects automatic resume on its own. Explicit
+`--continuation automatic` without the flag clears the checkbox.
+
+Saved values and JSON stay compatible with older commands.
+
+| Current command options | Older `--continuation` values still accepted | JSON `continuation` |
 |---|---|---|
-| Manual | `manual` | `off` |
-| Before work starts (default) | `before-reply-or-tools` | `text` |
-| Include work in progress | `including-tools` | `tools` |
+| `--continuation manual` | `off` | `off` |
+| `--continuation automatic` (default) | `before-reply-or-tools`, `text` | `text` |
+| `--include-tool-work` | `including-tools`, `tools` | `tools` |
 
 See [what happens to an interrupted task](RELAY.md#choose-when-agy-continues)
 for examples of each choice.
@@ -227,7 +233,8 @@ agy-cli-manager relay graceful --mode auto --wait hold --preview --json
 - `status` counts `frontends`, `workers`, `busy_workers` and `idle_workers`
   in this workspace. Of the `failover_frontends`, the counts
   `text_continuation_frontends` and `tool_continuation_frontends` show how
-  many chose each option for [resuming automatically](RELAY.md#choose-when-agy-continues).
+  many chose [automatic resume](RELAY.md#choose-when-agy-continues) with
+  the tool checkbox cleared or checked, respectively.
   Account state and switch decisions span workspaces
   under the same root. Check `active_account`, `quota_fresh`, `switch_pending`
   and `history_migration_pending` before starting work.

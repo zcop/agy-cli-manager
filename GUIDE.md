@@ -201,16 +201,15 @@ enable Auto mode in both the manager and the relay. Check the effective rule
 with `agy-cli-manager relay graceful`.
 
 Use `agy-cli-manager relay run --failover` to let this session trigger an
-account switch if quota runs out during a task. By default, AGY resumes
-automatically only if it hasn't started replying or using tools.
+account switch if quota runs out during a task. **Only interrupted chats
+can resume automatically.** Idle and completed chats wait for your next message.
 
-To [save this choice](docs/RELAY.md#save-relay-settings) for future sessions,
-press `L` in the dashboard or run
-`agy-cli-manager relay settings --failover on --continuation before-reply-or-tools`.
-Under [After switching accounts](docs/RELAY.md#choose-when-agy-continues),
-choose **Manual** to review every interruption. **Before work starts** is the
-default. Choose **Include work in progress** only for tasks that are safe
-to repeat, such as running tests.
+Press `L` in the dashboard and turn on **Failover**. Under
+[After failover](docs/RELAY.md#choose-when-agy-continues), choose **Manual resume**
+to review interrupted work yourself or **Automatic resume** to let AGY
+continue. Check **Include tasks that used tools** only for work that's safe
+to repeat. Press `S` to [save the defaults](docs/RELAY.md#save-relay-settings)
+for future sessions.
 
 ### Watch for exhaustion in standalone AGY
 

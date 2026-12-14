@@ -242,16 +242,17 @@ failover also satisfies any pending graceful request.
 ### Save relay settings
 
 Press `L` in the [dashboard](../GUIDE.md#dashboard) to open **Relay Settings**.
-Select **Failover** or **After switching accounts** with Up/Down or
-`j`/`k`. Press Space or Left/Right to change the value. Press `D` to restore
-the defaults in the draft. Save with `S` or discard changes with Esc.
+Use Up/Down or `j`/`k` to select **Failover** or **After failover**.
+Press Space or Left/Right to change the value. With **Automatic resume**
+selected, move down to **Include tasks that used tools** to change the
+checkbox. Press `D` to restore the defaults in the draft. Save with `S`
+or discard changes with Esc.
 
 Run `agy-cli-manager relay settings` to see the same choices in a terminal.
-The following commands enable failover and start a chat. If quota runs out,
-AGY resumes automatically only if it hasn't started replying or using tools.
+These commands save automatic resume with the checkbox cleared and start a chat.
 
 ```bash
-agy-cli-manager relay settings --failover on --continuation before-reply-or-tools
+agy-cli-manager relay settings --failover on --continuation automatic
 agy-cli-manager relay run
 ```
 
@@ -263,46 +264,45 @@ failover off and restore the default choice below. See the
 
 ### Choose when AGY continues
 
-**After switching accounts** controls when the relay sends one `continue`
-prompt to an interrupted chat. Idle chats always wait for your next message.
+**Only interrupted chats can resume automatically.** This includes the chat
+that hit the quota limit and other chats whose work the switch interrupted.
+Idle chats and chats that finished before the switch wait for your next message.
 
-| Dashboard choice | What happens in an interrupted chat | `--continuation` value |
-|---|---|---|
-| **Manual** | AGY waits for you to resume, even if it was just preparing an answer. | `manual` |
-| **Before work starts** (default) | AGY can continue if it hasn't started replying or using tools. If it started editing a file, it waits. | `before-reply-or-tools` |
-| **Include work in progress** | AGY can also continue if a tool is running or has finished. It might run a command again. | `including-tools` |
+Each open AGY window follows its own **After failover** setting.
 
-To let running tasks finish **before** changing accounts, use
-[graceful switching](#graceful-switching). The choices above apply **after**
-a quota limit interrupts a task and the manager switches accounts.
+- **Manual resume** (`--continuation manual`) waits for you to review the
+  interruption and resume the task.
+- **Automatic resume** (`--continuation automatic`, the default with failover)
+  sends one `continue` to each eligible interrupted chat after a successful
+  switch. By default, AGY must have saved your prompt without starting a
+  reply or using a tool.
 
-On `relay run`, use `--failover` or `--no-failover` to override the saved
-choice for one frontend. With failover enabled, `--continuation` overrides
-the saved choice for that launch. These flags leave the defaults unchanged.
-With failover disabled, the frontend never sends an automatic prompt,
-even if another frontend triggers a switch.
+Under **Automatic resume**, check **Include tasks that used tools** to also
+resume interrupted tasks where a tool was running or had finished. This is
+optional. **AGY may repeat an action**, so we recommend it only for work
+that's safe to repeat, such as running tests. If AGY was publishing a release
+or sending a message, check whether the action succeeded before resuming.
 
-**We recommend continuing after tool use only for work that's safe to
-repeat.** For example, if AGY started a test run before the switch, this
-setting lets it check progress and decide what to do next.
+To include tool work for one launch, run
 
 ```bash
-agy-cli-manager relay run --failover --continuation including-tools
+agy-cli-manager relay run --failover --include-tool-work
 ```
 
-**AGY may perform an action twice.** An external job can outlive its worker,
-or a completed action may have no saved result. If AGY was publishing a
-release or sending a message, check whether the action succeeded before
-resuming. To switch accounts and wait for your review every time, run
-`agy-cli-manager relay run --failover --continuation manual`.
+On `relay run`, use `--failover` or `--no-failover` to override the saved
+choice for one frontend. With failover enabled, `--include-tool-work` selects
+automatic resume and checks the box. `--continuation automatic` alone clears
+the box for that launch. These flags leave the defaults unchanged.
+With failover disabled, the frontend never sends an automatic prompt,
+even if another frontend triggers a switch.
 
 Automatic resumption requires an existing shared chat, an ordinary text prompt,
 and matching worker events and saved history. The replacement resumes the
 same conversation ID. AGY records the extra `continue` in history. The relay
 never replays the original prompt or makes a second automatic attempt.
 
-- Completed chats wait for your next prompt. Graceful switches
-  never send `continue`. A prompt blocked before generation stays local.
+- [Graceful switches](#graceful-switching) wait for current work to finish
+  and never send `continue`. A prompt blocked before generation stays local.
 - Partial replies, pending decisions, interrupted first turns, slash
   commands and uncertain history require [review](#recovery). A failed tool
   also requires review unless AGY already moved on to another tool.

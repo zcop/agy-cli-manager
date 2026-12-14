@@ -10,7 +10,6 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from queue import Empty, SimpleQueue
-from typing import NamedTuple
 
 from agy_cli_manager.manager import (
     _account_due_for_refresh,
@@ -83,49 +82,58 @@ Backend permissions come from the saved profile. The relay rejects --mode
 No service, firewall change, shell hook or sudo request is part of relay run."""
 
 
-class _ResumeChoice(NamedTuple):
-    option: str
-    label: str
-    description: str
-    example: str
-
-
-# Keys stay stable for saved preferences, JSON and older commands.
-CONTINUATION_OPTIONS = {
-    "off": _ResumeChoice(
-        "manual", "Manual", "Wait for me to resume.",
-        "Even if AGY was just preparing an answer, it waits for you."),
-    "text": _ResumeChoice(
-        "before-reply-or-tools", "Before work starts",
-        "Continue only if AGY hasn't started replying or using tools.",
-        "AGY can pick up a question, but it waits if it started editing a file."),
-    "tools": _ResumeChoice(
-        "including-tools", "Include work in progress",
-        "Continue even if a tool is running or has finished.",
-        "If AGY was running tests, it can check the results or run them again."),
-}
+IDLE_CHATS = "Idle and finished chats wait for your next message."
 TOOL_WARNING = "AGY may repeat an action. Recommended only for tasks safe to repeat."
+RESUME_HELP = """After failover
+  Manual resume      You decide when to resume an interrupted chat.
+  Automatic resume   The relay sends 'continue' once to each eligible chat
+                     interrupted by the quota limit or the account switch.
+
+Idle and finished chats wait for your next message.
+By default, automatic resume pauses for review if AGY started using tools.
+Use --include-tool-work to include tasks such as running tests.
+AGY may repeat an action. Choose this only for work that's safe to repeat.
+Partial replies and pending approvals always wait for your review."""
+
+
+def _resume_arguments(parser):
+    parser.add_argument("--continuation", metavar="{manual,automatic}", type=_continuation_choice,
+                        help="Choose how to resume chats interrupted by failover")
+    parser.add_argument("--include-tool-work", action="store_true",
+                        help="Enable automatic resume even if AGY started using tools")
 
 
 def _continuation_choice(value: str) -> str:
-    for mode, choice in CONTINUATION_OPTIONS.items():
-        if value in (choice.option, mode):
-            return mode
-    names = ", ".join(choice.option for choice in CONTINUATION_OPTIONS.values())
-    raise argparse.ArgumentTypeError(f"invalid choice {value!r}. Choose one of {names}.")
+    # Existing commands, stored settings and JSON keep their original meanings.
+    if value in ("manual", "off"):
+        return "off"
+    if value in ("text", "before-reply-or-tools"):
+        return "text"
+    if value in ("tools", "including-tools"):
+        return "tools"
+    if value == "automatic":
+        return value
+    raise argparse.ArgumentTypeError(f"invalid choice {value!r}. Choose manual or automatic.")
 
 
-def _continuation_help() -> str:
-    lines = ["What should AGY do after switching accounts?"]
-    for mode, choice in CONTINUATION_OPTIONS.items():
-        suffix = " (initial default)" if mode == "text" else ""
-        lines.extend([f"  {choice.label + suffix:<38} --continuation {choice.option}",
-                      f"    {choice.description}", f"    {choice.example}"])
-        if mode == "tools":
-            lines.append("    " + TOOL_WARNING)
-        lines.append("")
+def _resume_mode(args) -> str | None:
+    if args.include_tool_work:
+        if args.continuation in ("off", "text"):
+            raise ValueError("--include-tool-work conflicts with this choice. Use --continuation automatic.")
+        return "tools"
+    return "text" if args.continuation == "automatic" else args.continuation
+
+
+def _resume_details(mode: str) -> list[str]:
+    if mode == "off":
+        return ["Interrupted chats wait for you to resume them.", IDLE_CHATS]
+    lines = ["Only chats interrupted by failover get a 'continue' prompt.", IDLE_CHATS]
+    if mode == "tools":
+        lines.extend([TOOL_WARNING, "For example, AGY may run the same tests again."])
+    else:
+        lines.append("If AGY already used a tool or started editing a file, it waits for you.")
     lines.append("Partial replies and pending approvals always wait for your review.")
-    return "\n".join(lines)
+    return lines
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -160,13 +168,12 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.add_argument("--json", action="store_true")
     relay_settings = relay_commands.add_parser(
         "settings", help="Show or save failover defaults for new relay sessions",
-        formatter_class=argparse.RawDescriptionHelpFormatter, epilog=_continuation_help(),
+        formatter_class=argparse.RawDescriptionHelpFormatter, epilog=RESUME_HELP,
         description="Set defaults for future relay launches under this manager root.\n"
                     "Open sessions and graceful switch rules keep their current settings.")
     relay_settings.add_argument("--failover", choices=("on", "off"),
                                 help="Switch accounts when quota runs out (default off)")
-    relay_settings.add_argument("--continuation", metavar="WHEN", type=_continuation_choice,
-                                help="Choose when AGY resumes interrupted work if failover is enabled")
+    _resume_arguments(relay_settings)
     relay_settings.add_argument("--reset", action="store_true", help="Restore defaults and turn off failover")
     relay_settings.add_argument("--json", action="store_true", help="Print saved defaults as JSON")
     graceful = relay_commands.add_parser(
@@ -185,9 +192,10 @@ def build_parser() -> argparse.ArgumentParser:
     relay_switch = relay_commands.add_parser("switch", help="Request a graceful switch across relay workspaces")
     relay_switch.add_argument("--cancel", action="store_true", help="Cancel a pending graceful switch")
     relay_switch.add_argument("--json", action="store_true")
-    relay_run = relay_commands.add_parser("run", help="Run a foreground relay session (Linux, Bubblewrap)",
-                                           description=RELAY_PERMISSIONS, epilog=_continuation_help(),
-                                           formatter_class=argparse.RawDescriptionHelpFormatter)
+    relay_run = relay_commands.add_parser(
+        "run", help="Run a foreground relay session (Linux, Bubblewrap)", description=RELAY_PERMISSIONS,
+        epilog=RESUME_HELP + "\nWith --decisions, you always resume manually.",
+        formatter_class=argparse.RawDescriptionHelpFormatter)
     cancel = relay_commands.add_parser("cancel", help="Interrupt one busy relay request in this workspace")
     cancel.add_argument("request_id")
     approval = relay_commands.add_parser("confirm", help="Review a pending one-time backend permission")
@@ -198,9 +206,7 @@ def build_parser() -> argparse.ArgumentParser:
                            help="Keep the backend warm between turns (default 300, 0 launches per turn)")
     relay_run.add_argument("--failover", action=argparse.BooleanOptionalAction,
                            help="Override the saved failover setting for this launch (default off)")
-    relay_run.add_argument("--continuation", metavar="WHEN", type=_continuation_choice,
-                           help="Override when AGY resumes after failover for this launch. "
-                                "With --decisions, you always resume manually.")
+    _resume_arguments(relay_run)
     relay_run.add_argument("agy_args", nargs=argparse.REMAINDER, help="Pass agy options after --")
     sub.add_parser("init", help="Create initial manager layout")
     sub.add_parser("dashboard", help="Open the full-screen dashboard")
@@ -1668,59 +1674,45 @@ def _relay_settings_dashboard(stdscr, paths) -> str:
     from agy_cli_manager.relay import settings
 
     original = settings.configure(paths)
-    draft = original.copy()
+    enabled = original["failover"]
+    automatic = original["continuation"] != "off"
+    include_tools = original["continuation"] == "tools"
     selected = 0
     while True:
+        mode = ("tools" if include_tools else "text") if automatic else "off"
+        draft = {"failover": enabled, "continuation": mode}
         height, width = stdscr.getmaxyx()
         stdscr.erase()
         title = "Relay Settings | New sessions" + (" | Unsaved" if draft != original else "")
         _safe_addstr(stdscr, 0, 0, title, _color_attr(COLOR_SECTION, curses.A_BOLD))
-        enabled = draft["failover"]
-        mode = draft["continuation"]
-        failover = "Failover    " + ("ON" if enabled else "OFF")
+        failover = "Failover        " + ("ON" if enabled else "OFF")
         if width >= 65:
             failover += "    Switch accounts when quota runs out"
-        fields = (failover, "After switching accounts")
+        if width >= 64:
+            manual, auto = ("( )", "(*)") if automatic else ("(*)", "( )")
+            action = f"{manual} Manual resume    {auto} Automatic resume"
+        else:
+            action = "Automatic resume" if automatic else "Manual resume"
+        fields = [failover, f"After failover  {action}"]
+        if automatic:
+            fields.append(f"  [{'x' if include_tools else ' '}] Include tasks that used tools")
         for i, label in enumerate(fields):
             mark = ">" if selected == i else " "
             _safe_addstr(stdscr, 2 + i, 0, f"{mark} {label}",
                          _severity_attr("selected" if selected == i else "info"))
 
-        # Keep the selected action and its warning visible on short terminals.
-        compact = height < 17 or width < 68
-        y = 4
-        for key, choice in CONTINUATION_OPTIONS.items():
-            chosen = key == mode
-            if height < 12 and not chosen:
-                continue
-            marker = "(*)" if chosen else "( )"
-            _safe_addstr(stdscr, y, 4, f"{marker} {choice.label}", _severity_attr("selected" if chosen else "info"))
-            y += 1
-            if not compact:
-                _safe_addstr(stdscr, y, 8, choice.description, _severity_attr("muted"))
-                y += 1
-
-        choice = CONTINUATION_OPTIONS[mode]
-        tips = []
-        if compact:
-            tips.append((choice.description, "info"))
+        tips = _resume_details(mode)
         if not enabled:
-            tips.append(("Turn on failover to use this setting.", "muted"))
-        if mode == "tools":
-            tips.append((TOOL_WARNING, "warn"))
-        tips.append((choice.example, "info"))
-        if enabled:
-            tips.append(("A switch can interrupt work in other chats.", "warn"))
-        if mode != "off":
-            tips.append(("Partial replies and pending approvals always wait for your review.", "muted"))
-        tips.extend([("", "muted"), (settings.REQUIREMENTS, "muted"),
-                     ("Open chats keep their settings. Idle chats wait for your next message.", "muted")])
+            tips.insert(0, "Turn on failover to use this setting.")
+        else:
+            tips.append("A switch can interrupt work in other chats.")
+        tips.extend(["", settings.REQUIREMENTS, "Open chats keep their settings."])
         keys = "Up/Down select | Space change | D defaults | S save | Esc cancel"
         if width < len(keys) + 2:
             keys = "Space edit | D reset | S save | Esc"
-        if not compact:
-            y += 1
-        for tip, style in tips:
+        y = 3 + len(fields)
+        for tip in tips:
+            style = "warn" if tip == TOOL_WARNING else "muted"
             for line in textwrap.wrap(tip, max(1, width - 1)) or [""]:
                 if y >= height - 1:
                     break
@@ -1732,18 +1724,21 @@ def _relay_settings_dashboard(stdscr, paths) -> str:
         if key in (27, ord("q"), ord("Q")):
             return "Relay settings cancelled."
         if key in (curses.KEY_DOWN, ord("j")):
-            selected = 1
+            selected = min(selected + 1, len(fields) - 1)
         elif key in (curses.KEY_UP, ord("k")):
-            selected = 0
+            selected = max(0, selected - 1)
         elif key in (ord(" "), curses.KEY_LEFT, curses.KEY_RIGHT):
             if selected == 0:
-                draft["failover"] = not enabled
+                enabled = not enabled
+            elif selected == 1:
+                automatic = not automatic if key == ord(" ") else key == curses.KEY_RIGHT
             else:
-                direction = -1 if key == curses.KEY_LEFT else 1
-                modes = settings.MODES
-                draft["continuation"] = modes[(modes.index(mode) + direction) % len(modes)]
+                include_tools = not include_tools
         elif key in (ord("d"), ord("D")):
-            draft = settings.DEFAULTS.copy()
+            enabled = settings.DEFAULTS["failover"]
+            automatic = settings.DEFAULTS["continuation"] != "off"
+            include_tools = settings.DEFAULTS["continuation"] == "tools"
+            selected = 0
         elif key in (ord("s"), ord("S")):
             if draft == original:
                 return "Relay settings unchanged."
@@ -2605,24 +2600,25 @@ def main() -> int:
                 changes = {}
                 if args.failover is not None:
                     changes["failover"] = args.failover == "on"
-                if args.continuation is not None:
-                    changes["continuation"] = args.continuation
+                mode = _resume_mode(args)
+                if mode is not None:
+                    changes["continuation"] = mode
                 values = settings.configure(paths, reset=args.reset, **changes)
                 if args.json:
                     print(json.dumps(values, indent=2))
                 else:
-                    choice = CONTINUATION_OPTIONS[values["continuation"]]
+                    mode = values["continuation"]
                     print("Relay settings for new sessions")
-                    print("Failover                  ", "on" if values["failover"] else "off")
-                    print("After switching accounts  ", choice.label)
-                    print("  " + choice.description)
-                    print("  " + choice.example)
-                    if values["continuation"] == "tools":
-                        print("  " + TOOL_WARNING)
+                    print("Failover       ", "on" if values["failover"] else "off")
+                    print("After failover ", "Manual resume" if mode == "off" else "Automatic resume")
+                    if mode != "off":
+                        print("  Include tasks that used tools   ", "yes" if mode == "tools" else "no")
+                    if not values["failover"]:
+                        print("Turn on failover to use this setting.")
+                    for line in _resume_details(mode):
+                        print(line)
                     if values["failover"]:
                         print(settings.REQUIREMENTS)
-                    else:
-                        print("This choice takes effect when you turn on failover.")
                 return 0
             if args.relay_command == "graceful":
                 from agy_cli_manager.relay import rules
@@ -2726,8 +2722,9 @@ def main() -> int:
 
             forwarded = args.agy_args
             options = {"failover": args.failover} if args.failover is not None else {}
-            if args.continuation is not None:
-                options["continuation_mode"] = args.continuation
+            mode = _resume_mode(args)
+            if mode is not None:
+                options["continuation_mode"] = mode
             if args.titles:
                 options["keep_titles"] = True
             if args.decisions:
