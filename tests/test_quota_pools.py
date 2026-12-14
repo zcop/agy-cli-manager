@@ -30,7 +30,7 @@ class QuotaPoolTests(unittest.TestCase):
                 for name in ("a", "b"):
                     token = base / name / ".gemini/antigravity-cli/antigravity-oauth-token"
                     token.parent.mkdir(parents=True)
-                    token.write_text("fake-token")
+                    token.write_text(json.dumps({"token": {"access_token": "synthetic"}, "email": "user@example.com"}))
                     m.add_account(paths, name, base / name)
             screen = mock.Mock()
             screen.getmaxyx.return_value = (24, 120)
@@ -92,7 +92,7 @@ class QuotaPoolTests(unittest.TestCase):
             paths = m.build_paths(base / "manager")
             token = base / "a/.gemini/antigravity-cli/antigravity-oauth-token"
             token.parent.mkdir(parents=True)
-            token.write_text("fake-token")
+            token.write_text(json.dumps({"token": {"access_token": "synthetic"}, "email": "user@example.com"}))
             with mock.patch.object(m, "default_live_dir", return_value=base / "live/.gemini"):
                 m.ensure_layout(paths)
                 m.add_account(paths, "a", base / "a")
@@ -209,7 +209,7 @@ class QuotaPoolTests(unittest.TestCase):
                 source = base / name
                 token = source / ".gemini/antigravity-cli/antigravity-oauth-token"
                 token.parent.mkdir(parents=True)
-                token.write_text("token-" + name)
+                token.write_text(json.dumps({"token": {"access_token": name}, "email": name + "@example.com"}))
                 m.add_account(paths, name, source)
             live_token = base / "live/.gemini/antigravity-cli/antigravity-oauth-token"
             original_live = live_token.read_bytes()

@@ -12,18 +12,19 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 import math
 from pathlib import Path
 from contextlib import contextmanager
+from uuid import uuid4
 
 if os.name == "nt":
     import msvcrt
 else:
     import fcntl
 
-from agy_cli_manager.watch import get_log_watch_snapshot
+from agy_cli_manager.watch import get_log_watch_snapshot, remember_session_logs
 from agy_cli_manager.quota_policy import (
     normalize_policy as _quota_policy, evaluate as evaluate_quota_policy, timestamp as _quota_timestamp,
 )
@@ -283,8 +284,6 @@ def update_features(paths: ManagerPaths, changes: dict[str, bool]) -> dict[str, 
             # A previously queued switch must not execute when relay is
             # enabled again. Preserve the credential and migration journals.
             if state.pop("relay_graceful_pending", None) is not None:
-                from uuid import uuid4
-
                 state["relay_last_switch_stop"] = str(uuid4())
         state["features"] = {**(saved if isinstance(saved, dict) else {}), **changes}
         save_state(paths, state)
@@ -298,6 +297,10 @@ def require_feature(state: dict, name: str) -> None:
 
 def load_state(paths: ManagerPaths) -> dict:
     ensure_layout(paths)
+    return _read_state(paths)
+
+
+def _read_state(paths: ManagerPaths) -> dict:
     with paths.state_file.open("r", encoding="utf-8") as f:
         data = json.load(f)
     data.setdefault("active", None)
@@ -876,7 +879,7 @@ def _read_json_if_exists(path: Path) -> dict | list | None:
         return None
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError):
         return None
 
 
@@ -1278,12 +1281,15 @@ def _account_due_for_refresh(meta: dict, now: datetime | None = None) -> bool:
 
 
 def _eligible_switch_candidates(state: dict, exclude: str | None = None) -> list[str]:
+    # Relay turns and log watches can use the saved snapshot directly.
+    # Its display status can outlive the cooldown that produced it.
+    now = utc_now()
     return [
         name
         for name, meta in sorted(state["accounts"].items())
         if name != exclude
         and meta.get("enabled", True)
-        and meta.get("status") != "cooldown"
+        and ((until := _quota_timestamp(meta.get("cooldown_until"))) is None or until <= now)
     ]
 
 
@@ -1325,10 +1331,10 @@ def _is_usage_window_exhausted(
     value = _coerce_usage_value(window.get("value"))
     if value is None or value > threshold_percent:
         return False
-    reset_at = parse_timestamp(window.get("reset_at"))
-    if reset_at is not None and reset_at <= current:
-        return False
-    return True
+    if window.get("reset_at") is None:
+        return True
+    reset_at = _quota_timestamp(window["reset_at"])
+    return reset_at is not None and reset_at > current
 
 
 def _is_family_quota_exhausted(
@@ -1383,17 +1389,13 @@ def _refresh_failure_threshold_reached(meta: dict, threshold: int = DEFAULT_REFR
 
 
 def _coerce_usage_value(value: object) -> float | None:
-    if isinstance(value, (int, float)):
-        return float(value)
-    if isinstance(value, str):
-        raw = value.strip()
-        if not raw:
-            return None
-        try:
-            return float(raw)
-        except ValueError:
-            return None
-    return None
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return number if 0 <= number <= 100 else None
 
 
 def _candidate_usage_value(meta: dict, window_name: str, *, family: str = "gemini") -> float | None:
@@ -1418,9 +1420,9 @@ def _candidate_health_priority(health: str) -> int:
     return order.get(health, 8)
 
 
-def _family_cooldown_active(meta: dict, family: str, now: datetime | None = None) -> bool:
+def _family_cooldown_active(meta: dict, family: str | None, now: datetime | None = None) -> bool:
     cooldowns = meta.get("family_cooldowns")
-    if not isinstance(cooldowns, dict):
+    if not family or not isinstance(cooldowns, dict):
         return False
     until = parse_timestamp(cooldowns.get(family))
     return until is not None and until > (now or utc_now())
@@ -1432,13 +1434,17 @@ def _best_switch_candidate(
     *,
     exclude: str | None = None,
     required_family: str | None = None,
+    ignore_pools: bool = False,
+    considered: list[str] | None = None,
 ) -> str | None:
     policy = _state_switch_policy(state)
     strategy = policy["candidate_strategy"]
     family = _normalize_usage_family(required_family, allow_none=True)
-    threshold_percent = float(
-        policy["family_thresholds"].get(family, policy["short_usage_threshold_percent"])
-    )
+    pool_policy = _quota_policy(state.get("quota_policy"))
+    use_pools = pool_policy["configured"] and pool_policy["enabled"] and not ignore_pools
+    if family is None and not use_pools and pool_policy["enabled"]:
+        family = "gemini"
+    threshold_percent = policy["family_thresholds"][family or "gemini"]
     candidates = _eligible_switch_candidates(state, exclude=exclude)
     if not candidates:
         return None
@@ -1454,10 +1460,12 @@ def _best_switch_candidate(
             continue
         if family is not None and _family_cooldown_active(meta, family, current):
             continue
-        pool_policy = _quota_policy(state.get("quota_policy"))
-        if family is None and pool_policy["configured"] and pool_policy["enabled"]:
-            if not evaluate_quota_policy(meta, pool_policy, current)["replacement_usable"]:
-                continue
+        if considered is not None:
+            considered.append(name)
+        if use_pools and not _pool_replacement_ready(meta, pool_policy, current):
+            continue
+        if family and not _quota_current(meta, pool_policy, current, allow_legacy=True):
+            continue
 
         short_value = _candidate_usage_value(meta, "short", family=family or "gemini")
         weekly_value = _candidate_usage_value(meta, "weekly", family=family or "gemini")
@@ -1601,11 +1609,20 @@ def resolve_route(
 
         if selected_account == previous:
             return RouteResult(family, selected_family, previous, previous, None, strategy, "family_fallback")
-        if not force_switch and (get_switch_mode(state) != "auto" or _relay_has_sessions(paths, state)):
+        quota = _quota_policy(state.get("quota_policy"))
+        needs_approval = get_switch_mode(state) != "auto" or _relay_has_sessions(paths, state)
+        if current_meta and _derive_health_status(paths, previous, current_meta) not in {
+            "auth_missing", "auth_expired", "disabled", "cooldown"
+        }:
+            # Routing preferences cannot authorize automatic rotation from
+            # stale evidence or override an unmatched account-wide rule.
+            if (not quota["enabled"] or not _quota_current(current_meta, quota, now, allow_legacy=True)
+                    or (quota["configured"] and not decide_quota_failover(state, now=now).low_readings)):
+                needs_approval = True
+        if not force_switch and needs_approval:
             return RouteResult(family, selected_family, previous, previous, None, strategy, "switch_required", selected_account)
 
-        state = _activate_account_locked(paths, state, selected_account)
-        save_state(paths, state)
+        _activate_account_locked(paths, state, selected_account, commit=True)
         outcome = "account_switch" if selected_family == family else "account_and_family_fallback"
         return RouteResult(family, selected_family, previous, selected_account, selected_account, strategy, outcome)
 
@@ -1635,68 +1652,53 @@ def ensure_active_account(
     force: bool = False,
     required_family: str | None = None,
 ) -> EnsureActiveResult:
+    from .failover import plan, execute_locked
+
     family = _normalize_usage_family(required_family, allow_none=True)
-    # Keep the observed active profile, decision and mutation under one lock.
-    # In particular, a refresh must not apply a stale failure to a new profile.
     with manager_lock(paths):
         state = sync_state_from_disk(paths, load_state(paths))
-        return _ensure_active_locked(paths, state, family=family, force=force)
-
-
-def _ensure_active_locked(paths, state, *, family, force) -> EnsureActiveResult:
-    switch_mode = get_switch_mode(state)
-    active = state.get("active")
-
-    def unchanged(reason=None):
-        return EnsureActiveResult(False, switch_mode, active, active, None, reason, 0, family)
-
-    if switch_mode != "auto" and not force:
-        return unchanged()
-
-    meta = state["accounts"].get(active)
-    if not active or not isinstance(meta, dict):
-        reason = "active_missing" if active else "no_active_account"
-        selected = _best_switch_candidate(paths, state, exclude=active, required_family=family)
-        if selected:
-            if not force and _relay_has_sessions(paths, state):
-                return unchanged("awaiting_relay")
-            state = _activate_account_locked(paths, state, selected)
-            save_state(paths, state)
-        return EnsureActiveResult(bool(selected), switch_mode, active, selected, selected, reason, 0, family)
-
-    policy = _state_switch_policy(state)
-    quota = _quota_policy(state.get("quota_policy"))
-    health = _derive_health_status(paths, active, meta)
-    failed = _refresh_failure_threshold_reached(meta, threshold=policy["refresh_failure_threshold"])
-    threshold = policy["family_thresholds"][family or "gemini"]
-    now = utc_now()
-    if health in {"auth_missing", "auth_expired"}:
-        reason, cooldown = health, 60
-    elif quota["configured"] and family is None and not failed:
-        result = _apply_pool_quota_locked(paths, state, force=force)
+        mode = get_switch_mode(state)
+        if not force and mode != "auto":
+            active = state.get("active")
+            return EnsureActiveResult(False, mode, active, active, None, None, 0, family)
+        decision = plan(paths, state, family=family, force=force)
+        result = execute_locked(paths, state, decision)
+        reason = result.reason
         if result.outcome == "not_triggered":
-            return unchanged()
-        return EnsureActiveResult(bool(result.switched_to), switch_mode, active, result.active,
-                                  result.switched_to, result.reason, 0, family)
-    elif (not quota["configured"] or family is not None) and quota["enabled"] and _is_family_quota_exhausted(
-        meta, now, threshold_percent=threshold, family=family or "gemini"
-    ):
-        reason = f"{family}_quota_exhausted" if family else "quota_exhausted"
-        cooldown = _cooldown_minutes_from_family_quota(
-            meta, now, threshold_percent=threshold, family=family or "gemini"
-        )
-    elif failed:
-        reason, cooldown = "refresh_failed", 10
-    else:
-        return unchanged()
+            reason = None
+        elif result.outcome == "no_candidate" and not result.marked_bad and decision.source == "family":
+            reason = "no_candidate"
+        return EnsureActiveResult(bool(result.switched_to or result.marked_bad), mode, result.previous_active,
+                                  result.active, result.switched_to, reason, result.cooldown_minutes, family)
 
-    result = rotate_after_failure_locked(
-        paths, reason=reason, cooldown_minutes=cooldown, force_switch=force, required_family=family,
-    )
-    if result.outcome == "awaiting_relay":
-        return unchanged(result.outcome)
-    return EnsureActiveResult(bool(result.switched_to or result.previous_active), switch_mode,
-                              result.previous_active, result.active, result.switched_to, reason, cooldown, family)
+
+def preview_failover(paths: ManagerPaths, *, required_family: str | None = None, force: bool = False) -> dict:
+    """Explain ensure-active from a local snapshot, without writing state or probing AGY."""
+    from .failover import plan
+
+    family = _normalize_usage_family(required_family, allow_none=True)
+    # Don't initialize a new manager or truncate its lock file on a preview.
+    state = {"accounts": {}, "active": None}
+    if paths.state_file.is_file() and paths.accounts_dir.is_dir():
+        state = sync_state_from_disk(paths, _read_state(paths))
+    result = asdict(plan(paths, state, family=family, force=force))
+    if result["source"] == "pools":
+        policy = _quota_policy(state.get("quota_policy"))
+        result.update(match=policy["match"], threshold_percent=policy["threshold_percent"])
+    elif result["source"] == "family":
+        result["threshold_percent"] = _state_switch_policy(state)["family_thresholds"][family or "gemini"]
+    return result
+
+
+def apply_quota_event_locked(paths, state, *, force=False, cooldown_minutes=60) -> RotationResult:
+    """Apply a new standalone AGY quota event while holding the manager lock."""
+    from .failover import plan, execute_locked
+
+    if cooldown_minutes < 0:
+        raise ValueError("Cooldown minutes must be non-negative.")
+    state = sync_state_from_disk(paths, state)
+    decision = plan(paths, state, family=None, force=force, log_cooldown=cooldown_minutes)
+    return execute_locked(paths, state, decision, trigger="log-watch")
 
 
 def refresh_due_account(
@@ -2297,11 +2299,25 @@ def _parse_usage_pools(output: str) -> dict:
     return pools
 
 
+def _pool_family(name):
+    return {"gemini models": "gemini", "claude and gpt models": "other"}.get(name.casefold())
+
+
+def _pool_replacement_ready(meta, policy, now):
+    """Apply family cooldowns to known pools without disabling independent pools."""
+    evaluation = evaluate_quota_policy(meta, policy, now)
+    if not evaluation["replacement_usable"]:
+        return False
+    usable = (status == "available" and not _family_cooldown_active(meta, _pool_family(name), now)
+              for name, status in evaluation["pools"].items())
+    return all(usable) if policy["match"] == "any" else any(usable)
+
+
 def _families_from_pools(pools: dict) -> dict:
     """Project only the two shared pools into the compatibility API."""
     families = _default_usage_families()
     for pool, limits in pools.items():
-        family = {"gemini models": "gemini", "claude and gpt models": "other"}.get(pool.casefold())
+        family = _pool_family(pool)
         if not family:
             continue
         for limit in limits:
@@ -2319,19 +2335,24 @@ def get_quota_policy(paths: ManagerPaths) -> dict:
 
 def decide_quota_failover(
     state: dict, *, family: str = "gemini", window: str = "either",
-    threshold_percent: float = DEFAULT_SHORT_SWITCH_THRESHOLD_PERCENT,
+    threshold_percent: float | None = None,
     allow_automatic: bool = True, exhaustion: bool = False, now: datetime | None = None,
+    allow_legacy: bool = False,
 ) -> QuotaDecision:
     """Evaluate cached evidence without changing accounts, making requests or taking locks.
 
     Manager Manual mode always requires approval. Callers can also opt out
-    of automatic switching.
+    of automatic switching. Family checks use the saved threshold unless
+    explicitly overridden. Standalone checks can accept untimed legacy
+    metadata. Named pools and verified exhaustion always require fresh data.
     Exhaustion additionally requires zero quota for the model in use and
     requires that same family on the replacement.
     """
     family = _normalize_usage_family(family)
     if window not in ("either", *USAGE_WINDOW_NAMES):
         raise ValueError("Invalid quota window.")
+    if threshold_percent is None:
+        threshold_percent = _state_switch_policy(state)["family_thresholds"][family]
     if type(threshold_percent) not in (int, float) or not 0 <= threshold_percent <= 100:
         raise ValueError("Invalid quota threshold.")
     policy = _quota_policy(state.get("quota_policy"))
@@ -2345,13 +2366,15 @@ def decide_quota_failover(
     active, accounts = state.get("active"), state.get("accounts")
     meta = accounts.get(active) if isinstance(active, str) and active and isinstance(accounts, dict) else None
     now = now or utc_now()
-    if isinstance(meta, dict) and now.tzinfo and _quota_current(meta, policy, now):
+    legacy = (allow_legacy and not pools and not exhaustion and isinstance(meta, dict)
+              and meta.get("quota_pools_refreshed_at") is None)
+    if isinstance(meta, dict) and now.tzinfo and _quota_current(meta, policy, now, allow_legacy=legacy):
         if pools:
             result = evaluate_quota_policy(meta, policy, now)
             if result["triggered"]:
                 readings = result["limiting"]
         elif not exhaustion:
-            readings = _family_quota_readings(meta, family, window, threshold_percent, now)
+            readings = _family_quota_readings(meta, family, window, threshold_percent, now, allow_legacy=legacy)
         if exhaustion:
             if not _is_family_quota_exhausted(meta, now, threshold_percent=0, family=family):
                 readings = {}
@@ -2363,20 +2386,27 @@ def decide_quota_failover(
                          family if exhaustion or not pools else None, automatic)
 
 
-def _quota_current(meta, policy, now):
-    checked = _quota_timestamp(meta.get("quota_pools_refreshed_at"))
+def _quota_current(meta, policy, now, *, allow_legacy=False):
+    value = meta.get("quota_pools_refreshed_at")
+    if allow_legacy and value is None:
+        # Family-only callers may provide untimed legacy windows. Never
+        # treat a malformed, future or stale timestamp as an untimed one.
+        value = meta.get("last_live_check_at")
+        if value is None:
+            return True
+    checked = _quota_timestamp(value)
     return checked is not None and 0 <= (now - checked).total_seconds() <= policy["max_age_seconds"]
 
 
-def _family_quota_readings(meta, family, window, threshold, now):
+def _family_quota_readings(meta, family, window, threshold, now, *, allow_legacy=False):
     lowest = None
     for name, reading in _usage_windows_for_family(meta, family).items():
         if window not in ("either", name):
             continue
-        value = reading["value"]
+        value = _coerce_usage_value(reading["value"]) if allow_legacy else reading["value"]
         reset = _quota_timestamp(reading["reset_at"])
-        if (reading["status"] == "known" and type(value) in (int, float)
-                and 0 <= value <= threshold and reset and reset > now):
+        if (reading["status"] == "known" and type(value) in (int, float) and 0 <= value <= threshold
+                and ((reset and reset > now) or (allow_legacy and reading["reset_at"] is None))):
             if lowest is None or value < lowest[1]:
                 lowest = name, value
     if lowest is None:
@@ -2392,7 +2422,10 @@ def update_quota_policy(paths: ManagerPaths, **changes) -> dict:
         raise ValueError("Unknown quota policy field.")
     with manager_lock(paths):
         state = load_state(paths)
-        raw = {**_quota_policy(state.get("quota_policy")), **changes, "configured": True}
+        raw = {**_quota_policy(state.get("quota_policy")), **changes}
+        # Toggling failover alone must preserve the family or named-pool rule.
+        if set(changes) - {"enabled"}:
+            raw["configured"] = True
         policy = _quota_policy(raw)
         for key in changes:
             if raw[key] != policy[key] and key != "pools":
@@ -2400,7 +2433,7 @@ def update_quota_policy(paths: ManagerPaths, **changes) -> dict:
         if "pools" in changes and (not isinstance(changes["pools"], list) or
                                    any(not isinstance(x, str) or not x.strip() for x in changes["pools"])):
             raise ValueError("Pools must be a list of nonempty names.")
-        if policy["enabled"] and not policy["pools"]:
+        if policy["configured"] and policy["enabled"] and not policy["pools"]:
             raise ValueError("Select at least one quota pool before enabling quota failover.")
         state["quota_policy"] = policy
         save_state(paths, state)
@@ -2446,7 +2479,7 @@ def _select_quota_standby(paths, state, *, required_family=None, minimum=0, can_
                 stale = name
             continue
         if policy["enabled"] and policy["configured"]:
-            if not evaluate_quota_policy(meta, policy, now)["replacement_usable"]:
+            if not _pool_replacement_ready(meta, policy, now):
                 continue
         elif family is None:
             continue
@@ -2476,7 +2509,7 @@ def _pool_shortfall(state, candidates):
     return ("no_quota" if exhausted else "low_quota"), min(resets).isoformat()
 
 
-def _standby_shortfall(state, candidates, family, minimum):
+def _standby_shortfall(state, candidates, family, minimum, *, allow_legacy=False):
     """Explain a rejected selection without treating unknown usage as exhaustion."""
     if not state["accounts"]:
         return "no_account", None
@@ -2493,7 +2526,7 @@ def _standby_shortfall(state, candidates, family, minimum):
     exhausted = True
     for name in candidates:
         meta = state["accounts"][name]
-        if not _quota_current(meta, policy, now):
+        if not _quota_current(meta, policy, now, allow_legacy=allow_legacy):
             return "unverified", None
         limits = []
         for window in _usage_windows_for_family(meta, family).values():
@@ -2524,29 +2557,6 @@ def _relay_has_sessions(paths: ManagerPaths, state: dict) -> bool:
     from agy_cli_manager.relay.runtime import registrations
 
     return any(registrations(run.parent) for run in root.glob("*/running"))
-
-
-def _apply_pool_quota_locked(paths, state, *, force=False, trigger="quota-policy") -> RotationResult:
-    """Caller holds manager lock. Keep the active profile if no proven replacement exists."""
-    previous = state.get("active")
-    result = RotationResult(previous, previous, None, False, "pool_quota_exhausted", 0, "not_triggered")
-    now = utc_now()
-    decision = decide_quota_failover(state, now=now)
-    if decision.source != "pools" or not decision.low_readings or (not force and decision.action != "switch"):
-        return result
-    if not force and _relay_has_sessions(paths, state):
-        return RotationResult(previous, previous, None, False, "awaiting_relay", 0, "awaiting_relay")
-    selected, _, _ = _select_quota_standby(paths, state, required_family=decision.required_family)
-    if selected:
-        state = _activate_account_locked(paths, state, selected)
-    outcome = "switched" if selected else "no_candidate"
-    _mark_switch_runtime(state, status="ready" if selected else "no_candidate",
-                         reason=result.reason, trigger=trigger, active=state.get("active"),
-                         previous_active=previous, started_at=now.isoformat(), completed_at=utc_now().isoformat())
-    _append_switch_history(state, reason=result.reason, trigger=trigger, request_id=None, previous_active=previous,
-                           active=state.get("active"), switched_to=selected, outcome=outcome, cooldown_minutes=0)
-    save_state(paths, state)
-    return RotationResult(previous, state.get("active"), selected, False, result.reason, 0, outcome)
 
 
 def get_account_quota_pools(paths: ManagerPaths, name: str | None = None) -> dict:
@@ -2742,7 +2752,7 @@ def _derive_health_status(paths: ManagerPaths, name: str, meta: dict) -> str:
                 return "auth_expired"
             return "stale"
     except ValueError:
-        pass
+        return "auth_missing"
     if meta.get("last_live_check_error"):
         return "refresh_failed"
     next_live_check_at = parse_timestamp(meta.get("next_live_check_at"))
@@ -2792,10 +2802,10 @@ def verify_account(paths: ManagerPaths, name: str, meta: dict) -> dict:
         problem_status = "cooldown"
         recommended_action = "wait"
         summary = f"Account is in cooldown until {cooldown_until.isoformat()}."
-    elif not has_artifacts:
+    elif not has_artifacts or not has_access_token:
         problem_status = "missing_auth"
         recommended_action = "relogin"
-        summary = "Managed auth files are missing."
+        summary = "Managed credentials are missing or invalid."
     elif health_status == "auth_expired" or (has_access_token and access_token_expired and not has_refresh_token):
         problem_status = "logged_out"
         recommended_action = "relogin"
@@ -3048,7 +3058,7 @@ def _stop_idle_relay_workers(paths: ManagerPaths, state: dict) -> None:
             raise ValueError("Could not confirm idle relay worker shutdown. Retry the switch.") from exc
 
 
-def _activate_account_locked(paths: ManagerPaths, state: dict, name: str, *, relay_switch=None) -> dict:
+def _activate_account_locked(paths: ManagerPaths, state: dict, name: str, *, relay_switch=None, commit=False) -> dict:
     _require_confirmed_profile(state)
     source_home = account_dir(paths, name)
     source_profile = _resolve_profile_source(source_home)
@@ -3083,10 +3093,15 @@ def _activate_account_locked(paths: ManagerPaths, state: dict, name: str, *, rel
     else:
         source_blob = None
 
+    if state.get("active") != name and _feature_flags(state)["log-watch"]:
+        remember_session_logs(paths.root, live_dir)
     # Publish intent only after preflight. The final state replacement commits
     # the new account and removes the marker together. No token is journaled.
     if relay_switch is not None:
         save_state(paths, dict(state, pending_relay_switch=relay_switch))
+    # Log cursors belong to the credentials under which AGY started.
+    publishing = False
+    activation_id = str(uuid4()) if state.get("active") != name else state.get("activation_id")
     try:
         if source_blob is not None:
             from agy_cli_manager.credential_store import write_linux_live_credential
@@ -3095,7 +3110,19 @@ def _activate_account_locked(paths: ManagerPaths, state: dict, name: str, *, rel
         if live_dir is not None:
             _copy_account_profile(source_home, live_dir.parent)
         _copy_account_profile(source_home, paths.runtime_dir)
+        activated = dict(state, active=name, activation_id=activation_id)
+        # A request to leave the old profile cannot authorize a later switch.
+        activated.pop("relay_graceful_pending", None)
+        activated.pop("relay_switch_pause", None)
+        activated = sync_state_from_disk(paths, activated)
+        if commit:
+            publishing = True
+            save_state(paths, activated)
+        return activated
     except BaseException:
+        # An interrupt after os.replace has already committed this activation.
+        if publishing and _read_state(paths).get("activation_id") == activation_id:
+            raise
         restored = True
         if backend == "secret-service" and live_dir is not None:
             from agy_cli_manager.credential_store import restore_linux_live_credential
@@ -3110,12 +3137,6 @@ def _activate_account_locked(paths: ManagerPaths, state: dict, name: str, *, rel
         if relay_switch is not None and restored:
             save_state(paths, state)
         raise
-
-    state["active"] = name
-    # A request to leave the old profile cannot authorize a later switch.
-    state.pop("relay_graceful_pending", None)
-    state.pop("relay_switch_pause", None)
-    return sync_state_from_disk(paths, state)
 
 
 def _record_coordinated_switch(state, intent, *, trigger, outcome):
@@ -3197,8 +3218,7 @@ def switch_next(paths: ManagerPaths) -> str:
             raise ValueError("No eligible standby account is available.")
         if len(candidates) == 1 and current == target:
             raise ValueError("Only one eligible account is available.")
-        state = _activate_account_locked(paths, state, target)
-        save_state(paths, state)
+        _activate_account_locked(paths, state, target, commit=True)
         return target
 
 
@@ -3545,26 +3565,24 @@ def update_account_runtime_metadata(
         meta = state["accounts"].get(name)
         if meta is None:
             raise ValueError(f"Account not found: {name}")
-        windows = _normalize_usage_windows(meta)
-        if usage_status is not None:
-            windows["short"]["status"] = usage_status
-        if usage_value is not None:
-            windows["short"]["value"] = usage_value
-        if reset_at is not None:
-            windows["short"]["reset_at"] = _normalize_timestamp(reset_at)
-        if short_usage_status is not None:
-            windows["short"]["status"] = short_usage_status
-        if short_usage_value is not None:
-            windows["short"]["value"] = short_usage_value
-        if short_reset_at is not None:
-            windows["short"]["reset_at"] = _normalize_timestamp(short_reset_at)
-        if weekly_usage_status is not None:
-            windows["weekly"]["status"] = weekly_usage_status
-        if weekly_usage_value is not None:
-            windows["weekly"]["value"] = weekly_usage_value
-        if weekly_reset_at is not None:
-            windows["weekly"]["reset_at"] = _normalize_timestamp(weekly_reset_at)
-        meta["usage_windows"] = windows
+        # Write the canonical family first. A metadata edit is independent of
+        # the last native pool refresh and cannot make that reading fresh.
+        windows = meta["usage_families"]["gemini"]
+        for key, status, value, reset in (
+            ("short", short_usage_status if short_usage_status is not None else usage_status,
+             short_usage_value if short_usage_value is not None else usage_value,
+             short_reset_at if short_reset_at is not None else reset_at),
+            ("weekly", weekly_usage_status, weekly_usage_value, weekly_reset_at),
+        ):
+            if status is not None:
+                windows[key]["status"] = status
+            if value is not None:
+                remaining = _coerce_usage_value(value)
+                if remaining is None:
+                    raise ValueError(f"{key} usage must be a percentage between 0 and 100.")
+                windows[key]["value"] = remaining
+            if reset is not None:
+                windows[key]["reset_at"] = _normalize_timestamp(reset)
         _sync_legacy_usage_fields(meta)
         if health_status is not None:
             meta["health_status"] = health_status
@@ -3659,16 +3677,16 @@ def rotate_after_failure_locked(
     switch_mode = get_switch_mode(state)
     runtime = _normalize_switch_runtime(state.get("switch_runtime"))
     now = utc_now()
-    now_iso = now.isoformat()
 
     last_completed_at = parse_timestamp(runtime.get("last_completed_at"))
     if (
         dedupe_seconds > 0
         and runtime.get("status") == "ready"
+        and runtime.get("active") == state.get("active")
         and runtime.get("reason") == reason
         and runtime.get("required_family") == family
         and last_completed_at is not None
-        and (now - last_completed_at).total_seconds() <= dedupe_seconds
+        and 0 <= (now - last_completed_at).total_seconds() <= dedupe_seconds
         and state.get("active")
     ):
         _mark_switch_runtime(
@@ -3708,150 +3726,66 @@ def rotate_after_failure_locked(
         )
 
     previous = state.get("active")
-    _mark_switch_runtime(
-        state,
-        status="switching",
-        reason=reason,
-        trigger=trigger,
-        request_id=request_id,
-        required_family=family,
-        active=previous,
-        previous_active=previous,
-        started_at=now_iso,
-        completed_at=None,
-    )
-    save_state(paths, state)
-    if not previous:
-        _mark_switch_runtime(
-            state,
-            status="no_account",
-            reason=reason,
-            trigger=trigger,
-            request_id=request_id,
-            required_family=family,
-            active=None,
-            previous_active=None,
-            completed_at=utc_now().isoformat(),
-        )
-        _append_switch_history(
-            state,
-            reason=reason,
-            trigger=trigger,
-            request_id=request_id,
-            previous_active=None,
-            active=None,
-            switched_to=None,
-            outcome="no_active",
-            cooldown_minutes=cooldown_minutes,
-            required_family=family,
-        )
-        save_state(paths, state)
-        return RotationResult(
-            previous_active=None,
-            active=None,
-            switched_to=None,
-            marked_bad=False,
-            reason=reason,
-            cooldown_minutes=cooldown_minutes,
-            outcome="no_active",
-        )
+    if previous and reason == "quota" and not force_switch and switch_mode == "auto":
+        # An external error report carries its own cooldown and request ID.
+        # Automatic selection still obeys the same rule as a native log event.
+        from .failover import plan
 
+        decision = plan(paths, state, family=family, force=False, log_cooldown=cooldown_minutes)
+        if decision.action == "stay":
+            return RotationResult(previous, previous, None, False, decision.reason, 0, "not_triggered")
+        if decision.action == "await_relay":
+            return RotationResult(previous, previous, None, False, decision.reason, 0, "awaiting_relay")
+        if decision.source == "pools" and decision.candidate is None:
+            return RotationResult(previous, previous, None, False, reason, 0, "no_candidate")
+        return _commit_rotation_locked(paths, state, decision.candidate, reason=reason, trigger=trigger,
+                                       family=family, request_id=request_id, mark_bad=True,
+                                       cooldown_minutes=cooldown_minutes)
+    selected = None
+    if previous and (force_switch or switch_mode == "auto"):
+        selected = _best_switch_candidate(paths, state, exclude=previous, required_family=family)
+    return _commit_rotation_locked(paths, state, selected, reason=reason, trigger=trigger, family=family,
+                                   request_id=request_id, mark_bad=True, cooldown_minutes=cooldown_minutes)
+
+
+def _commit_rotation_locked(paths, state, selected, *, reason, trigger, family=None, request_id=None,
+                            mark_bad=False, cooldown_minutes=0) -> RotationResult:
+    """Commit the chosen candidate and failure metadata together under the manager lock."""
+    _require_confirmed_profile(state)
+    previous = state.get("active")
     meta = state["accounts"].get(previous)
-    if meta is None:
-        state["active"] = None
-        _mark_switch_runtime(
-            state,
-            status="no_account",
-            reason=reason,
-            trigger=trigger,
-            request_id=request_id,
-            required_family=family,
-            active=None,
-            previous_active=previous,
-            completed_at=utc_now().isoformat(),
-        )
-        _append_switch_history(
-            state,
-            reason=reason,
-            trigger=trigger,
-            request_id=request_id,
-            previous_active=previous,
-            active=None,
-            switched_to=None,
-            outcome="active_missing",
-            cooldown_minutes=cooldown_minutes,
-            required_family=family,
-        )
-        save_state(paths, state)
-        return RotationResult(
-            previous_active=previous,
-            active=None,
-            switched_to=None,
-            marked_bad=False,
-            reason=reason,
-            cooldown_minutes=cooldown_minutes,
-            outcome="active_missing",
-        )
+    now = utc_now()
+    if not previous or meta is None:
+        return RotationResult(previous, previous, None, False, reason, 0,
+                              "active_missing" if previous else "no_active")
+    if mark_bad:
+        meta["last_error"] = reason
+        meta["fail_count"] = int(meta.get("fail_count", 0)) + 1
+        until = (now + timedelta(minutes=cooldown_minutes)).isoformat() if cooldown_minutes > 0 else None
+        if family is not None:
+            if not isinstance(meta.get("family_cooldowns"), dict):
+                meta["family_cooldowns"] = {}
+            meta["family_cooldowns"][family] = until
+            meta["cooldown_until"] = None
+        else:
+            meta["cooldown_until"] = until
 
-    meta["last_error"] = reason
-    meta["fail_count"] = int(meta.get("fail_count", 0)) + 1
-    if family is not None:
-        family_cooldowns = meta.get("family_cooldowns")
-        if not isinstance(family_cooldowns, dict):
-            family_cooldowns = {}
-        family_cooldowns[family] = (
-            (utc_now() + timedelta(minutes=cooldown_minutes)).isoformat()
-            if cooldown_minutes > 0
-            else None
-        )
-        meta["family_cooldowns"] = family_cooldowns
-        meta["cooldown_until"] = None
-    elif cooldown_minutes > 0:
-        meta["cooldown_until"] = (utc_now() + timedelta(minutes=cooldown_minutes)).isoformat()
+    # A rotation either publishes credentials and metadata together or
+    # restores the original files. No transient cooldown is persisted.
+    active = selected or (None if mark_bad else previous)
+    outcome = "switched" if selected else "no_candidate"
+    details = dict(reason=reason, trigger=trigger, request_id=request_id, previous_active=previous,
+                   active=active, required_family=family)
+    status = "ready" if selected else ("no_account" if mark_bad else "no_candidate")
+    _mark_switch_runtime(state, status=status, started_at=now.isoformat(), completed_at=utc_now().isoformat(),
+                         **details)
+    _append_switch_history(state, switched_to=selected, outcome=outcome, cooldown_minutes=cooldown_minutes, **details)
+    if selected:
+        _activate_account_locked(paths, state, selected, commit=True)
     else:
-        meta["cooldown_until"] = None
-    state["active"] = None
-    state = sync_state_from_disk(paths, state)
-
-    switched_to = None
-    if force_switch or switch_mode == "auto":
-        switched_to = _best_switch_candidate(paths, state, exclude=previous, required_family=family)
-        if switched_to:
-            state = _activate_account_locked(paths, state, switched_to)
-
-    _mark_switch_runtime(
-        state,
-        status="ready" if state.get("active") else "no_account",
-        reason=reason,
-        trigger=trigger,
-        request_id=request_id,
-        required_family=family,
-        active=state.get("active"),
-        previous_active=previous,
-        completed_at=utc_now().isoformat(),
-    )
-    _append_switch_history(
-        state,
-        reason=reason,
-        trigger=trigger,
-        request_id=request_id,
-        previous_active=previous,
-        active=state.get("active"),
-        switched_to=switched_to,
-        outcome="switched" if switched_to else "no_candidate",
-        cooldown_minutes=cooldown_minutes,
-        required_family=family,
-    )
-    save_state(paths, state)
-    return RotationResult(
-        previous_active=previous,
-        active=state.get("active"),
-        switched_to=switched_to,
-        marked_bad=True,
-        reason=reason,
-        cooldown_minutes=cooldown_minutes,
-        outcome="switched" if switched_to else "no_candidate",
-    )
+        state["active"] = active
+        save_state(paths, sync_state_from_disk(paths, state))
+    return RotationResult(previous, active, selected, mark_bad, reason, cooldown_minutes, outcome)
 
 
 def _run_interactive_agy_login(

@@ -8,7 +8,9 @@ import time
 import unittest
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import patch
 
+from agy_cli_manager import manager, watch
 from agy_cli_manager.manager import (
     add_account,
     build_paths,
@@ -232,8 +234,13 @@ def _write_token_home(root: Path, name: str) -> Path:
     home = root / f"src-{name}"
     token = home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
     token.parent.mkdir(parents=True)
-    token.write_text(f"token-{name}", encoding="utf-8")
+    token.write_text(json.dumps({"token": {"access_token": name}, "email": name + "@example.com"}))
     return home
+
+
+def _add_account(paths, root, name):
+    with patch.object(manager, "_best_effort_live_identity", return_value=None):
+        add_account(paths, name, _write_token_home(root, name))
 
 
 def _append_log(path: Path, line: str) -> None:
@@ -253,7 +260,7 @@ def _make_watch_harness(tmp: Path, names: tuple[str, ...] = ("account-a", "accou
     ensure_layout(paths)
     set_live_dir(paths, live_dir)
     for name in names:
-        add_account(paths, name, _write_token_home(tmp, name))
+        _add_account(paths, tmp, name)
     set_switch_mode(paths, "auto")
     return paths, live_dir, log_path
 
@@ -279,6 +286,103 @@ def _cooldown_names(paths) -> list[str]:
 
 
 class LogWatchIntegrationTests(unittest.TestCase):
+    def test_log_created_between_last_poll_and_switch_belongs_to_outgoing_account(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths, _, log = _make_watch_harness(Path(tmp))
+            poll_quota_logs(paths)
+            _append_log(log.with_name("before-switch.log"), SAMPLE_QUOTA_LINE)
+            manager.switch_account(paths, "account-b")
+            self.assertFalse(poll_quota_logs(paths).rotated)
+            self.assertEqual(load_state(paths)["active"], "account-b")
+            _append_log(log.with_name("after-switch.log"), SAMPLE_QUOTA_LINE)
+            self.assertTrue(poll_quota_logs(paths).rotated)
+
+    def test_unread_error_is_retired_after_automatic_profile_change(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths, _, log = _make_watch_harness(Path(tmp))
+            manager.update_features(paths, {"relay": False})
+            state = load_state(paths)
+            for name, value in (("account-a", 9), ("account-b", 90), ("account-c", 60)):
+                state["accounts"][name].update(
+                    quota_pools_refreshed_at=utc_now().isoformat(),
+                    usage_families={"gemini": {
+                        window: dict(status="known", value=value, reset_at="2099-01-01T00:00:00Z")
+                        for window in manager.USAGE_WINDOW_NAMES}},
+                )
+            save_state(paths, state)
+            poll_quota_logs(paths)
+            _append_log(log, SAMPLE_QUOTA_LINE)
+            self.assertEqual(manager.ensure_active_account(paths).switched_to, "account-b")
+            result = poll_quota_logs(paths)
+            self.assertFalse(result.rotated)
+            self.assertTrue(result.restart_required)
+            self.assertEqual(load_state(paths)["active"], "account-b")
+            self.assertEqual(len(load_state(paths)["switch_history"]), 1)
+            self.assertNotIn("account-b", _cooldown_names(paths))
+
+    def test_manual_switch_ignores_old_logs_and_accepts_a_new_session_immediately(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths, _, log = _make_watch_harness(Path(tmp))
+            poll_quota_logs(paths)
+            _append_log(log, SAMPLE_QUOTA_LINE)
+            manager.switch_account(paths, "account-b")
+            result = poll_quota_logs(paths)
+            self.assertTrue(result.restart_required)
+            self.assertFalse(result.rotated)
+            _append_log(log.with_name("cli-new.log"), SAMPLE_QUOTA_LINE)
+            result = poll_quota_logs(paths)
+            self.assertTrue(result.rotated)
+            self.assertEqual(result.rotation.previous_active, "account-b")
+
+    def test_committed_rotation_survives_failed_cursor_save(self) -> None:
+        for new_session in (True, False):
+            with self.subTest(new_session=new_session), tempfile.TemporaryDirectory() as tmp:
+                paths, _, log = _make_watch_harness(Path(tmp))
+                poll_quota_logs(paths)
+                if new_session:
+                    log = log.with_name("cli-new.log")
+                _append_log(log, SAMPLE_QUOTA_LINE)
+                save = watch.save_log_watch_state
+
+                def fail_after_switch(root, state):
+                    if state["restart_required"]:
+                        raise OSError("interrupted watcher")
+                    save(root, state)
+
+                with patch.object(watch, "save_log_watch_state", fail_after_switch):
+                    with self.assertRaisesRegex(OSError, "interrupted watcher"):
+                        poll_quota_logs(paths)
+                self.assertEqual(load_state(paths)["active"], "account-b")
+                retried = poll_quota_logs(paths)
+                self.assertTrue(retried.restart_required)
+                self.assertFalse(retried.rotated)
+                self.assertEqual(load_state(paths)["active"], "account-b")
+                self.assertEqual(_cooldown_names(paths), ["account-a"])
+
+    def test_failed_activation_does_not_consume_new_session_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths, _, log = _make_watch_harness(Path(tmp))
+            poll_quota_logs(paths)
+            _append_log(log.with_name("cli-new.log"), SAMPLE_QUOTA_LINE)
+            with patch.object(manager, "apply_quota_event_locked", side_effect=OSError("interrupted")):
+                with self.assertRaisesRegex(OSError, "interrupted"):
+                    poll_quota_logs(paths)
+            self.assertEqual(load_state(paths)["active"], "account-a")
+            self.assertTrue(poll_quota_logs(paths).rotated)
+
+    def test_changed_live_directory_starts_at_end_of_existing_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths, _, _ = _make_watch_harness(Path(tmp))
+            poll_quota_logs(paths)
+            other = Path(tmp) / "different" / ".gemini"
+            log = other / "antigravity-cli/log/cli-existing.log"
+            log.parent.mkdir(parents=True)
+            _append_log(log, SAMPLE_QUOTA_LINE)
+            set_live_dir(paths, other)
+            self.assertFalse(poll_quota_logs(paths).rotated)
+            _append_log(log, SAMPLE_QUOTA_LINE)
+            self.assertTrue(poll_quota_logs(paths).rotated)
+
     def test_old_process_quota_does_not_rotate_after_dedupe_window(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             paths, _live_dir, log_path = _make_watch_harness(Path(tmp))
@@ -313,11 +417,13 @@ class LogWatchIntegrationTests(unittest.TestCase):
             rotated = poll_quota_logs(paths, rotate=True)
             self.assertTrue(rotated.restart_required)
 
+            _append_log(log_path, SAMPLE_ERRORREPORT_LINE)
             state = clear_restart_required(paths)
             self.assertFalse(state["restart_required"])
             self.assertIsNone(state["restart_armed_at"])
             snapshot = get_status_snapshot(paths)
             self.assertFalse(snapshot["log_watch"]["restart_required"])
+            self.assertFalse(poll_quota_logs(paths).rotated)
 
             _expire_switch_dedupe(paths, seconds=30)
             _append_log(log_path, SAMPLE_TUI_LINE)
@@ -416,8 +522,8 @@ class LogWatchIntegrationTests(unittest.TestCase):
             paths = build_paths(root)
             ensure_layout(paths)
             set_live_dir(paths, live_dir)
-            add_account(paths, "account-a", _write_token_home(Path(tmp), "account-a"))
-            add_account(paths, "account-b", _write_token_home(Path(tmp), "account-b"))
+            _add_account(paths, Path(tmp), "account-a")
+            _add_account(paths, Path(tmp), "account-b")
             set_switch_mode(paths, "auto")
 
             first = poll_quota_logs(paths, rotate=True)

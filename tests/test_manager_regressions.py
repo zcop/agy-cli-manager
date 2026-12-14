@@ -41,8 +41,9 @@ class ManagerRegressionTests(unittest.TestCase):
         source = self.base / f"source-{name}"
         token = self.token(source)
         token.parent.mkdir(parents=True, exist_ok=True)
-        token.write_text(f"token-{name}", encoding="utf-8")
-        m.add_account(self.paths, name, source)
+        token.write_text(json_token(name), encoding="utf-8")
+        with mock.patch.object(m, "_best_effort_live_identity", return_value=None):
+            m.add_account(self.paths, name, source)
 
     def test_account_paths_cannot_escape_or_follow_symlink(self) -> None:
         self.add("a")
@@ -70,7 +71,7 @@ class ManagerRegressionTests(unittest.TestCase):
         self.assertEqual(m.load_state(self.paths)["active"], "a")
         self.assertEqual(self.token(self.live_home).read_bytes(), live)
         self.assertEqual(self.token(self.paths.runtime_dir).read_bytes(), runtime)
-        self.assertEqual(self.token(Path(result["recovery_path"])).read_text(), "token-b")
+        self.assertEqual(self.token(Path(result["recovery_path"])).read_text(), json_token("b"))
         self.assertEqual(Path(result["recovery_path"]).parent.stat().st_mode & 0o777, 0o700)
 
     def test_remove_refuses_active_missing_unsafe_and_live_profiles(self):
@@ -98,7 +99,7 @@ class ManagerRegressionTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 m.remove_account(self.paths, "b")
         self.assertEqual(self.paths.state_file.read_bytes(), before)
-        self.assertEqual(self.token(m.account_dir(self.paths, "b")).read_text(), "token-b")
+        self.assertEqual(self.token(m.account_dir(self.paths, "b")).read_text(), json_token("b"))
 
     def test_remove_confirmation_requires_exact_name(self):
         from agy_cli_manager import cli
@@ -174,8 +175,8 @@ class ManagerRegressionTests(unittest.TestCase):
         with mock.patch.object(m, "_run_agy_models_command", side_effect=run_models):
             m.list_models(self.paths, "b")
         self.assertEqual(m.load_state(self.paths)["active"], "c")
-        self.assertEqual(self.token(self.live_home).read_text(encoding="utf-8"), "token-c")
-        self.assertEqual(self.token(self.paths.runtime_dir).read_text(encoding="utf-8"), "token-c")
+        self.assertEqual(self.token(self.live_home).read_text(encoding="utf-8"), json_token("c"))
+        self.assertEqual(self.token(self.paths.runtime_dir).read_text(encoding="utf-8"), json_token("c"))
 
     def test_identity_probe_uses_selected_account_home(self) -> None:
         self.add("a")
@@ -195,7 +196,7 @@ class ManagerRegressionTests(unittest.TestCase):
              mock.patch.object(m.subprocess, "run", side_effect=run_probe):
             identity = m.probe_profile_identity_via_usage(m.account_dir(self.paths, "b"))
         self.assertEqual(identity["account_name"], "b@example.com")
-        self.assertEqual(self.token(self.live_home).read_text(encoding="utf-8"), "token-b")
+        self.assertEqual(self.token(self.live_home).read_text(encoding="utf-8"), json_token("b"))
 
     def test_active_usage_refresh_does_not_copy_new_active_token_to_old_account(self) -> None:
         self.add("a")
@@ -217,7 +218,7 @@ class ManagerRegressionTests(unittest.TestCase):
             result = m.refresh_account_usage(self.paths)
         self.assertEqual(result.account, "a")
         self.assertEqual(self.token(m.account_dir(self.paths, "a")).read_text(encoding="utf-8"), payload)
-        self.assertEqual(self.token(self.live_home).read_text(encoding="utf-8"), "token-b")
+        self.assertEqual(self.token(self.live_home).read_text(encoding="utf-8"), json_token("b"))
 
     def test_failed_login_preserves_live_token(self) -> None:
         self.add("a")
@@ -226,7 +227,7 @@ class ManagerRegressionTests(unittest.TestCase):
              mock.patch.object(m.subprocess, "Popen", side_effect=FileNotFoundError):
             with self.assertRaises(ValueError):
                 m.login_account(self.paths, "b", None)
-        self.assertEqual(self.token(self.live_home).read_text(encoding="utf-8"), "token-a")
+        self.assertEqual(self.token(self.live_home).read_text(encoding="utf-8"), json_token("a"))
         self.assertEqual(m.load_state(self.paths)["active"], "a")
 
     def test_successful_standby_login_keeps_current_live_account(self) -> None:
@@ -247,7 +248,7 @@ class ManagerRegressionTests(unittest.TestCase):
              redirect_stdout(io.StringIO()):
             self.assertEqual(m.login_account(self.paths, "b", None), "b")
         self.assertEqual(m.load_state(self.paths)["active"], "a")
-        self.assertEqual(self.token(self.live_home).read_text(encoding="utf-8"), "token-a")
+        self.assertEqual(self.token(self.live_home).read_text(encoding="utf-8"), json_token("a"))
         self.assertEqual(self.token(m.account_dir(self.paths, "b")).read_text(encoding="utf-8"), "token-b")
 
     def test_file_login_does_not_inherit_desktop_credentials_or_xdg_paths(self) -> None:
@@ -278,7 +279,7 @@ class ManagerRegressionTests(unittest.TestCase):
                 m.login_account(self.paths, "b", None)
         self.assertEqual(self.paths.state_file.read_bytes(), original_state)
         self.assertEqual(self.token(self.paths.runtime_dir).read_bytes(), original_runtime)
-        self.assertEqual(self.token(self.live_home).read_text(), "token-a")
+        self.assertEqual(self.token(self.live_home).read_text(), json_token("a"))
 
     def test_quota_summary_preserves_gemini_and_other_families(self) -> None:
         summary = {

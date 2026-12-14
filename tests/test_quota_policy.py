@@ -1,4 +1,5 @@
 import io
+import json
 import sys
 import tempfile
 import unittest
@@ -125,8 +126,9 @@ class QuotaPolicyTests(unittest.TestCase):
         for name in ('a', 'b', 'c'):
             token = base / name / '.gemini/antigravity-cli/antigravity-oauth-token'
             token.parent.mkdir(parents=True)
-            token.write_text('token-' + name)
-            m.add_account(paths, name, base / name)
+            token.write_text(json.dumps({'token': {'access_token': name}}))
+            with mock.patch.object(m, '_best_effort_live_identity', return_value=None):
+                m.add_account(paths, name, base / name)
         m.update_quota_policy(paths, **{k: v for k, v in self.policy.items() if k != 'configured'})
         return paths
 

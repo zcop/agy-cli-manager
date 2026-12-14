@@ -182,7 +182,10 @@ def build_parser() -> argparse.ArgumentParser:
     capture_credential = sub.add_parser("capture-active", help="Capture the live credential into the active saved profile")
     capture_credential.add_argument("--json", action="store_true", help="Print machine-readable JSON")
     ensure_cmd = sub.add_parser("ensure-active", help="Evaluate switch policy and ensure there is a usable active account")
-    ensure_cmd.add_argument("--force", action="store_true", help="Apply the policy even when switch mode is manual")
+    ensure_cmd.add_argument("--preview", action="store_true",
+                            help="Show the decision from cached data without switching or changing cooldowns")
+    ensure_cmd.add_argument("--force", action="store_true",
+                            help="Allow a policy switch in manual mode or with a relay open. --preview stays read-only")
     ensure_cmd.add_argument("--family", choices=("gemini", "other"), help="Require usable quota for this model family")
     ensure_cmd.add_argument("--json", action="store_true", help="Print machine-readable JSON")
     resolve_cmd = sub.add_parser("resolve-route", help="Resolve and apply an account/model-family fallback route")
@@ -905,10 +908,11 @@ def _draw_action_bar(stdscr, y: int) -> int:
         ("W", "Mode"),
         ("Y", "AckRestart"),
         ("S", "Sort"),
-        ("U", "Live Usage Refresh"),
+        ("U", "Live Usage"),
         ("V", "Quota Pools"),
         ("B", "Quota On/Off"),
-        ("F", "Quota Settings"),
+        ("F", "Quota Policy"),
+        ("?", "Preview Switch"),
         ("G", "Features"),
         ("T", "UI Refresh"),
         ("Q", "Quit"),
@@ -1489,9 +1493,78 @@ def _run_dashboard_terminal_action(stdscr, fn):
 
 
 def _quota_policy_summary(policy: dict) -> str:
+    enabled = "ON" if policy["enabled"] else "OFF"
     if not policy["configured"]:
-        return "Legacy Gemini policy | F configure pools"
-    return f"{'ON' if policy['enabled'] else 'OFF'} | {policy['match'].upper()} of {len(policy['pools'])} checked | <= {policy['threshold_percent']:g}%"
+        return f"{enabled} | Gemini family | F choose pools"
+    return f"{enabled} | {policy['match'].upper()} of {len(policy['pools'])} checked | <= {policy['threshold_percent']:g}%"
+
+
+def _failover_preview_lines(result: dict) -> list[str]:
+    """Render the same cached decision in the CLI and the dashboard."""
+    action = {
+        "stay": "Keep the current selection",
+        "warn": "Warn and wait for a manual switch",
+        "switch": "Switch accounts",
+        "blocked": "Switch blocked",
+        "await_relay": "Wait for relay coordination",
+    }[result["action"]]
+    lines = ["Failover preview | Cached data only | No changes", action,
+             f"Active account  {result['active'] or '(none)'}"]
+    if result["candidate"]:
+        lines.append(f"Candidate       {result['candidate']}")
+    if result.get("mark_bad"):
+        if not result["candidate"]:
+            lines.append("Would clear the active selection.")
+        if result["cooldown_minutes"]:
+            scope = result["required_family"] or "whole account"
+            lines.append(f"Cooldown        {result['cooldown_minutes']} min ({scope})")
+    reason = result["reason"].replace("_", " ")
+    if result["low_readings"] and result["reason"].endswith("quota_exhausted"):
+        reason = "quota threshold reached"
+    lines.append(f"Reason          {reason}")
+    if result["blocked_reason"]:
+        lines.append(f"Blocked by      {result['blocked_reason'].replace('_', ' ')}")
+    if result["reset_at"]:
+        lines.append(f"Known reset     {result['reset_at']}")
+    lines.append(f"Policy source   {result['source']}")
+    if "threshold_percent" in result:
+        match = f"{result['match'].upper()} | " if result.get("match") else ""
+        lines.append(f"Threshold       {match}{result['threshold_percent']:g}% remaining")
+    if result["required_family"]:
+        lines.append(f"Family          {result['required_family']}")
+    for pool, row in result["low_readings"].items():
+        window = f" ({row['window']})" if row.get("window") else ""
+        lines.append(f"{pool}{window} | {row['remaining_percent']:g}% remaining")
+    # Account and pool labels must not inject terminal controls.
+    return ["".join(ch if ch.isprintable() else " " for ch in line) for line in lines]
+
+
+def _failover_preview_dashboard(stdscr, paths) -> None:
+    from agy_cli_manager.manager import preview_failover
+
+    # Take one snapshot per keypress. Redraws and scrolling never re-evaluate.
+    lines = _failover_preview_lines(preview_failover(paths))
+    offset = 0
+    while True:
+        height, width = stdscr.getmaxyx()
+        body = [part for line in lines[1:] for part in textwrap.wrap(line, max(1, width - 1))]
+        page = max(1, height - 3)
+        offset = max(0, min(offset, len(body) - page))
+        stdscr.erase()
+        _safe_addstr(stdscr, 0, 0, lines[0], _color_attr(COLOR_SECTION, curses.A_BOLD))
+        for row, line in enumerate(body[offset:offset + page], 2):
+            _safe_addstr(stdscr, row, 0, line)
+        _safe_addstr(stdscr, height - 1, 0, "Up/Down scroll | Esc back")
+        stdscr.refresh()
+        key = stdscr.getch()
+        if key in (27, ord("?"), ord("q"), ord("Q")):
+            return
+        if key in (curses.KEY_DOWN, ord("j")):
+            offset += 1
+        elif key in (curses.KEY_UP, ord("k")):
+            offset -= 1
+        elif key == -1:
+            time.sleep(0.1)
 
 
 def _feature_dashboard(stdscr, paths) -> str:
@@ -1532,7 +1605,8 @@ def _feature_dashboard(stdscr, paths) -> str:
 
 def _quota_policy_dashboard(stdscr, paths) -> None:
     # Work on a local draft. Only S writes manager policy.
-    policy = get_quota_policy(paths)
+    original = get_quota_policy(paths)
+    policy = original.copy()
     snapshot = get_status_snapshot(paths)
     active = snapshot["accounts"].get(snapshot["active"], {})
     missing = active.get("quota_evaluation", {}).get("missing_pools", [])
@@ -1548,7 +1622,10 @@ def _quota_policy_dashboard(stdscr, paths) -> None:
         _safe_addstr(stdscr, 0, 0, "Quota Failover Settings", _color_attr(COLOR_SECTION, curses.A_BOLD))
         _safe_addstr(stdscr, 1, 0, f"E Enabled: {'ON' if policy['enabled'] else 'OFF'} | M Trigger: {policy['match'].upper()} checked")
         _safe_addstr(stdscr, 2, 0, f"+/- Remaining threshold: {policy['threshold_percent']:g}% | [/ ] Cache max age: {policy['max_age_seconds']:g}s")
-        _safe_addstr(stdscr, 3, 0, "Up/Down select pool. New pools start unchecked. No live requests here.")
+        hint = ("Gemini family rule. Select pools to replace it. No live requests here."
+                if not original["configured"] and not checked else
+                "Up/Down select pool. New pools start unchecked. No live requests here.")
+        _safe_addstr(stdscr, 3, 0, hint)
         page = max(1, height - 7)
         start = max(0, selected - page + 1)
         for index, name in enumerate(names[start:start + page], start):
@@ -1583,6 +1660,13 @@ def _quota_policy_dashboard(stdscr, paths) -> None:
             policy['max_age_seconds'] = max(60, min(86400, policy['max_age_seconds'] + (-60 if key == ord('[') else 60)))
         elif key in (ord('s'), ord('S')):
             try:
+                if not original["configured"] and not checked:
+                    if any(policy[k] != original[k] for k in ("match", "threshold_percent", "max_age_seconds")):
+                        message = "Select at least one pool to save pool settings."
+                        continue
+                    if policy["enabled"] != original["enabled"]:
+                        update_quota_policy(paths, enabled=policy["enabled"])
+                    return
                 update_quota_policy(paths, enabled=policy['enabled'], pools=sorted(checked),
                                     match=policy['match'], threshold_percent=policy['threshold_percent'],
                                     max_age_seconds=policy['max_age_seconds'])
@@ -1877,8 +1961,8 @@ def _dashboard(stdscr, paths) -> int:
         title = "Accounts"
         if len(pools) > 1:
             pool_colors = {pool: _pool_color(i) for i, pool in enumerate(pools)}
-            mode = policy["match"].upper() if policy["enabled"] and snapshot["switch_mode"] == "auto" else "OFF"
-            title += f" | Failover: {mode} | <= {policy['threshold_percent']:g}% | [5h/wk]"
+            mode = policy["match"].upper() if policy["enabled"] else "OFF"
+            title += f" | Quota policy: {mode} | <= {policy['threshold_percent']:g}% | [5h/wk]"
             hidden = len(pools) - sum("index" in col for col in account_layout)
             if hidden:
                 title += f" | +{hidden} more (V)"
@@ -2054,6 +2138,15 @@ def _dashboard(stdscr, paths) -> int:
             continue
         if key in (ord("p"), ord("P")):
             return _proxy_dashboard(stdscr, paths)
+        if key in (ord("?"), ord("b"), ord("B"), ord("f"), ord("F")) and refresh_inflight_name is not None:
+            message = f"Refresh in progress for {refresh_inflight_name}. Press {chr(key)} again when it finishes."
+            continue
+        if key == ord("?"):
+            try:
+                _failover_preview_dashboard(stdscr, paths)
+            except (OSError, ValueError) as exc:
+                message = f"Preview failed: {exc}"
+            continue
         if key in (ord("f"), ord("F")):
             _quota_policy_dashboard(stdscr, paths)
             snapshot = _refresh_dashboard_snapshot(paths)
@@ -2062,10 +2155,7 @@ def _dashboard(stdscr, paths) -> int:
         if key in (ord("b"), ord("B")):
             try:
                 policy = get_quota_policy(paths)
-                if not policy['configured']:
-                    _quota_policy_dashboard(stdscr, paths)
-                else:
-                    update_quota_policy(paths, enabled=not policy['enabled'])
+                update_quota_policy(paths, enabled=not policy['enabled'])
                 snapshot = _refresh_dashboard_snapshot(paths)
                 message = _quota_policy_summary(snapshot['quota_policy'])
             except ValueError as exc:
@@ -2576,6 +2666,13 @@ def main() -> int:
             print(json.dumps(payload, indent=2, sort_keys=True) if args.json else f"captured-active: {active}")
             return 0
         if args.command == "ensure-active":
+            if args.preview:
+                from agy_cli_manager.manager import preview_failover
+
+                preview = preview_failover(paths, force=args.force, required_family=args.family)
+                print(json.dumps(preview, indent=2, sort_keys=True) if args.json else
+                      "\n".join(_failover_preview_lines(preview)))
+                return 0
             result = ensure_active_account(paths, force=args.force, required_family=args.family)
             snapshot = get_status_snapshot(paths)
             payload = {
@@ -2598,6 +2695,10 @@ def main() -> int:
                     print(f"ensured-active: {result.switched_to} ({result.reason})")
                 elif result.reason == "awaiting_relay":
                     print("Waiting for relay coordination. Check /relay switch status in chat.")
+                elif result.triggered and result.previous_active and not result.active:
+                    print(f"No eligible standby. Active selection cleared ({result.reason}).")
+                elif result.reason in ("no_candidate", "pool_quota_exhausted"):
+                    print("No eligible standby. Check account status and quota.")
                 elif result.active and not result.triggered:
                     print(f"active-ok: {result.active}")
                 elif result.reason:
@@ -2900,6 +3001,10 @@ def main() -> int:
                     print("Waiting for relay coordination. Check /relay switch status in chat.")
                 elif result.outcome == "already_switched":
                     print(f"already-switched: {result.active or '-'}")
+                elif result.outcome == "not_triggered":
+                    print(f"Quota policy kept the active account ({result.reason}).")
+                elif result.outcome == "no_candidate" and not result.marked_bad:
+                    print("No eligible standby. The active account was retained.")
                 elif result.previous_active and get_status_snapshot(paths).get("switch_mode", "auto") == "manual":
                     print(f"marked-bad-manual-mode: {result.previous_active}")
                 elif result.previous_active:

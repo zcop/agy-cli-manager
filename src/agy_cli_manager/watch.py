@@ -59,6 +59,8 @@ def log_watch_state_path(root: Path) -> Path:
 
 def _default_log_watch_state() -> dict:
     return {
+        "live_dir": None,
+        "activation_id": None,
         "cursors": {},
         "last_event_at": None,
         "last_kind": None,
@@ -76,6 +78,9 @@ def _normalize_log_watch_state(raw: object) -> dict:
     data = _default_log_watch_state()
     if not isinstance(raw, dict):
         return data
+    for key in ("live_dir", "activation_id"):
+        if isinstance(raw.get(key), str):
+            data[key] = raw[key]
     cursors = raw.get("cursors")
     if isinstance(cursors, dict):
         clean: dict[str, dict[str, int]] = {}
@@ -154,6 +159,39 @@ def _disarm_restart(state: dict, *, keep_source_logs: bool = False) -> None:
         state["restart_source_logs"] = []
 
 
+def _watch_for_profile(root: Path, profile: dict, live_dir: Path | None) -> dict:
+    """Associate known logs with the manager activation that observed them."""
+    state = load_log_watch_state(root)
+    directory = str(live_dir) if live_dir is not None else ""
+    if state["live_dir"] is not None and state["live_dir"] != directory:
+        # Existing logs in a different installation are history, not new sessions.
+        state = _default_log_watch_state()
+    activation = profile.get("activation_id")
+    if state["cursors"] and state["activation_id"] != activation:
+        # Another caller changed profiles, or our last rotation committed
+        # before the watcher could save its cursors. Retire the old sessions.
+        _arm_restart(state, account=profile.get("active"), source_logs=sorted(state["cursors"]))
+    state["live_dir"] = directory
+    state["activation_id"] = activation
+    return state
+
+
+def remember_session_logs(root: Path, live_dir: Path | None) -> None:
+    """Associate logs created since the last poll with the outgoing activation.
+
+    Caller holds the manager lock. Keep zero offsets for newly discovered
+    paths so an activation failure cannot swallow an unread event.
+    """
+    watch = load_log_watch_state(root)
+    if not watch["initialized"] or live_dir is None or watch["live_dir"] not in (None, str(live_dir)):
+        return
+    cursors = watch["cursors"]
+    new = {str(path) for path in iter_live_agy_log_files(live_dir)} - cursors.keys()
+    if new:
+        cursors.update({name: {"offset": 0} for name in new})
+        save_log_watch_state(root, watch)
+
+
 def get_log_watch_snapshot(paths: Any) -> dict:
     state = load_log_watch_state(paths.root)
     return {
@@ -171,10 +209,18 @@ def get_log_watch_snapshot(paths: Any) -> dict:
 
 def clear_restart_required(paths: Any) -> dict:
     """Acknowledge that agy was restarted after a log-watch rotation."""
-    from agy_cli_manager.manager import manager_lock
+    from agy_cli_manager.manager import get_live_dir, load_state, manager_lock
 
     with manager_lock(paths):
-        state = load_log_watch_state(paths.root)
+        profile = load_state(paths)
+        live_dir = get_live_dir(profile)
+        state = _watch_for_profile(paths.root, profile, live_dir)
+        # Acknowledgement lets AGY reuse the same log path. Discard any
+        # unread output from retired sessions before accepting new writes.
+        retired = set(state["restart_source_logs"])
+        for path in iter_live_agy_log_files(live_dir) if retired else ():
+            if str(path) in retired:
+                state["cursors"][str(path)] = {"offset": initial_log_offset(path, from_start=False)}
         _disarm_restart(state)
         save_log_watch_state(paths.root, state)
         return load_log_watch_state(paths.root)
@@ -353,14 +399,13 @@ def poll_quota_logs(
     on_rotate: str | None = None,
 ) -> WatchPollResult:
     from agy_cli_manager.manager import (
+        apply_quota_event_locked,
         require_feature,
         get_live_dir,
         get_switch_mode,
         load_state,
         manager_lock,
-        rotate_after_failure_locked,
         _quota_policy,
-        _apply_pool_quota_locked,
     )
 
     on_rotate_cmd = None
@@ -369,7 +414,7 @@ def poll_quota_logs(
         require_feature(state, "log-watch")
         live_dir = get_live_dir(state)
         switch_mode = get_switch_mode(state)
-        watch_state = load_log_watch_state(paths.root)
+        watch_state = _watch_for_profile(paths.root, state, live_dir)
         cursors = dict(watch_state.get("cursors") or {})
         initialized = bool(watch_state.get("initialized"))
         next_cursors, events = consume_log_events(
@@ -379,7 +424,6 @@ def poll_quota_logs(
             started_at=started_at,
             initialized=initialized,
         )
-        watch_state["cursors"] = next_cursors
         watch_state["initialized"] = True
         rotation = None
         rotated = False
@@ -404,19 +448,18 @@ def poll_quota_logs(
             quota_policy = _quota_policy(state.get("quota_policy"))
             should_rotate = rotate and quota_policy["enabled"] and (force_switch or switch_mode == "auto")
             if should_rotate:
-                rotation = (_apply_pool_quota_locked(paths, state, force=force_switch, trigger="log-watch")
-                            if quota_policy["configured"] else rotate_after_failure_locked(
-                    paths,
-                    reason="quota",
-                    cooldown_minutes=cooldown_minutes,
-                    force_switch=force_switch,
-                    # Log cursors and source-session tracking already dedupe
-                    # repeated lines. A new session can fail immediately.
-                    dedupe_seconds=0,
-                    trigger="log-watch",
-                ))
+                if next_cursors.keys() != cursors.keys():
+                    # Persist new source paths before changing credentials.
+                    # Keep each old offset so a failed switch can retry the
+                    # event. A committed switch changes activation_id instead.
+                    pending = {key: cursors.get(key, {"offset": 0}) for key in next_cursors}
+                    save_log_watch_state(paths.root, dict(watch_state, cursors=pending))
+                rotation = apply_quota_event_locked(
+                    paths, state, force=force_switch, cooldown_minutes=cooldown_minutes,
+                )
                 rotated = rotation.outcome == "switched"
                 if rotated:
+                    watch_state["activation_id"] = load_state(paths).get("activation_id")
                     _arm_restart(
                         watch_state,
                         account=rotation.switched_to,
@@ -444,6 +487,7 @@ def poll_quota_logs(
                 if switch_mode == "manual" and not force_switch:
                     message = "quota error observed; switch-mode is manual"
 
+        watch_state["cursors"] = next_cursors
         save_log_watch_state(paths.root, watch_state)
         result = WatchPollResult(
             events=events,

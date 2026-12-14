@@ -54,6 +54,26 @@ active profile with `agy-cli-manager switch NAME`. See [relay recovery](RELAY.md
 
 ## Decide where to send a request
 
+Preview from a local snapshot before applying the policy. The dashboard
+`?` key and Python's `preview_failover(paths)` use the same manager logic.
+
+```bash
+agy-cli-manager ensure-active --preview --json
+agy-cli-manager ensure-active --preview --family gemini --force
+```
+
+Preview does not refresh usage, start AGY or write state, even with `--force`.
+Execution takes a new snapshot under the manager lock. Check `active`,
+`candidate`, `source`, `reason`, `low_readings` and the following actions.
+
+| Preview action | Meaning |
+| --- | --- |
+| `stay` | No automatic action is due. Check the reason for disabled rules or stale usage. |
+| `warn` | Manual mode requires a decision. A candidate is a suggestion. |
+| `switch` | The candidate qualifies under the current policy and local credential checks. |
+| `await_relay` | An open relay session requires worker coordination. |
+| `blocked` | Check `blocked_reason` and any known `reset_at`. If `mark_bad` is true, execution would clear the active selection and apply `cooldown_minutes`. |
+
 Choose one operation before starting work. Each can change the active
 profile for all callers using this manager.
 
@@ -63,10 +83,13 @@ profile for all callers using this manager.
   or cooldowns. This applies to default quotas, explicit families and selected
   pools. Log watching reports the same outcome. Disabling relay restores
   standalone decisions even if an old frontend is still open.
-- `ensure-active --family gemini --json` checks the required family's
-  quota, account health and refresh failures. In manual mode it returns
-  the current selection without evaluating the policy unless you pass
-  `--force`. Check `active`, `triggered`, `reason` and `switched_to`.
+- `ensure-active --family gemini --json` requires a replacement that can
+  serve Gemini. With named pools, automatic switching also requires the
+  selected ANY or ALL rule to match. Using `--force` together with
+  `--family` explicitly evaluates that family instead of named pools.
+  A disabled quota rule stays disabled. In manual mode the manager returns
+  the current selection unless you pass `--force`. Check `active`,
+  `triggered`, `reason` and `switched_to`.
 - `resolve-route` chooses an account and a model family. Use this when the
   caller can select a concrete model based on `selected_family`.
 
@@ -92,7 +115,7 @@ Branch on `outcome` before using `active` and `selected_family`.
 | `family_fallback` | Use the alternate family on the current account. |
 | `account_switch` | The manager activated another account for the requested family. |
 | `account_and_family_fallback` | Both the account and family changed. |
-| `switch_required` | Manual mode or an open relay session requires coordination. Treat `recommended_account` and `selected_family` as a proposal. |
+| `switch_required` | Manual mode, the quota policy or an open relay session prevented automatic activation. Treat `recommended_account` and `selected_family` as a proposal. |
 | `no_route` | Stop. The manager found no eligible route and `selected_family` is `null`. |
 
 Use `--force-switch` only to authorize an account change for this call.
@@ -111,18 +134,21 @@ agy-cli-manager rotate-after-failure --reason quota --family gemini \
 
 Specifying `--family` scopes the cooldown to that family. Omitting it
 applies an account-wide cooldown. In `auto` mode the manager looks for a
-replacement. In `manual` mode it clears the selection and leaves activation
+replacement. Automatic reports with `--reason quota` respect the quota
+toggle and selected pool trigger. In `manual` mode an explicit failure
+report clears the selection and leaves activation
 to the operator unless you supply `--force-switch`.
 
 | `outcome` | Next step |
 | --- | --- |
 | `switched` | Use `active` after checking whether the interrupted task can safely resume. |
 | `already_switched` | Use `active`. A recent matching switch was reused and `switched_to` is `null`. |
+| `not_triggered` | The quota rule was disabled or did not match. The active account was retained. |
 | `awaiting_relay` | The manager left the active account and cooldowns unchanged. Check `/relay switch status` in chat. |
 | `no_candidate` | Pause for an eligible account or manual activation. |
 | `no_active`, `active_missing` | Recheck the selection and saved profiles. |
 
-The short deduplication window matches the failure reason and family.
+The short deduplication window matches the active account, failure reason and family.
 `--request-id` is for tracing. Check for completed tool actions before
 retrying an interrupted request.
 

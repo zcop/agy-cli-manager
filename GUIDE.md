@@ -115,6 +115,7 @@ only changes the selection on screen. Press Enter to make it active.
 | `W` | Toggle manual and automatic switching. |
 | `U`, `V` | Request a live usage check or view cached quota pools. |
 | `F`, `B` | Edit the quota policy or toggle it on and off. |
+| `?` | Preview the next `ensure-active` decision using local data. |
 | `M`, `C` | Mark an account bad with a one-hour cooldown or clear its failure state. |
 | `E`, `D` | Enable or disable an account, or remove a standby with confirmation. |
 | `P`, `G` | Open the proxy dashboard or feature settings. |
@@ -143,6 +144,21 @@ the active account. Disabled accounts are skipped.
 
 ## Quota policy
 
+Press `?` in the dashboard or run this command to check what the manager
+would do with the current readings. The preview shows the active account,
+any proposed replacement, the reason and any cooldown. It consumes no
+quota and leaves the selection unchanged.
+
+```bash
+agy-cli-manager ensure-active --preview
+```
+
+By default, the manager checks the Gemini family. Use `B` to turn quota
+switching off or on without choosing named pools. If a reading is low but
+still above zero and no standby qualifies, the manager keeps the active
+account. At zero, the default family policy can clear the selection and put
+the failed account in cooldown. The preview flags this before you act.
+
 Use `V` to find exact pool names, then `F` to edit the rule. Toggle a pool
 with Space, select all with `A` or clear with `C`. Press `M` to change the
 match rule, `+` or `-` to adjust the remaining percentage and `[` or `]` to
@@ -168,6 +184,7 @@ agy-cli-manager refresh-usage work
 agy-cli-manager refresh-usage backup
 agy-cli-manager quota-policy --enabled on --match any --pool "Gemini Models" --threshold 10 --max-age-seconds 1800
 agy-cli-manager switch-mode auto
+agy-cli-manager ensure-active --preview
 agy-cli-manager ensure-active --json
 ```
 
@@ -189,6 +206,9 @@ in another terminal. When a new log entry reports `Individual quota reached`,
 the watcher can rotate to a standby. Restart AGY, then press `Y` in the
 dashboard or run `agy-cli-manager ack-restart`. This prevents repeated
 errors from the old session from triggering further rotations.
+After a profile change, the watcher ignores unread errors from the previous
+session's logs. A newly created session log can trigger a switch immediately.
+Use `ack-restart` if AGY reuses a previous log path.
 
 To inspect new log events once without rotating, run
 `agy-cli-manager watch --once --no-rotate --json`. For relay sessions, see
