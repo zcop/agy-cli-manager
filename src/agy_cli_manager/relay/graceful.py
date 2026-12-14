@@ -1,16 +1,14 @@
 """Manual and rule-based relay switches at completed turn boundaries."""
 from contextlib import contextmanager
-from datetime import timedelta
 import select
 import sys
 import time
 from uuid import UUID, uuid4
 
-from agy_cli_manager import manager
-from agy_cli_manager.quota_policy import timestamp
+from agy_cli_manager import manager, quota_checks
+from agy_cli_manager.profile_history import MIGRATION, RESUME, history_home
 from . import coordination, quota, rules, switch_pause
 from .sessions import TurnBlocked
-from .shared import MIGRATION, RESUME, history_home
 
 PENDING = "relay_graceful_pending"
 SUPPRESSED = "relay_graceful_suppressed"
@@ -18,31 +16,6 @@ SUPPRESSED = "relay_graceful_suppressed"
 
 def _result(status, message, **fields):
     return {"status": status, "message": message, **fields}
-
-
-def _refresh_due(paths, state, binary):
-    """Only explicitly enabled automatic rules can query usage at turn boundaries."""
-    active = state["active"]
-    meta = state["accounts"][active]
-    now = manager.utc_now()
-    age = manager._quota_policy(state.get("quota_policy"))["max_age_seconds"]
-    interval = timedelta(seconds=max(60, min(300, age)))
-    for key in ("quota_pools_refreshed_at", "relay_graceful_check_at", "relay_quota_check_at"):
-        last = timestamp(meta.get(key))
-        if last and timedelta() <= now - last < interval:
-            return state
-    home = manager.account_dir(paths, active)
-    check = manager.verify_account(paths, active, meta)
-    if not check["has_access_token"] or check["problem_status"] in {"disabled", "cooldown", "logged_out"}:
-        return state
-    meta["relay_graceful_check_at"] = now.isoformat()
-    manager.save_state(paths, state)
-    try:
-        manager._refresh_native_locked(paths, active, str(binary), quota.CHECK_TIMEOUT,
-                                       environment=quota.worker_environment(home, check["proxy"]))
-    except (OSError, ValueError):
-        pass  # Keep the last reading. The rule independently checks freshness.
-    return manager.load_state(paths)
 
 
 def _observation(state, rule, policy):
@@ -67,17 +40,6 @@ def _valid_request(pending):
     return all(isinstance(pending.get(key), str) and pending[key] for key in ("source", "target"))
 
 
-def _standby_probe(paths, state, binary):
-    # All frontends share this throttle, including failed standby checks.
-    last = timestamp(state.get("relay_graceful_standby_at"))
-    now = manager.utc_now()
-    if last and timedelta() <= now - last < timedelta(seconds=quota.CHECK_INTERVAL):
-        return None
-    state["relay_graceful_standby_at"] = now.isoformat()
-    manager.save_state(paths, state)
-    return str(binary)
-
-
 def _advance(paths, group, state, *, manual=False, binary=None):
     """Decide under admission without interrupting or waiting on running turns."""
     active = state.get("active")
@@ -100,7 +62,6 @@ def _advance(paths, group, state, *, manual=False, binary=None):
     if paused and paused.get("trigger") == "quota" and paused.get("family") in manager.USAGE_FAMILY_NAMES:
         quota_family = paused["family"]
     automatic = decision.automatic
-    auto_refresh = manager._feature_flags(state)["auto-refresh"]
     if pending and (pending["source"] != active or pending.get("quota_policy") != policy or
                     (pending["automatic"] and (not automatic or pending["rule"] != rule))):
         state.pop(PENDING)
@@ -126,10 +87,8 @@ def _advance(paths, group, state, *, manual=False, binary=None):
         return _waiting(pending)
     if pending:
         manual = not pending["automatic"]
-    probe = None
     if not manual:
-        if binary and auto_refresh:
-            state = _refresh_due(paths, state, binary)
+        state = quota_checks.refresh_due_locked(paths, state, binary, environment_for=quota.worker_environment)
         if (rules.decision(state, rule).action != "switch"
                 or _observation(state, rule, policy) == state.get(SUPPRESSED)):
             if pending:
@@ -137,11 +96,10 @@ def _advance(paths, group, state, *, manual=False, binary=None):
                 manager.save_state(paths, state)
                 return _result("cancelled", "The quota rule no longer matches. Switch cancelled.")
             return None
-        if not pending and auto_refresh and binary:
-            probe = _standby_probe(paths, state, binary)
     minimum = 0 if manual or family is None else rule["threshold_percent"]
-    state, target, candidates = quota.standby_locked(paths, state, family=family, binary=probe,
-                                                     minimum=minimum)
+    state, target, candidates = quota_checks.select_standby_locked(
+        paths, state, family=family, minimum=minimum, binary=None if manual or pending else binary,
+        can_resume=quota.can_resume, environment_for=quota.worker_environment)
     # Keep the previous hold on disk until the replacement decision is
     # durable. A crash during verification must not release held prompts.
     if pending:
@@ -282,7 +240,7 @@ def _finish(paths, group, binary, source, turn):
         if paused := switch_pause.status(state):
             # This worker may have parked after the switch request was refused.
             turn.notice = paused["message"]
-            manager._stop_idle_relay_workers(paths)
+            manager._stop_idle_relay_workers(paths, state)
             return
         result = _advance(paths, group, state, binary=binary)
         if result:

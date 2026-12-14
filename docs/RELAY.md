@@ -82,9 +82,9 @@ that account. Only link profiles that should share this data. The migration
 itself is local. Credentials, settings, logs and summary indexes stay separate.
 
 1. Close AGY workers using the affected saved profiles.
-2. Preview the live directory and counts with `agy-cli-manager relay share-history --json`.
+2. Preview the live directory and counts with `agy-cli-manager share-history --json`.
 3. Review the target, normally `~/.gemini/antigravity-cli/conversations/`.
-4. Run `agy-cli-manager relay share-history --apply`. Keep the reported backup.
+4. Run `agy-cli-manager share-history --apply`. Keep the reported backup.
 
 The manager copies chats to the live directory, preserves private originals
 under `<root>/history-backup-*/` and links saved homes to the shared directory.
@@ -92,15 +92,17 @@ New and reimported profiles inherit the link. Duplicate IDs, unexpected links
 and SQLite sidecar files in private history can block migration.
 
 If interrupted, keep the staging directory and backups. Close AGY in the affected
-profiles and preview again. When `resuming` is true, repeat `relay share-history --apply`
+profiles and preview again. When `resuming` is true, repeat `agy-cli-manager share-history --apply`
 with the same manager root. The manager verifies its copies before continuing.
 If it cannot establish ownership, preserve both copies for manual review.
 
 To remove the links, close the workers and run
-`agy-cli-manager relay share-history --detach --apply`. Repeat that command if
+`agy-cli-manager share-history --detach --apply`. Repeat that command if
 detach was interrupted. Chats remain in live storage. Profiles can create new
 private history. Detach before moving the live directory or reverting to an
-older manager. Disabling the relay leaves the links in place.
+older manager. Disabling the relay leaves the links in place. The manager's
+`share-history` command works independently, including during recovery.
+The original `relay share-history` command remains available with relay enabled.
 
 ## Graceful switching
 
@@ -115,10 +117,11 @@ the low pools, their limiting windows when known and the remaining percentages.
 You can keep working or request a switch with `/relay switch`. The warning
 adds no backend prompt. Print and structured output omit it.
 
-The manager decides whether to stay, warn or switch. It also checks standby
-quota and credentials and selects the replacement. The relay reports AGY
-errors, checks whether a chat can resume, and coordinates workers across
-workspaces. Manager Manual mode always prevents automatic account changes.
+The manager checks credentials and quota, decides whether to stay, warn or
+switch, and selects the replacement. It applies the credentials and handles
+rollback and recovery. The relay reports AGY errors, checks whether a chat
+can resume, and coordinates workers across workspaces. Manager Manual mode
+always prevents automatic account changes.
 
 ### Choose which pools to watch
 

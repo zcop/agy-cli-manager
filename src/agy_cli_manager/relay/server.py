@@ -15,13 +15,13 @@ from pathlib import Path
 from uuid import UUID, uuid4
 from dataclasses import dataclass
 
+from agy_cli_manager.account_readiness import AccountBlock, active_account, cached_quota_block
 from agy_cli_manager.manager import (
     account_dir, build_paths, default_root, load_state, manager_lock, get_features, SWITCH_RECOVERY_MESSAGE,
-    verify_account, resolve_agy_binary, require_feature, parse_timestamp, utc_now,
-    _usage_windows_for_family, _is_usage_window_exhausted, _family_cooldown_active, _model_quota_family, _quota_policy,
+    resolve_agy_binary, require_feature, _model_quota_family, _quota_policy,
 )
+from agy_cli_manager.profile_history import MIGRATION, RESUME, history_home
 from .isolation import sandbox_command
-from .shared import MIGRATION, RESUME, history_home
 from . import commands, continuation, coordination, graceful, quota, switch_pause, titles
 from .quota import worker_environment
 from .sessions import Turn, TurnBlocked
@@ -53,33 +53,44 @@ def _quota_error(paths, home, message):
     return AccountError(message)
 
 
-def check_cached_quota(accounts, active, family="gemini", *, pool_policy=False):
-    """Only a known zero balance blocks a turn, regardless of switch thresholds."""
-    now = utc_now()
+def _account_error(block, family, pool_policy):
+    """Translate manager readiness into safe, actionable frontend messages."""
+    if block.reason == "empty_pool":
+        return EmptyPool(
+            "agy-cli-manager has no saved accounts. Your message stayed local.\n\n"
+            "In a terminal, add an account with `agy-cli-manager login work` "
+            "or import your existing login with `agy-cli-manager import-current work`.\n\n"
+            "Run `agy-cli-manager switch work`, then resend your message. "
+            "You can replace `work` with your preferred account name."
+        )
+    if block.reason == "no_active_account":
+        return AccountError("No saved account selected. Run agy-cli-manager switch NAME.")
+    if block.reason == "disabled":
+        return AccountError("Active account disabled. Run agy-cli-manager switch NAME.")
+    if block.reason == "cooldown":
+        return AccountError("Active account in cooldown. Wait or run agy-cli-manager switch NAME.")
+    if block.reason == "invalid_credential":
+        return AccountError(
+            "Missing, invalid or expired credential. Run agy-cli-manager login NAME "
+            "or agy-cli-manager switch NAME."
+        )
     label = "Gemini" if family == "gemini" else "Claude/GPT"
+    if block.reason == "quota_exhausted":
+        if pool_policy:
+            return QuotaBlocked(f"Active account {label} quota exhausted. Check /relay usage for other pools.")
+        return QuotaBlocked(f"Active account {label} quota exhausted. Check agy-cli-manager status "
+                            "or run agy-cli-manager switch NAME.")
+    if block.reason == "all_quota_exhausted":
+        timing = f"Earliest known reset is {block.reset_at.isoformat()}." if block.reset_at else "Reset time is unknown."
+        return QuotaBlocked(f"All enabled accounts have exhausted {label} quota. {timing} "
+                            "Run agy-cli-manager refresh-usage to recheck the active account.")
+    return AccountError("Account unavailable. Check agy-cli-manager status.")
 
-    def exhausted(meta):
-        windows = _usage_windows_for_family(meta, family)
-        return [parse_timestamp(window.get("reset_at")) for name, window in windows.items()
-                if _is_usage_window_exhausted(meta, name, now, threshold_percent=0, family=family)]
 
-    if not exhausted(accounts[active]):
-        return
-    resets = []
-    for meta in accounts.values():
-        if not meta.get("enabled", True):
-            continue
-        blocked = exhausted(meta)
-        if not blocked:
-            if pool_policy:
-                raise QuotaBlocked(f"Active account {label} quota exhausted. Check /relay usage for other pools.")
-            raise QuotaBlocked(f"Active account {label} quota exhausted. Check agy-cli-manager status "
-                               "or run agy-cli-manager switch NAME.")
-        if None not in blocked:
-            resets.append(max(blocked))
-    timing = f"Earliest known reset is {min(resets).isoformat()}." if resets else "Reset time is unknown."
-    raise QuotaBlocked(f"All enabled accounts have exhausted {label} quota. {timing} "
-                       "Run agy-cli-manager refresh-usage to recheck the active account.")
+def check_cached_quota(accounts, active, family="gemini", *, pool_policy=False):
+    block = cached_quota_block(accounts, active, family)
+    if block:
+        raise _account_error(block, family, pool_policy)
 
 
 def active_profile(paths, *, for_turn=False, for_history=False, check_quota=True, family="gemini"):
@@ -92,41 +103,18 @@ def active_profile(paths, *, for_turn=False, for_history=False, check_quota=True
         raise AccountError(RESUME)
     if for_turn and (paused := switch_pause.status(state)):
         raise AccountError(paused["message"] + " Your message stayed local.")
-    accounts = state["accounts"]
-    active = state.get("active")
-    if accounts == {}:
-        raise EmptyPool(
-            "agy-cli-manager has no saved accounts. Your message stayed local.\n\n"
-            "In a terminal, add an account with `agy-cli-manager login work` "
-            "or import your existing login with `agy-cli-manager import-current work`.\n\n"
-            "Run `agy-cli-manager switch work`, then resend your message. "
-            "You can replace `work` with your preferred account name."
-        )
-    if not active or active not in accounts:
-        raise AccountError("No saved account selected. Run agy-cli-manager switch NAME.")
-    meta = accounts[active]
-    if meta.get("enabled") is not True:
-        raise AccountError("Active account disabled. Run agy-cli-manager switch NAME.")
-    home = account_dir(paths, active)
-    check = verify_account(paths, active, meta)
-    if for_turn and check_quota and family:
-        check_cached_quota(accounts, active, family, pool_policy=_quota_policy(state.get("quota_policy"))["configured"])
-    if check["problem_status"] == "cooldown" or (for_turn and family and _family_cooldown_active(meta, family)):
-        raise AccountError("Active account in cooldown. Wait or run agy-cli-manager switch NAME.")
-    if (not check["has_access_token"] or check["problem_status"] == "logged_out"
-            or not (home / ".gemini").is_dir()):
-        raise AccountError(
-            "Missing, invalid or expired credential. Run agy-cli-manager login NAME "
-            "or agy-cli-manager switch NAME."
-        )
+    account = active_account(paths, state, family=family if for_turn else None, check_quota=check_quota)
+    if isinstance(account, AccountBlock):
+        raise _account_error(account, family, _quota_policy(state.get("quota_policy"))["configured"])
+    home = account.home
     if for_turn or for_history:
         try:
             storage = history_home(paths, state, home, create=for_turn)
         except (OSError, ValueError) as exc:
-            raise AccountError("History unavailable. Check agy-cli-manager relay share-history.") from exc
+            raise AccountError("History unavailable. Check agy-cli-manager share-history.") from exc
         if for_history:
-            return storage, check["proxy"]
-    return home, check["proxy"]
+            return storage, account.proxy
+    return home, account.proxy
 
 
 @dataclass

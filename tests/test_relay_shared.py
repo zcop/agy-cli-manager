@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from agy_cli_manager import manager
+from agy_cli_manager import manager, profile_history
 from agy_cli_manager.relay import server, shared
 from agy_cli_manager.relay.history import CONVERSATIONS
 
@@ -40,12 +40,12 @@ class SharedHistoryTests(unittest.TestCase):
 import os
 from pathlib import Path
 import sys
-from agy_cli_manager import manager
+from agy_cli_manager import manager, profile_history
 from agy_cli_manager.relay import shared
 
 paths = manager.build_paths(Path(sys.argv[1]))
 point = sys.argv[2]
-shared._check_idle = lambda homes: None
+profile_history._check_idle = lambda homes: None
 
 def after(operation):
     def stop(*args, **kwargs):
@@ -58,7 +58,7 @@ if point == 'copy':
         dest.write(source.read(2))
         dest.flush()
         os._exit(73)
-    shared.shutil.copyfileobj = partial
+    profile_history.shutil.copyfileobj = partial
 elif point == 'publish':
     os.link = after(os.link)
 elif point == 'backup':
@@ -66,9 +66,9 @@ elif point == 'backup':
 elif point == 'profile':
     Path.symlink_to = after(Path.symlink_to)
 elif point == 'committed':
-    shared._cleanup = lambda *args: os._exit(73)
+    profile_history._cleanup = lambda *args: os._exit(73)
 elif point == 'cleanup':
-    shared._cleanup = after(shared._cleanup)
+    profile_history._cleanup = after(profile_history._cleanup)
 elif point == 'detach':
     Path.unlink = after(Path.unlink)
 shared.share_history(paths, apply=True, detach=point == 'detach')
@@ -167,7 +167,7 @@ shared.share_history(paths, apply=True, detach=point == 'detach')
                 raise OSError("disk")
             manager.save_state(paths, state)
 
-        with patch.object(shared, "save_state", side_effect=fail_commit):
+        with patch.object(profile_history, "save_state", side_effect=fail_commit):
             with self.assertRaises(OSError):
                 shared.share_history(self.paths, apply=True)
         self.assertFalse(self.source.parent.is_symlink())
@@ -177,14 +177,40 @@ shared.share_history(paths, apply=True, detach=point == 'detach')
 
     def test_only_saved_home_blocks_migration(self):
         proc = self.paths.root / "proc"
+        with self.assertRaisesRegex(ValueError, "Cannot verify AGY is idle"):
+            profile_history._check_idle([self.a], proc)
         task = proc / "123"
         task.mkdir(parents=True)
         (task / "comm").write_text("agy")
         (task / "environ").write_bytes(f"HOME={self.live}\0".encode())
-        shared._check_idle([self.a], proc)
+        profile_history._check_idle([self.a], proc)
         (task / "environ").write_bytes(f"HOME={self.a}\0".encode())
         with self.assertRaisesRegex(ValueError, "Close AGY"):
-            shared._check_idle([self.a], proc)
+            profile_history._check_idle([self.a], proc)
+
+    def test_manager_resumes_relay_migration_and_reimports_with_relay_disabled(self):
+        self.interrupt("publish")
+        manager.update_features(self.paths, {"relay": False})
+        with self.assertRaisesRegex(ValueError, "relay is disabled"):
+            shared.share_history(self.paths, apply=True)
+        # Cover an interrupted relay migration after switching to manager-only mode.
+        with (patch.dict(sys.modules, {"agy_cli_manager.relay": None, "agy_cli_manager.relay.shared": None}),
+              patch.object(manager, "_best_effort_saved_profile_identity", return_value={})):
+            with self.assertRaisesRegex(ValueError, "agy-cli-manager share-history --apply"):
+                manager.save_account_profile(self.paths, "b", self.a, overwrite=True)
+            result = profile_history.share_history(self.paths, apply=True)
+            self.assertTrue(result["resuming"])
+            self.assertNotIn(profile_history.MIGRATION, manager.load_state(self.paths))
+            manager.save_account_profile(self.paths, "b", self.a, overwrite=True)
+            manager.import_current(self.paths, "c", self.b)
+            for account in ("a", "b", "c"):
+                home = manager.account_dir(self.paths, account)
+                self.assertTrue((home / CONVERSATIONS).samefile(self.target))
+            self.assertEqual(profile_history.share_history(self.paths)["links_needed"], 0)
+            profile_history.share_history(self.paths, apply=True, detach=True)
+            self.assertFalse(self.source.parent.is_symlink())
+            self.assertEqual((self.target / self.source.name).read_bytes(), b"saved")
+            self.assertFalse(manager.get_features(self.paths)["relay"])
 
     def test_preview_apply_switch_and_new_profile(self):
         result = shared.share_history(self.paths)
@@ -234,10 +260,10 @@ shared.share_history(paths, apply=True, detach=point == 'detach')
         self.assertFalse(self.source.parent.is_symlink())
 
     def test_running_process_and_rollback_on_save_failure(self):
-        with patch.object(shared, "_check_idle", side_effect=ValueError("Close AGY")):
+        with patch.object(profile_history, "_check_idle", side_effect=ValueError("Close AGY")):
             with self.assertRaisesRegex(ValueError, "Close AGY"):
                 shared.share_history(self.paths, apply=True)
-        with patch.object(shared, "save_state", side_effect=OSError("disk")):
+        with patch.object(profile_history, "save_state", side_effect=OSError("disk")):
             with self.assertRaises(OSError):
                 shared.share_history(self.paths, apply=True)
         self.assertEqual(self.source.read_bytes(), b"saved")

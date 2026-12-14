@@ -580,6 +580,7 @@ class ManagerRegressionTests(unittest.TestCase):
         with mock.patch.object(m, "_effective_credential_backend", return_value="secret-service"), \
              mock.patch("agy_cli_manager.credential_store.read_linux_live_credential", return_value=payload), \
              mock.patch("agy_cli_manager.credential_store.write_linux_live_credential"), \
+             mock.patch.object(m, "_best_effort_live_identity", return_value=None), \
              mock.patch.object(m, "_agy_processes_running", return_value=[]):
             m.import_current(self.paths, "keyring-only", self.live_home / ".gemini")
 
@@ -648,6 +649,7 @@ class ManagerRegressionTests(unittest.TestCase):
              mock.patch("agy_cli_manager.credential_store.read_linux_live_credential", return_value=None), \
              mock.patch("agy_cli_manager.credential_store.write_linux_live_credential", side_effect=ValueError("simulated store failure")), \
              mock.patch("agy_cli_manager.credential_store.restore_linux_live_credential"), \
+             mock.patch.object(m, "_best_effort_live_identity", return_value=None), \
              mock.patch.object(m, "_agy_processes_running", return_value=[]):
             with self.assertRaisesRegex(ValueError, "simulated store failure"):
                 m.add_account(self.paths, "initial", source)

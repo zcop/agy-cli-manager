@@ -85,3 +85,27 @@ class FeatureTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "relay is disabled"):
                 server.backend("agy", "hello", None, root=self.paths.root)
             worker.assert_not_called()
+
+    def test_share_history_preview_works_without_relay(self):
+        manager.set_live_dir(self.paths, self.paths.root / "live/.gemini")
+        preview = json.loads(self.command("relay", "share-history", "--json"))
+        update_features(self.paths, {"relay": False})
+        with patch.dict("sys.modules", {"agy_cli_manager.relay.shared": None}):
+            self.assertEqual(json.loads(self.command("share-history", "--json")), preview)
+        self.assertFalse(preview["applied"])
+        with patch("sys.stderr", new_callable=io.StringIO) as err, self.assertRaises(SystemExit):
+            self.command("relay", "share-history", "--json")
+        self.assertIn("relay is disabled", err.getvalue())
+
+    def test_reenabling_relay_does_not_revive_a_pending_switch(self):
+        state = manager.load_state(self.paths)
+        state["relay_graceful_pending"] = {"source": "a", "target": "b"}
+        state["relay_graceful"] = {"mode": "manual"}
+        state["relay_last_switch_stop"] = "previous"
+        manager.save_state(self.paths, state)
+        update_features(self.paths, {"relay": False})
+        update_features(self.paths, {"relay": True})
+        result = manager.load_state(self.paths)
+        self.assertNotIn("relay_graceful_pending", result)
+        self.assertNotEqual(result["relay_last_switch_stop"], "previous")
+        self.assertEqual(result["relay_graceful"], state["relay_graceful"])

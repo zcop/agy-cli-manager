@@ -7,7 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
-CONVERSATIONS = Path(".gemini/antigravity-cli/conversations")
+from agy_cli_manager.profile_history import CONVERSATIONS
+
 MAX_RECENT = 10
 MAX_BYTES = 32 * 1024**2
 

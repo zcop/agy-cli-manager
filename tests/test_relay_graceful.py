@@ -228,6 +228,8 @@ class GracefulTests(unittest.TestCase):
         self.assertEqual(self.send("first"), "ok")
         self.assertEqual(self.calls, [("b", "first")])
         self.assertEqual(self.state()["switch_history"][0]["reason"], "threshold")
+        self.assertNotIn("relay_graceful_standby_at", self.state())
+        self.refresh.assert_not_called()
 
     def test_single_custom_pool_uses_manager_threshold_without_family_windows(self):
         self.configure()

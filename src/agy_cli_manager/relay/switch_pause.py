@@ -62,7 +62,7 @@ def block(paths, state, *, trigger, family, candidates=(), minimum=0):
     record_stop(paths, state, trigger=trigger, family=family, reason=reason, reset=reset)
     result = status(state)
     try:
-        manager._stop_idle_relay_workers(paths)
+        manager._stop_idle_relay_workers(paths, state)
     except (OSError, ValueError):
         result["message"] += " Could not confirm idle worker shutdown. Check relay workers."
     return result

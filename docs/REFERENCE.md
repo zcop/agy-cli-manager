@@ -57,10 +57,12 @@ active profile with `agy-cli-manager switch NAME`. See [relay recovery](RELAY.md
 Choose one operation before starting work. Each can change the active
 profile for all callers using this manager.
 
-- `ensure-active --json` evaluates the manager policy. When a configured
-  pool rule matches while a relay is open, `reason` can be
-  `awaiting_relay` with `triggered: false`. The manager waits for a relay
-  turn boundary to coordinate workers. Log watching reports the same outcome.
+- `ensure-active --json` evaluates the manager policy. With an enabled relay
+  session open under the same root, an automatic switch returns
+  `reason: awaiting_relay` and `triggered: false` before changing credentials
+  or cooldowns. This applies to default quotas, explicit families and selected
+  pools. Log watching reports the same outcome. Disabling relay restores
+  standalone decisions even if an old frontend is still open.
 - `ensure-active --family gemini --json` checks the required family's
   quota, account health and refresh failures. In manual mode it returns
   the current selection without evaluating the policy unless you pass
@@ -90,7 +92,7 @@ Branch on `outcome` before using `active` and `selected_family`.
 | `family_fallback` | Use the alternate family on the current account. |
 | `account_switch` | The manager activated another account for the requested family. |
 | `account_and_family_fallback` | Both the account and family changed. |
-| `switch_required` | Manual mode prevented activation. Treat `recommended_account` and `selected_family` as a proposal. |
+| `switch_required` | Manual mode or an open relay session requires coordination. Treat `recommended_account` and `selected_family` as a proposal. |
 | `no_route` | Stop. The manager found no eligible route and `selected_family` is `null`. |
 
 Use `--force-switch` only to authorize an account change for this call.
@@ -116,6 +118,7 @@ to the operator unless you supply `--force-switch`.
 | --- | --- |
 | `switched` | Use `active` after checking whether the interrupted task can safely resume. |
 | `already_switched` | Use `active`. A recent matching switch was reused and `switched_to` is `null`. |
+| `awaiting_relay` | The manager left the active account and cooldowns unchanged. Check `/relay switch status` in chat. |
 | `no_candidate` | Pause for an eligible account or manual activation. |
 | `no_active`, `active_missing` | Recheck the selection and saved profiles. |
 
@@ -143,6 +146,15 @@ For example, this stores a known short-window reading of 42% remaining.
 ```bash
 agy-cli-manager update-meta account1 --short-usage-status known --short-usage-value 42 --json
 ```
+
+## Manage shared conversation storage
+
+`agy-cli-manager share-history --json` and Python's
+`agy_cli_manager.share_history(paths)` preview changes. Use `--apply` or
+`apply=True` to publish the shared directory, or add `--detach` or
+`detach=True` to remove the links. The manager handles this storage with
+relay enabled or disabled. See [history sharing and recovery](RELAY.md#share-history-between-accounts)
+for privacy, backups and interrupted operations.
 
 ## Monitor the optional relay
 

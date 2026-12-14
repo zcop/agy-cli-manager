@@ -211,6 +211,17 @@ With the dashboard disabled, `agy-cli-manager` lists accounts. Manual
 usage checks still work with `auto-refresh` disabled. Disabling features
 preserves accounts, cooldowns and switching policies.
 
+To use the standalone manager with the dashboard, scheduled checks and log
+watching still available, run `agy-cli-manager features disable relay`.
+The manager continues to evaluate quotas and switch accounts according to
+its own settings. Disabling relay cancels any queued graceful switch. A
+directly launched AGY still needs a restart to pick up new credentials.
+
+Shared conversation links stay in place. Use `agy-cli-manager share-history`
+to preview them, even with relay disabled. Read the
+[sharing and recovery instructions](docs/RELAY.md#share-history-between-accounts)
+before applying changes. Every linked profile can read the same chats.
+
 ## Profiles and credentials
 
 Keep `~/.agy-cli-manager` private. It contains saved credentials, runtime

@@ -95,10 +95,11 @@ def build_parser() -> argparse.ArgumentParser:
     relay = sub.add_parser("relay", help="Optional chat relay (experimental)",
                            description=RELAY_PERMISSIONS, formatter_class=argparse.RawDescriptionHelpFormatter)
     relay_commands = relay.add_subparsers(dest="relay_command", required=True)
-    share = relay_commands.add_parser("share-history", help="Preview linking saved profiles to live AGY conversations")
-    share.add_argument("--apply", action="store_true", help="Apply the previewed changes")
-    share.add_argument("--detach", action="store_true", help="Remove managed links and leave chats in live storage")
-    share.add_argument("--json", action="store_true")
+    for commands in (sub, relay_commands):
+        share = commands.add_parser("share-history", help="Preview linking saved profiles to live AGY conversations")
+        share.add_argument("--apply", action="store_true", help="Apply the previewed changes")
+        share.add_argument("--detach", action="store_true", help="Remove managed links and leave chats in live storage")
+        share.add_argument("--json", action="store_true")
     for command in ("status", "workers"):
         inspection = relay_commands.add_parser(command, help=f"Show current workspace relay {command}")
         inspection.add_argument("--json", action="store_true")
@@ -2305,6 +2306,34 @@ def main() -> int:
                 for name, description in OPTIONAL_FEATURES.items():
                     print(f"{name:<14} {'on' if flags[name] else 'off':<11} {description}")
             return 0
+        if args.command == "share-history" or (args.command == "relay" and args.relay_command == "share-history"):
+            if args.command == "relay":
+                from agy_cli_manager.relay.shared import share_history
+            else:
+                from agy_cli_manager.profile_history import share_history
+
+            try:
+                result = share_history(paths, apply=args.apply, detach=args.detach)
+            except OSError as exc:
+                raise ValueError(f"Cannot update conversation links: {exc.strerror}") from exc
+            if args.json:
+                print(json.dumps(result, indent=2))
+            else:
+                print("Shared directory", result["directory"])
+                if result.get("resuming"):
+                    print("Interrupted migration completed." if args.apply else
+                          "Interrupted migration found. Use --apply to resume it.")
+                print("Profiles", result["profiles"], "Links needed", result["links_needed"],
+                      "Chats to copy", result["chats_to_copy"])
+                if result["backup"]:
+                    print("Original directories saved under", result["backup"])
+                if args.detach:
+                    print("Links removed. Chats stay in live storage." if args.apply else
+                          "Preview only. Use --detach --apply to remove links and leave chats in live storage.")
+                else:
+                    print("Shared history enabled." if args.apply else
+                          "Preview only. Use --apply to let all saved accounts access these conversations.")
+            return 0
         if args.command == "relay":
             if args.relay_command == "doctor":
                 from agy_cli_manager.relay.doctor import inspect_relay
@@ -2351,31 +2380,6 @@ def main() -> int:
 
                 accepted = confirm(paths.root, args.request_id)
                 print("Confirmation sent." if accepted else "Cancelled.")
-                return 0
-            if args.relay_command == "share-history":
-                from agy_cli_manager.relay.shared import share_history
-
-                try:
-                    result = share_history(paths, apply=args.apply, detach=args.detach)
-                except OSError as exc:
-                    raise ValueError(f"Cannot update conversation links: {exc.strerror}") from exc
-                if args.json:
-                    print(json.dumps(result, indent=2))
-                else:
-                    print("Shared directory", result["directory"])
-                    if result.get("resuming"):
-                        print("Interrupted migration completed." if args.apply else
-                              "Interrupted migration found. Use --apply to resume it.")
-                    print("Profiles", result["profiles"], "Links needed", result["links_needed"],
-                          "Chats to copy", result["chats_to_copy"])
-                    if result["backup"]:
-                        print("Original directories saved under", result["backup"])
-                    if args.detach:
-                        print("Links removed. Chats stay in live storage." if args.apply else
-                              "Preview only. Use --detach --apply to remove links and leave chats in live storage.")
-                    else:
-                        print("Shared history enabled." if args.apply else
-                              "Preview only. Use --apply to let all saved accounts access these conversations.")
                 return 0
             if args.relay_command in ("status", "workers", "cancel"):
                 from agy_cli_manager.relay import runtime
@@ -2592,6 +2596,8 @@ def main() -> int:
                     print(f"ensured-active: {result.previous_active} -> {result.switched_to} ({result.reason})")
                 elif result.switched_to:
                     print(f"ensured-active: {result.switched_to} ({result.reason})")
+                elif result.reason == "awaiting_relay":
+                    print("Waiting for relay coordination. Check /relay switch status in chat.")
                 elif result.active and not result.triggered:
                     print(f"active-ok: {result.active}")
                 elif result.reason:
@@ -2890,6 +2896,8 @@ def main() -> int:
             else:
                 if result.previous_active and result.switched_to:
                     print(f"rotated: {result.previous_active} -> {result.switched_to}")
+                elif result.outcome == "awaiting_relay":
+                    print("Waiting for relay coordination. Check /relay switch status in chat.")
                 elif result.outcome == "already_switched":
                     print(f"already-switched: {result.active or '-'}")
                 elif result.previous_active and get_status_snapshot(paths).get("switch_mode", "auto") == "manual":

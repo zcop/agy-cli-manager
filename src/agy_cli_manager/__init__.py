@@ -41,6 +41,7 @@ from agy_cli_manager.manager import (
     update_account_runtime_metadata,
     clear_account_proxy,
 )
+from agy_cli_manager.profile_history import share_history
 from agy_cli_manager.watch import (
     clear_restart_required,
     parse_quota_log_line,
@@ -78,6 +79,7 @@ __all__ = [
     "resolve_route",
     "get_account_proxy",
     "set_live_dir",
+    "share_history",
     "set_credential_backend",
     "set_account_proxy",
     "set_switch_mode",

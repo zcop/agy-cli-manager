@@ -279,7 +279,13 @@ def update_features(paths: ManagerPaths, changes: dict[str, bool]) -> dict[str, 
         state = load_state(paths)
         saved = state.get("features")
         if changes.get("relay") is False:
-            _stop_idle_relay_workers(paths)
+            _stop_idle_relay_workers(paths, state)
+            # A previously queued switch must not execute when relay is
+            # enabled again. Preserve the credential and migration journals.
+            if state.pop("relay_graceful_pending", None) is not None:
+                from uuid import uuid4
+
+                state["relay_last_switch_stop"] = str(uuid4())
         state["features"] = {**(saved if isinstance(saved, dict) else {}), **changes}
         save_state(paths, state)
         return _feature_flags(state)
@@ -1595,7 +1601,7 @@ def resolve_route(
 
         if selected_account == previous:
             return RouteResult(family, selected_family, previous, previous, None, strategy, "family_fallback")
-        if get_switch_mode(state) != "auto" and not force_switch:
+        if not force_switch and (get_switch_mode(state) != "auto" or _relay_has_sessions(paths, state)):
             return RouteResult(family, selected_family, previous, previous, None, strategy, "switch_required", selected_account)
 
         state = _activate_account_locked(paths, state, selected_account)
@@ -1630,162 +1636,67 @@ def ensure_active_account(
     required_family: str | None = None,
 ) -> EnsureActiveResult:
     family = _normalize_usage_family(required_family, allow_none=True)
-    snapshot = get_status_snapshot(paths)
-    switch_mode = snapshot.get("switch_mode", DEFAULT_SWITCH_MODE)
-    switch_policy = snapshot.get("switch_policy") or _default_switch_policy()
-    quota_policy = snapshot.get("quota_policy") or _quota_policy()
-    active_name = snapshot.get("active")
-    accounts = snapshot.get("accounts", {})
-    now = utc_now()
+    # Keep the observed active profile, decision and mutation under one lock.
+    # In particular, a refresh must not apply a stale failure to a new profile.
+    with manager_lock(paths):
+        state = sync_state_from_disk(paths, load_state(paths))
+        return _ensure_active_locked(paths, state, family=family, force=force)
+
+
+def _ensure_active_locked(paths, state, *, family, force) -> EnsureActiveResult:
+    switch_mode = get_switch_mode(state)
+    active = state.get("active")
+
+    def unchanged(reason=None):
+        return EnsureActiveResult(False, switch_mode, active, active, None, reason, 0, family)
 
     if switch_mode != "auto" and not force:
-        return EnsureActiveResult(
-            triggered=False,
-            switch_mode=switch_mode,
-            previous_active=active_name,
-            active=active_name,
-            switched_to=None,
-            reason=None,
-            cooldown_minutes=0,
-            required_family=family,
-        )
+        return unchanged()
 
-    if not active_name:
-        with manager_lock(paths):
-            state = sync_state_from_disk(paths, load_state(paths))
-            switched_to = _best_switch_candidate(paths, state, required_family=family)
-            if switched_to:
-                state = _activate_account_locked(paths, state, switched_to)
-                save_state(paths, state)
-        if not switched_to:
-            return EnsureActiveResult(
-                triggered=False,
-                switch_mode=switch_mode,
-                previous_active=None,
-                active=None,
-                switched_to=None,
-                reason="no_active_account",
-                cooldown_minutes=0,
-                required_family=family,
-            )
-        return EnsureActiveResult(
-            triggered=True,
-            switch_mode=switch_mode,
-            previous_active=None,
-            active=switched_to,
-            switched_to=switched_to,
-            reason="no_active_account",
-            cooldown_minutes=0,
-            required_family=family,
-        )
+    meta = state["accounts"].get(active)
+    if not active or not isinstance(meta, dict):
+        reason = "active_missing" if active else "no_active_account"
+        selected = _best_switch_candidate(paths, state, exclude=active, required_family=family)
+        if selected:
+            if not force and _relay_has_sessions(paths, state):
+                return unchanged("awaiting_relay")
+            state = _activate_account_locked(paths, state, selected)
+            save_state(paths, state)
+        return EnsureActiveResult(bool(selected), switch_mode, active, selected, selected, reason, 0, family)
 
-    active_meta = accounts.get(active_name)
-    if not isinstance(active_meta, dict):
-        with manager_lock(paths):
-            state = sync_state_from_disk(paths, load_state(paths))
-            switched_to = _best_switch_candidate(paths, state, exclude=active_name, required_family=family)
-            if switched_to:
-                state = _activate_account_locked(paths, state, switched_to)
-                save_state(paths, state)
-        if not switched_to:
-            return EnsureActiveResult(
-                triggered=False,
-                switch_mode=switch_mode,
-                previous_active=active_name,
-                active=None,
-                switched_to=None,
-                reason="active_missing",
-                cooldown_minutes=0,
-                required_family=family,
-            )
-        return EnsureActiveResult(
-            triggered=True,
-            switch_mode=switch_mode,
-            previous_active=active_name,
-            active=switched_to,
-            switched_to=switched_to,
-            reason="active_missing",
-            cooldown_minutes=0,
-            required_family=family,
-        )
-
-    reason = None
-    cooldown_minutes = 0
-    health = active_meta.get("health_status")
+    policy = _state_switch_policy(state)
+    quota = _quota_policy(state.get("quota_policy"))
+    health = _derive_health_status(paths, active, meta)
+    failed = _refresh_failure_threshold_reached(meta, threshold=policy["refresh_failure_threshold"])
+    threshold = policy["family_thresholds"][family or "gemini"]
+    now = utc_now()
     if health in {"auth_missing", "auth_expired"}:
-        reason = health
-        cooldown_minutes = 60
-    elif quota_policy["configured"] and family is None:
-        if _refresh_failure_threshold_reached(
-            active_meta, threshold=int(switch_policy.get("refresh_failure_threshold", DEFAULT_REFRESH_FAILURE_SWITCH_THRESHOLD))
-        ):
-            reason, cooldown_minutes = "refresh_failed", 10
-        else:
-            with manager_lock(paths):
-                state = sync_state_from_disk(paths, load_state(paths))
-                result = _apply_pool_quota_locked(paths, state, force=force)
-            return EnsureActiveResult(bool(result.switched_to), switch_mode, result.previous_active,
-                                      result.active, result.switched_to, result.reason if result.outcome != "not_triggered" else None,
-                                      0, required_family=family)
-    elif quota_policy["enabled"] and _is_family_quota_exhausted(
-        active_meta,
-        now,
-        threshold_percent=float(
-            switch_policy["family_thresholds"].get(
-                family or "gemini",
-                switch_policy.get("short_usage_threshold_percent", DEFAULT_SHORT_SWITCH_THRESHOLD_PERCENT),
-            )
-        ),
-        family=family or "gemini",
+        reason, cooldown = health, 60
+    elif quota["configured"] and family is None and not failed:
+        result = _apply_pool_quota_locked(paths, state, force=force)
+        if result.outcome == "not_triggered":
+            return unchanged()
+        return EnsureActiveResult(bool(result.switched_to), switch_mode, active, result.active,
+                                  result.switched_to, result.reason, 0, family)
+    elif (not quota["configured"] or family is not None) and quota["enabled"] and _is_family_quota_exhausted(
+        meta, now, threshold_percent=threshold, family=family or "gemini"
     ):
         reason = f"{family}_quota_exhausted" if family else "quota_exhausted"
-        cooldown_minutes = _cooldown_minutes_from_family_quota(
-            active_meta,
-            now,
-            threshold_percent=float(
-                switch_policy["family_thresholds"].get(
-                    family or "gemini",
-                    switch_policy.get("short_usage_threshold_percent", DEFAULT_SHORT_SWITCH_THRESHOLD_PERCENT),
-                )
-            ),
-            family=family or "gemini",
+        cooldown = _cooldown_minutes_from_family_quota(
+            meta, now, threshold_percent=threshold, family=family or "gemini"
         )
-    elif _refresh_failure_threshold_reached(
-        active_meta,
-        threshold=int(switch_policy.get("refresh_failure_threshold", DEFAULT_REFRESH_FAILURE_SWITCH_THRESHOLD)),
-    ):
-        reason = "refresh_failed"
-        cooldown_minutes = 10
+    elif failed:
+        reason, cooldown = "refresh_failed", 10
+    else:
+        return unchanged()
 
-    if reason is None:
-        return EnsureActiveResult(
-            triggered=False,
-            switch_mode=switch_mode,
-            previous_active=active_name,
-            active=active_name,
-            switched_to=None,
-            reason=None,
-            cooldown_minutes=0,
-            required_family=family,
-        )
-
-    result = rotate_after_failure(
-        paths,
-        reason=reason,
-        cooldown_minutes=cooldown_minutes,
-        force_switch=True,
-        required_family=family,
+    result = rotate_after_failure_locked(
+        paths, reason=reason, cooldown_minutes=cooldown, force_switch=force, required_family=family,
     )
-    return EnsureActiveResult(
-        triggered=bool(result.switched_to or result.previous_active),
-        switch_mode=switch_mode,
-        previous_active=result.previous_active,
-        active=result.active,
-        switched_to=result.switched_to,
-        reason=reason,
-        cooldown_minutes=cooldown_minutes,
-        required_family=family,
-    )
+    if result.outcome == "awaiting_relay":
+        return unchanged(result.outcome)
+    return EnsureActiveResult(bool(result.switched_to or result.previous_active), switch_mode,
+                              result.previous_active, result.active, result.switched_to, reason, cooldown, family)
 
 
 def refresh_due_account(
@@ -2599,6 +2510,22 @@ def _standby_shortfall(state, candidates, family, minimum):
     return ("no_quota" if exhausted else "low_quota"), min(resets).isoformat()
 
 
+def _relay_has_sessions(paths: ManagerPaths, state: dict) -> bool:
+    """A live registration requires worker coordination before automatic changes.
+
+    Called under the manager lock. A disabled feature, stale directory or
+    registration belonging to a different manager cannot hold up failover.
+    """
+    if not _feature_flags(state)["relay"] or not sys.platform.startswith("linux"):
+        return False
+    root = paths.root / "relay"
+    if not root.is_dir():
+        return False
+    from agy_cli_manager.relay.runtime import registrations
+
+    return any(registrations(run.parent) for run in root.glob("*/running"))
+
+
 def _apply_pool_quota_locked(paths, state, *, force=False, trigger="quota-policy") -> RotationResult:
     """Caller holds manager lock. Keep the active profile if no proven replacement exists."""
     previous = state.get("active")
@@ -2607,14 +2534,8 @@ def _apply_pool_quota_locked(paths, state, *, force=False, trigger="quota-policy
     decision = decide_quota_failover(state, now=now)
     if decision.source != "pools" or not decision.low_readings or (not force and decision.action != "switch"):
         return result
-    # A refresh or log event must not bypass the relay's manual warning,
-    # graceful wait or pause. Stale workspaces have no live registration lock.
-    relay_root = paths.root / "relay"
-    if not force and sys.platform.startswith("linux") and _feature_flags(state)["relay"] and relay_root.is_dir():
-        from agy_cli_manager.relay.runtime import registrations
-
-        if any(registrations(run.parent) for run in relay_root.glob("*/running")):
-            return RotationResult(previous, previous, None, False, "awaiting_relay", 0, "awaiting_relay")
+    if not force and _relay_has_sessions(paths, state):
+        return RotationResult(previous, previous, None, False, "awaiting_relay", 0, "awaiting_relay")
     selected, _, _ = _select_quota_standby(paths, state, required_family=decision.required_family)
     if selected:
         state = _activate_account_locked(paths, state, selected)
@@ -3005,7 +2926,7 @@ def save_account_profile(paths: ManagerPaths, name: str, source_dir: Path, overw
             if not overwrite:
                 raise ValueError(f"Account already exists: {name}")
             if state.get("active") == name:
-                _stop_idle_relay_workers(paths)
+                _stop_idle_relay_workers(paths, state)
             _clear_directory(target)
         else:
             target.mkdir(parents=True, exist_ok=False)
@@ -3014,7 +2935,7 @@ def save_account_profile(paths: ManagerPaths, name: str, source_dir: Path, overw
 
         state = sync_state_from_disk(paths, state)
         if state.get("shared_conversations"):
-            from agy_cli_manager.relay.shared import history_home
+            from agy_cli_manager.profile_history import history_home
 
             history_home(paths, state, target, create=True)
         previous_meta = state["accounts"].get(name, {})
@@ -3102,9 +3023,9 @@ def _require_confirmed_profile(state: dict) -> None:
 
 def _require_stable_history(state: dict) -> None:
     """Preserve the inputs needed to resume an interrupted history migration."""
-    if "relay_history_migration" in state:
-        from agy_cli_manager.relay.shared import RESUME
+    from agy_cli_manager.profile_history import MIGRATION, RESUME
 
+    if MIGRATION in state:
         raise ValueError(RESUME)
 
 
@@ -3115,9 +3036,10 @@ def _sync_runtime_to_live_dir(paths: ManagerPaths, state: dict) -> None:
     _copy_account_profile(paths.runtime_dir, live_dir.parent)
 
 
-def _stop_idle_relay_workers(paths: ManagerPaths) -> None:
+def _stop_idle_relay_workers(paths: ManagerPaths, state: dict) -> None:
     """Before replacing credentials, let each relay reap its own idle worker."""
-    if sys.platform.startswith("linux") and (paths.root / "relay/idle").is_dir():
+    if (_feature_flags(state)["relay"] and sys.platform.startswith("linux")
+            and (paths.root / "relay/idle").is_dir()):
         from agy_cli_manager.relay.persistent import retire_idle
 
         try:
@@ -3133,10 +3055,11 @@ def _activate_account_locked(paths: ManagerPaths, state: dict, name: str, *, rel
     if not source_home.exists() or not profile_has_login_artifacts(source_profile):
         raise ValueError(f"Account {name} is missing required auth files")
 
-    _stop_idle_relay_workers(paths)
+    _stop_idle_relay_workers(paths, state)
     live_dir = get_live_dir(state)
     backend = _effective_credential_backend(state)
-    if backend == "secret-service" and _agy_processes_running(relay_root=paths.root):
+    relay_root = paths.root if _feature_flags(state)["relay"] else None
+    if backend == "secret-service" and _agy_processes_running(relay_root=relay_root):
         raise ValueError(
             "Refusing to switch the Linux Secret Service credential while agy is running. "
             "Close independent or unverified agy sessions and retry."
@@ -3195,6 +3118,47 @@ def _activate_account_locked(paths: ManagerPaths, state: dict, name: str, *, rel
     return sync_state_from_disk(paths, state)
 
 
+def _record_coordinated_switch(state, intent, *, trigger, outcome):
+    active = state["active"]
+    previous = intent["previous_active"]
+    details = dict(reason=intent.get("reason", "quota"), trigger=trigger, request_id=intent["request_id"],
+                   required_family=intent["required_family"], previous_active=previous, active=active)
+    _mark_switch_runtime(state, status="ready", started_at=intent["started_at"],
+                         completed_at=utc_now().isoformat(), **details)
+    _append_switch_history(state, outcome=outcome, cooldown_minutes=0,
+                           switched_to=active if active != previous else None, **details)
+
+
+def commit_coordinated_switch_locked(
+    paths: ManagerPaths, state: dict, selected: str, *, request_id: str, required_family: str | None,
+    reason: str, trigger: str, prepare_commit=None,
+) -> dict:
+    """Commit a verified selection after workers stop, under the caller's existing locks.
+
+    The caller may update admission metadata in memory for the same atomic
+    commit. The manager owns the credential journal, audit and rollback.
+    """
+    previous = state["active"]
+    intent = dict(previous_active=previous, target=selected, request_id=request_id,
+                  required_family=required_family, started_at=utc_now().isoformat(), reason=reason)
+    state = _activate_account_locked(paths, state, selected, relay_switch=intent)
+    try:
+        if prepare_commit is not None:
+            prepare_commit(state)
+        _record_coordinated_switch(state, intent, trigger=trigger, outcome="switched")
+        save_state(paths, state)
+    except BaseException:
+        # An interruption after atomic replacement already committed the switch.
+        # Otherwise restore credentials without clearing the saved admission pause.
+        saved = load_state(paths)
+        if saved.get("pending_relay_switch") == intent:
+            saved.pop("pending_relay_switch")
+            _activate_account_locked(paths, dict(saved), previous)
+            save_state(paths, saved)
+        raise
+    return state
+
+
 def switch_account(paths: ManagerPaths, name: str) -> str:
     with manager_lock(paths):
         state = sync_state_from_disk(paths, load_state(paths))
@@ -3213,13 +3177,7 @@ def switch_account(paths: ManagerPaths, name: str) -> str:
         pending = state.pop("pending_relay_switch", None)
         state = _activate_account_locked(paths, state, name)
         if pending:
-            details = dict(reason=pending.get("reason", "quota"), trigger="relay-recovery", request_id=pending["request_id"],
-                           required_family=pending["required_family"], previous_active=pending["previous_active"],
-                           active=name)
-            _mark_switch_runtime(state, status="ready", started_at=pending["started_at"],
-                                 completed_at=utc_now().isoformat(), **details)
-            _append_switch_history(state, outcome="recovered", cooldown_minutes=0,
-                                   switched_to=name if name != pending["previous_active"] else None, **details)
+            _record_coordinated_switch(state, pending, trigger="relay-recovery", outcome="recovered")
         save_state(paths, state)
         return previous or ""
 
@@ -3398,7 +3356,7 @@ def set_account_proxy(
         if meta is None:
             raise ValueError(f"Unknown account: {name}")
         if state.get("active") == name:
-            _stop_idle_relay_workers(paths)
+            _stop_idle_relay_workers(paths, state)
         meta["proxy"] = _normalize_proxy_config(
             {
                 "enabled": enabled,
@@ -3417,7 +3375,7 @@ def clear_account_proxy(paths: ManagerPaths, name: str) -> None:
         if meta is None:
             raise ValueError(f"Unknown account: {name}")
         if state.get("active") == name:
-            _stop_idle_relay_workers(paths)
+            _stop_idle_relay_workers(paths, state)
         meta["proxy"] = _default_proxy_config()
         save_state(paths, state)
 
@@ -3523,7 +3481,7 @@ def set_enabled(paths: ManagerPaths, name: str, enabled: bool) -> None:
             raise ValueError(f"Account not found: {name}")
         meta["enabled"] = enabled
         if not enabled and state.get("active") == name:
-            _stop_idle_relay_workers(paths)
+            _stop_idle_relay_workers(paths, state)
             state["active"] = None
         state = sync_state_from_disk(paths, state)
         save_state(paths, state)
@@ -3691,6 +3649,11 @@ def rotate_after_failure_locked(
     family = _normalize_usage_family(required_family, allow_none=True)
     state = sync_state_from_disk(paths, load_state(paths))
     _require_confirmed_profile(state)
+    # Defer before mutating credentials, health, cooldowns or history. The
+    # caller must explicitly force a switch to bypass session coordination.
+    if not force_switch and _relay_has_sessions(paths, state):
+        previous = state.get("active")
+        return RotationResult(previous, previous, None, False, "awaiting_relay", 0, "awaiting_relay")
     if live_dir is not None:
         state["live_dir"] = str(live_dir.resolve())
     switch_mode = get_switch_mode(state)
