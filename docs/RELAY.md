@@ -9,6 +9,7 @@ runs AGY in your project, uses the active saved account and saves the conversati
 - [Start a chat](#start-a-chat) with one account.
 - [Share history](#share-history-between-accounts) to resume a conversation across accounts.
 - [Switch between turns](#graceful-switching) or [enable failover on exhaustion](#failover-on-exhaustion).
+- [Save relay settings](#save-relay-settings) for future launches.
 - [Use chat commands](#chat-commands), [resume a chat](#resume-a-chat) or [review tool requests](#tool-approvals).
 - [Recover a paused switch or interrupted turn](#recovery).
 
@@ -209,7 +210,8 @@ next turn boundary.
 
 ## Failover on exhaustion
 
-To allow interruption on verified exhaustion, opt in for each frontend.
+Failover is off by default. To allow interruption on verified exhaustion
+for one launch, run the following command.
 
 ```bash
 agy-cli-manager relay run --failover
@@ -237,11 +239,35 @@ independent or unverified AGY sessions can block credential replacement.
 stops them and confirms shutdown before replacing credentials. One successful
 failover also satisfies any pending graceful request.
 
+### Save relay settings
+
+Press `L` in the [dashboard](../GUIDE.md#dashboard) to open **Relay Settings**.
+Select failover or continuation with Up/Down or `j`/`k`. Press Space or
+Left/Right to change the value. Press `D` to restore the defaults in the
+draft. Save with `S` or discard changes with Esc.
+
+In a terminal, run `agy-cli-manager relay settings` to inspect the same
+values. For example, to enable failover with text continuation and launch
+a chat using those settings, run
+
+```bash
+agy-cli-manager relay settings --failover on --continuation text
+agy-cli-manager relay run
+```
+
+Changes apply to future launches in every workspace using this manager
+root. Open frontends keep their settings. The [graceful switch rule](#graceful-switching)
+stays independent. Use `agy-cli-manager relay settings --reset` to restore
+failover off and continuation `text`. See the [command reference](REFERENCE.md#relay-launch-defaults)
+for JSON output.
+
 ### Choose when AGY continues
 
-Each frontend chooses independently for this launch. Use `--continuation`
-with `--failover`. A frontend launched without `--failover` never sends an
-automatic prompt, even if another frontend triggers the switch.
+On `relay run`, use `--failover` or `--no-failover` to override the saved
+choice for one frontend. With failover enabled, `--continuation` overrides
+the saved mode for that launch. These flags leave the defaults unchanged.
+With failover disabled, the frontend ignores the saved continuation mode
+and never sends an automatic prompt, even if another frontend triggers a switch.
 
 | Choice | After a verified switch on exhaustion |
 |---|---|
@@ -271,8 +297,9 @@ never replays the original prompt or makes a second automatic attempt.
 - Partial replies, pending decisions, interrupted first turns, slash
   commands and uncertain history require [review](#recovery). A failed tool
   also requires review unless AGY already moved on to another tool.
-- With `--decisions`, continuation is always off. Review interrupted turns
-  before resuming. The active backend profile controls permissions.
+- With `--decisions`, the relay ignores saved continuation settings and
+  rejects explicit `--continuation text` or `--continuation tools`. Review
+  interrupted turns before resuming. The active backend profile controls permissions.
 
 Failed or unavailable switches [pause new work](#recovery).
 

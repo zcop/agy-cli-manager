@@ -1,0 +1,153 @@
+"""Relay settings persist per manager root and apply only to new launches."""
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from agy_cli_manager import cli, manager
+from agy_cli_manager.relay import continuation, server, settings
+
+
+class RelaySettingsTests(unittest.TestCase):
+    defaults = {"failover": False, "continuation": "text"}
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.paths = manager.build_paths(Path(tmp.name) / "manager")
+        manager.save_state(self.paths, dict(live_dir=str(Path(tmp.name) / "live"), switch_mode="manual"))
+
+    def invoke(self, *args, root=None):
+        argv = ["agy-cli-manager", "--root", str(root or self.paths.root), "relay", *args]
+        with (patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()) as out,
+              patch("subprocess.Popen", side_effect=AssertionError("unexpected subprocess"))):
+            self.assertEqual(cli.main(), 0)
+        return json.loads(out.getvalue()) if "--json" in args else out.getvalue()
+
+    def settings(self, *args, root=None):
+        return self.invoke("settings", *args, "--json", root=root)
+
+    def reject(self, *args):
+        with (redirect_stderr(io.StringIO()), patch.object(server, "run") as launch,
+              self.assertRaises(SystemExit) as error):
+            self.invoke(*args)
+        self.assertEqual(error.exception.code, 2)
+        launch.assert_not_called()
+
+    def launch(self, *flags):
+        with (patch.object(server, "resolve_agy_binary", return_value="fake-agy"),
+              patch.object(server, "active_profile"), patch.object(server, "run", return_value=0) as run):
+            self.invoke("run", *flags)
+        run.assert_called_once()
+        worker = run.call_args.args[-1]
+        self.assertIsInstance(worker, server.ManagedWorker)
+        mode = continuation.effective_mode(worker.failover, worker.continuation_mode, decisions=worker.decisions)
+        return worker.failover, mode
+
+    def test_show_edit_and_reset_are_local_to_one_root(self):
+        rule = self.invoke("graceful", "--mode", "auto", "--json")["rule"]
+        original = self.paths.state_file.read_bytes()
+        self.assertEqual(self.settings(), self.defaults)
+        self.assertIn("text", self.invoke("settings").lower())
+        self.assertEqual(self.paths.state_file.read_bytes(), original)
+        self.assertEqual(self.settings("--failover", "on"), dict(failover=True, continuation="text"))
+        self.assertEqual(self.settings("--continuation", "tools"), dict(failover=True, continuation="tools"))
+        self.assertEqual(self.settings(root=self.paths.root.parent / "other"), self.defaults)
+        self.assertEqual(self.settings("--failover", "off"), dict(failover=False, continuation="tools"))
+        self.assertEqual(self.settings("--reset"), self.defaults)
+        self.assertEqual(self.settings(), self.defaults)
+        state = manager.load_state(self.paths)
+        self.assertEqual(state["switch_mode"], "manual")
+        self.assertEqual(state["relay_graceful"], rule)
+
+    def test_incomplete_or_invalid_records_cannot_enable_failover(self):
+        state = manager.load_state(self.paths)
+        for invalid in ({"failover": True}, {"failover": 1, "continuation": "tools"},
+                        {"failover": True, "continuation": "unknown"}):
+            with self.subTest(invalid=invalid):
+                manager.save_state(self.paths, dict(state, relay_settings=invalid))
+                self.assertEqual(self.settings(), self.defaults)
+
+    def test_invalid_or_disabled_edits_preserve_saved_settings(self):
+        self.settings("--failover", "on", "--continuation", "tools")
+        original = self.paths.state_file.read_bytes()
+        for args in (("--reset", "--failover", "off"), ("--reset", "--continuation", "text"),
+                     ("--failover", "off", "--continuation", "unknown"), ("--failover", "invalid")):
+            with self.subTest(args=args):
+                self.reject("settings", *args)
+                self.assertEqual(self.paths.state_file.read_bytes(), original)
+        manager.update_features(self.paths, {"relay": False})
+        disabled = self.paths.state_file.read_bytes()
+        self.reject("settings", "--reset")
+        self.assertEqual(self.paths.state_file.read_bytes(), disabled)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux relay")
+    def test_saved_mode_is_dormant_until_failover_is_enabled(self):
+        self.assertEqual(self.launch(), (False, "off"))
+        self.assertEqual(self.launch("--failover"), (True, "text"))
+        self.settings("--continuation", "tools")
+        self.assertEqual(self.launch(), (False, "off"))
+        self.reject("run", "--continuation", "text")
+        self.assertEqual(self.launch("--failover"), (True, "tools"))
+        self.assertEqual(self.launch(), (False, "off"))
+        self.settings("--failover", "on", "--continuation", "off")
+        self.assertEqual(self.launch(), (True, "off"))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux relay")
+    def test_launch_overrides_and_decision_mode_do_not_change_saved_settings(self):
+        saved = self.settings("--failover", "on", "--continuation", "tools")
+        self.assertEqual(self.launch(), (True, "tools"))
+        self.assertEqual(self.launch("--no-failover"), (False, "off"))
+        self.assertEqual(self.launch("--continuation", "off"), (True, "off"))
+        self.assertEqual(self.launch("--continuation", "text"), (True, "text"))
+        self.assertEqual(self.launch("--decisions"), (True, "off"))
+        self.reject("run", "--no-failover", "--continuation", "tools")
+        for mode in ("text", "tools"):
+            self.reject("run", "--decisions", "--continuation", mode)
+        self.assertEqual(self.settings(), saved)
+        self.assertEqual(self.launch(), (True, "tools"))
+
+    def dashboard(self, *keys, size=(24, 80)):
+        screen = Mock()
+        screen.getmaxyx.return_value = size
+        screen.getch.side_effect = keys
+        with (patch.object(cli, "_init_dashboard_colors"), patch.object(cli.curses, "curs_set"),
+              patch.object(cli, "_color_attr", return_value=0),
+              patch("subprocess.Popen", side_effect=AssertionError("unexpected subprocess"))):
+            self.assertEqual(cli._dashboard(screen, self.paths), 0)
+        return "\n".join(call.args[2] for call in screen.addstr.call_args_list)
+
+    def test_dashboard_saves_only_on_request_and_shares_defaults_with_cli(self):
+        manager.update_features(self.paths, {"log-watch": False, "auto-refresh": False})
+        before = self.paths.state_file.read_bytes()
+        draft = [ord("L"), ord(" "), cli.curses.KEY_DOWN, cli.curses.KEY_RIGHT]
+        text = self.dashboard(*draft, 27, ord("q"))
+        self.assertIn("Relay Settings", text)
+        self.assertIn("AGY may repeat an action", text)
+        self.assertEqual(self.paths.state_file.read_bytes(), before)
+        self.dashboard(*draft, ord("S"), ord("q"))
+        self.assertEqual(self.settings(), {"failover": True, "continuation": "tools"})
+        self.settings("--continuation", "off")
+        self.dashboard(ord("l"), ord("j"), cli.curses.KEY_LEFT, ord("s"), ord("q"))
+        self.assertEqual(self.settings(), {"failover": True, "continuation": "tools"})
+        self.dashboard(ord("l"), ord("D"), 27, ord("q"))
+        self.assertTrue(self.settings()["failover"])
+        self.dashboard(ord("l"), ord("D"), ord("s"), ord("q"))
+        self.assertEqual(self.settings(), self.defaults)
+
+    def test_dashboard_respects_disabled_relay(self):
+        manager.update_features(self.paths, {"log-watch": False, "auto-refresh": False, "relay": False})
+        with patch.object(cli, "_relay_settings_dashboard", side_effect=AssertionError("unexpected settings")):
+            text = self.dashboard(ord("l"), ord("q"))
+        self.assertIn("Relay is disabled", text)
+
+    def test_stale_dashboard_cannot_overwrite_a_cli_change(self):
+        original = settings.configure(self.paths)
+        saved = self.settings("--continuation", "tools")
+        with self.assertRaisesRegex(ValueError, "changed elsewhere"):
+            settings.configure(self.paths, expected=original, failover=True, continuation="off")
+        self.assertEqual(self.settings(), saved)

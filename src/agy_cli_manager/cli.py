@@ -112,6 +112,19 @@ def build_parser() -> argparse.ArgumentParser:
     history.add_argument("--json", action="store_true")
     doctor = relay_commands.add_parser("doctor", help="Inspect prerequisites without starting the relay")
     doctor.add_argument("--json", action="store_true")
+    continuation_choices = ("off", "text", "tools")
+    relay_settings = relay_commands.add_parser(
+        "settings", help="Show or save failover defaults for new relay sessions",
+        description="Set defaults for future relay launches in all workspaces under this manager root. "
+                    "Open sessions and graceful switch rules keep their current settings.")
+    relay_settings.add_argument("--failover", choices=("on", "off"),
+                                help="Allow automatic switching on verified exhaustion (default off)")
+    relay_settings.add_argument("--continuation", choices=continuation_choices,
+                                help="When failover is enabled, switch without continuing (off), continue before "
+                                     "output or tools (text, default), or include tool work (tools). "
+                                     "We recommend tools only for repeatable work. AGY may repeat an action.")
+    relay_settings.add_argument("--reset", action="store_true", help="Restore failover off and continuation text")
+    relay_settings.add_argument("--json", action="store_true", help="Print saved defaults as JSON")
     graceful = relay_commands.add_parser(
         "graceful", help="Show or edit the graceful switch rule for all relay workspaces",
         description="Show or edit the relay rule using cached quota. A configured manager pool policy "
@@ -139,11 +152,11 @@ def build_parser() -> argparse.ArgumentParser:
     relay_run.add_argument("--decisions", action="store_true", help="Use experimental ACP decisions and inline PNG/JPEG forwarding")
     relay_run.add_argument("--worker-idle-seconds", type=int, default=None,
                            help="Keep the backend warm between turns (default 300, 0 launches per turn)")
-    relay_run.add_argument("--failover", action="store_true",
-                           help="Allow automatic account switching on verified quota exhaustion")
-    relay_run.add_argument("--continuation", choices=("off", "text", "tools"),
-                           help="With --failover, choose when to send one 'continue' in eligible shared chats. "
-                                "Use off to switch without continuing, text (default) to continue only before "
+    relay_run.add_argument("--failover", action=argparse.BooleanOptionalAction,
+                           help="Override the saved failover setting for this launch (default off)")
+    relay_run.add_argument("--continuation", choices=continuation_choices,
+                           help="With failover enabled, override when to send one 'continue' for this launch. "
+                                "Use off to switch without continuing, text to continue only before "
                                 "output or tool use, or tools to include interrupted tool work. We recommend "
                                 "tools only for trusted, repeatable work because AGY may repeat actions. "
                                 "With --decisions, continuation is always off.")
@@ -919,6 +932,7 @@ def _draw_action_bar(stdscr, y: int) -> int:
         ("B", "Quota On/Off"),
         ("F", "Quota Policy"),
         ("?", "Preview Switch"),
+        ("L", "Relay Settings"),
         ("G", "Features"),
         ("T", "UI Refresh"),
         ("Q", "Quit"),
@@ -1609,6 +1623,77 @@ def _feature_dashboard(stdscr, paths) -> str:
             time.sleep(0.1)
 
 
+def _relay_settings_dashboard(stdscr, paths) -> str:
+    from agy_cli_manager.relay import settings
+
+    original = settings.configure(paths)
+    draft = original.copy()
+    selected = 0
+    while True:
+        height, width = stdscr.getmaxyx()
+        stdscr.erase()
+        title = "Relay Settings | New sessions" + (" | Unsaved" if draft != original else "")
+        _safe_addstr(stdscr, 0, 0, title, _color_attr(COLOR_SECTION, curses.A_BOLD))
+        enabled = draft["failover"]
+        mode = draft["continuation"]
+        values = (("Failover", "ON" if enabled else "OFF"),
+                  ("Continuation", mode + ("" if enabled else " (inactive)")))
+        for i, (label, value) in enumerate(values):
+            mark = ">" if selected == i else " "
+            _safe_addstr(stdscr, 2 + i, 0, f"{mark} {label:<14} {value}",
+                         _severity_attr("selected" if selected == i else "info"))
+
+        tips = [
+            ("A switch can interrupt all busy workers." if enabled else
+             "Enable failover to use continuation.", "warn" if enabled else "muted"),
+            ("AGY may repeat an action." if mode == "tools" else
+             "Idle chats wait for your next prompt.", "warn" if mode == "tools" else "muted"),
+            ("", "muted"),
+            ("off     Switch without sending a prompt.", "info"),
+            ("text    Continue before output or tool use.", "info"),
+            ("tools   Include completed or running tools.", "info"),
+            ("We recommend tools only for repeatable work.", "muted"),
+            ("", "muted"),
+            (settings.REQUIREMENTS, "muted"),
+            ("New sessions across all workspaces use these defaults. Open chats keep their settings.", "muted"),
+        ]
+        keys = "Up/Down select | Space change | D defaults | S save | Esc cancel"
+        if width < len(keys) + 2:
+            keys = "Space edit | D reset | S save | Esc"
+        y = 5
+        for tip, style in tips:
+            for line in textwrap.wrap(tip, max(1, width - 1)) or [""]:
+                if y >= height - 1:
+                    break
+                _safe_addstr(stdscr, y, 0, line, _severity_attr(style))
+                y += 1
+        _safe_addstr(stdscr, height - 1, 0, keys, _color_attr(COLOR_ACTIONS, curses.A_BOLD))
+        stdscr.refresh()
+        key = stdscr.getch()
+        if key in (27, ord("q"), ord("Q")):
+            return "Relay settings cancelled."
+        if key in (curses.KEY_DOWN, ord("j")):
+            selected = 1
+        elif key in (curses.KEY_UP, ord("k")):
+            selected = 0
+        elif key in (ord(" "), curses.KEY_LEFT, curses.KEY_RIGHT):
+            if selected == 0:
+                draft["failover"] = not enabled
+            else:
+                direction = -1 if key == curses.KEY_LEFT else 1
+                modes = settings.MODES
+                draft["continuation"] = modes[(modes.index(mode) + direction) % len(modes)]
+        elif key in (ord("d"), ord("D")):
+            draft = settings.DEFAULTS.copy()
+        elif key in (ord("s"), ord("S")):
+            if draft == original:
+                return "Relay settings unchanged."
+            settings.configure(paths, expected=original, **draft)
+            return "Relay settings saved for new sessions."
+        elif key == -1:
+            time.sleep(0.1)
+
+
 def _quota_policy_dashboard(stdscr, paths) -> None:
     # Work on a local draft. Only S writes manager policy.
     original = get_quota_policy(paths)
@@ -2144,8 +2229,17 @@ def _dashboard(stdscr, paths) -> int:
             continue
         if key in (ord("p"), ord("P")):
             return _proxy_dashboard(stdscr, paths)
-        if key in (ord("?"), ord("b"), ord("B"), ord("f"), ord("F")) and refresh_inflight_name is not None:
+        if refresh_inflight_name is not None and key in map(ord, "?bBfFlL"):
             message = f"Refresh in progress for {refresh_inflight_name}. Press {chr(key)} again when it finishes."
+            continue
+        if key in (ord("l"), ord("L")):
+            if not features["relay"]:
+                message = "Relay is disabled. Press G to enable it."
+                continue
+            try:
+                message = _relay_settings_dashboard(stdscr, paths)
+            except (OSError, ValueError) as exc:
+                message = f"Relay settings error: {exc}"
             continue
         if key == ord("?"):
             try:
@@ -2446,6 +2540,28 @@ def main() -> int:
                     print("Static checks only. Namespace isolation is verified at launch.")
                 return 0 if report["static_checks_passed"] else 1
             require_feature(load_state(paths), "relay")
+            if args.relay_command == "settings":
+                from agy_cli_manager.relay import settings
+
+                changes = {}
+                if args.failover is not None:
+                    changes["failover"] = args.failover == "on"
+                if args.continuation is not None:
+                    changes["continuation"] = args.continuation
+                values = settings.configure(paths, reset=args.reset, **changes)
+                if args.json:
+                    print(json.dumps(values, indent=2))
+                else:
+                    print("Relay defaults for new sessions under this manager root")
+                    print("Failover      ", "on" if values["failover"] else "off")
+                    print("Continuation  ", values["continuation"])
+                    if values["failover"]:
+                        print(settings.REQUIREMENTS)
+                    else:
+                        print("Continuation is inactive until failover is enabled.")
+                    if values["continuation"] == "tools":
+                        print("AGY may repeat an action. Use tools only for repeatable work.")
+                return 0
             if args.relay_command == "graceful":
                 from agy_cli_manager.relay import rules
 
@@ -2543,7 +2659,7 @@ def main() -> int:
             from agy_cli_manager.relay.server import main as run_relay
 
             forwarded = args.agy_args
-            options = {"failover": True} if args.failover else {}
+            options = {"failover": args.failover} if args.failover is not None else {}
             if args.continuation is not None:
                 options["continuation_mode"] = args.continuation
             if args.titles:

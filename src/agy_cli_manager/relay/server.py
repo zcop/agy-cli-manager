@@ -22,7 +22,7 @@ from agy_cli_manager.manager import (
 )
 from agy_cli_manager.profile_history import MIGRATION, RESUME, history_home
 from .isolation import sandbox_command
-from . import commands, continuation, coordination, graceful, quota, switch_pause, titles
+from . import commands, continuation, coordination, graceful, quota, settings, switch_pause, titles
 from .quota import worker_environment
 from .sessions import Turn, TurnBlocked
 from .runtime import Registration
@@ -531,19 +531,25 @@ def run(binary, root, args, worker, *, keep_titles=False):
                     worker.persistent = None
 
 
-def main(args, *, root=None, failover=False, worker_idle_seconds=300, decisions=False, keep_titles=False,
+def main(args, *, root=None, failover=None, worker_idle_seconds=300, decisions=False, keep_titles=False,
          continuation_mode=None):
     # Reject unsupported options before reading any profile or resolving AGY.
     # Direct callers of run() also enter through the same argument check.
     commands.launch_choices(args)
+    root = (root or default_root()).resolve()
+    paths = build_paths(root)
+    # Snapshot once per frontend. Existing sessions keep the consent they launched with.
+    defaults = settings.get_settings(load_state(paths))
+    if failover is None:
+        failover = defaults["failover"]
+    if continuation_mode is None and failover and not decisions:
+        continuation_mode = defaults["continuation"]
     continuation.effective_mode(failover, continuation_mode, decisions=decisions)
     if not sys.platform.startswith("linux"):
         raise ValueError("Relay mode requires Linux and /usr/bin/bwrap.")
     if not 0 <= worker_idle_seconds <= 86400:
         raise ValueError("Worker idle timeout must be between 0 and 86400 seconds.")
-    root = (root or default_root()).resolve()
     if args not in (["--help"], ["-h"], ["help"]):
-        paths = build_paths(root)
         try:
             with coordination.admission(paths):
                 active_profile(paths)

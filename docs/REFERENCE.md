@@ -182,6 +182,24 @@ agy-cli-manager update-meta account1 --short-usage-status known --short-usage-va
 relay enabled or disabled. See [history sharing and recovery](RELAY.md#share-history-between-accounts)
 for privacy, backups and interrupted operations.
 
+## Relay launch defaults
+
+Run `agy-cli-manager relay settings --json` to read the saved defaults.
+With no settings saved, the command returns
+
+```json
+{"failover": false, "continuation": "text"}
+```
+
+Set either or both values with `--failover on|off` and
+`--continuation off|text|tools`. Omitted values stay unchanged. Use
+`--reset` alone or with `--json` to restore both defaults. Combining
+`--reset` with an update is an error.
+
+These [relay settings](RELAY.md#save-relay-settings) apply to future
+`relay run` launches under the same manager root. Use `relay status --json`
+to inspect running frontends.
+
 ## Monitor the optional relay
 
 Run these commands from the workspace where the relay was launched.
