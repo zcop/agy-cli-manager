@@ -11,11 +11,20 @@ no background service.
 
 ## Quick install
 
-With Python 3.10+, `pipx` and `agy` installed, run these commands to get the latest published release.
+Requires Python 3.10+ and a working `agy` command. Choose one installer for the latest published release.
+
+**pipx**
 
 ```bash
 pipx install https://github.com/zcop/agy-cli-manager/releases/latest/download/agy-cli-manager.tar.gz
 pipx ensurepath
+```
+
+**uv**
+
+```bash
+uv tool install --python 3.12 https://github.com/zcop/agy-cli-manager/releases/latest/download/agy-cli-manager.tar.gz
+uv tool update-shell
 ```
 
 Open a new terminal and run `agy-cli-manager` to launch the dashboard.
