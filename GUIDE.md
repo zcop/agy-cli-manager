@@ -17,12 +17,12 @@ also needs Bubblewrap.
 **Upgrading from v0.2.0?** Upgrade before login or switching. That version
 can delete files under `~/.gemini`, `~/.local`, `~/.cache` and `~/.config`.
 
-### Latest published release
+### Install 0.3.0 Beta 1
 
 Install with pipx, then open a new terminal and run `agy-cli-manager --help`.
 
 ```bash
-pipx install https://github.com/zcop/agy-cli-manager/releases/latest/download/agy-cli-manager.tar.gz
+pipx install https://github.com/zcop/agy-cli-manager/releases/download/v0.3.0-beta.1/agy-cli-manager.tar.gz
 pipx ensurepath
 ```
 
@@ -30,7 +30,7 @@ To upgrade an existing installation, repeat the install command with
 `pipx install --force`. You can also use uv in its own tool environment.
 
 ```bash
-uv tool install --python 3.12 https://github.com/zcop/agy-cli-manager/releases/latest/download/agy-cli-manager.tar.gz
+uv tool install --python 3.12 https://github.com/zcop/agy-cli-manager/releases/download/v0.3.0-beta.1/agy-cli-manager.tar.gz
 uv tool update-shell
 ```
 

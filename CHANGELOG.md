@@ -2,7 +2,7 @@
 
 [Project overview](README.md) · [User guide](GUIDE.md)
 
-## v0.3.0 - 2026-12-14
+## v0.3.0 Beta 1 - 2026-12-14
 
 - Add an optional [Linux relay](docs/RELAY.md) that keeps the native AGY frontend open while backend workers change accounts. The standalone manager continues to work without the relay.
 - Coordinate manual and automatic graceful switches across workspaces. On verified exhaustion, optional failover can resume eligible conversations with one `continue`.
