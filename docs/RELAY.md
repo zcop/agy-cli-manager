@@ -1,0 +1,315 @@
+# Linux relay
+
+[Project overview](../README.md) · [Account guide](../GUIDE.md) · [Command and API reference](REFERENCE.md)
+
+The optional relay keeps the AGY chat window open when the manager switches
+accounts. The chat window is the **frontend**. A separate **backend worker**
+runs AGY in your project, uses the active saved account and saves the conversation.
+
+- [Start a chat](#start-a-chat) with one account.
+- [Share history](#share-history-between-accounts) to resume a conversation across accounts.
+- [Switch between turns](#graceful-switching) or [enable failover on exhaustion](#failover-on-exhaustion).
+- [Use chat commands](#chat-commands), [resume a chat](#resume-a-chat) or [review tool requests](#tool-approvals).
+- [Recover a paused switch or interrupted turn](#recovery).
+
+## Start a chat
+
+Use a normal Linux user account. The relay needs AGY on your `PATH`,
+`/usr/bin/python3`, Bubblewrap at `/usr/bin/bwrap`, and permission to create
+user and network namespaces. AGY 1.5.30 with file-backed profiles is the
+tested configuration. Desktop Secret Service integration still needs verification.
+
+Run these checks in the terminal where you plan to start the relay.
+
+```bash
+agy-cli-manager relay doctor
+agy-cli-manager features
+agy-cli-manager current
+```
+
+`relay doctor` checks executable locations and directory permissions. It
+works even when the relay is disabled. It reads no credentials, creates no
+manager files and opens no sockets. A failed check returns exit code 1.
+The launcher tests namespace isolation at startup and stops if it fails.
+Some distributions restrict namespaces or require an administrator to install
+Bubblewrap. The manager never requests sudo or changes these policies.
+
+If needed, run `agy-cli-manager features enable relay`. To select a profile,
+replace `work` with an account name. Skip login if you already saved it.
+You can also import an existing login with `agy-cli-manager import-current work`.
+
+```bash
+agy-cli-manager login work
+agy-cli-manager switch work
+```
+
+From a **trusted project directory**, start the foreground relay.
+
+```bash
+agy-cli-manager relay run
+```
+
+Enter `/relay help` in the chat. Exit with `/quit`. The relay runs only for
+this launch. Installation leaves the ordinary `agy` command, shell startup
+files, firewall and certificate store unchanged. It starts no service.
+
+### What can access your data
+
+| Component | Access |
+|---|---|
+| Frontend | Runs in an empty workspace with a temporary home, local key and read-only conversation snapshots. It has no direct internet route. |
+| Relay | Uses a private Unix socket under `/tmp`. Its HTTP listener is accessible only on loopback inside the frontend namespace. |
+| Backend | Runs on the host with your file permissions. It can edit project files, execute tools and send prompts, history, attachments and project context to Google using the account's network settings. |
+| Manager | Stores profiles under `~/.agy-cli-manager` by default. Switching can update the live profile under `~/.gemini` and the configured keyring. |
+
+**Only the frontend is sandboxed.** Avoid putting secrets in prompts.
+Print-mode prompts can appear in process arguments. In print mode, AGY
+receives `@file` as literal text. The backend decides how to use it.
+
+The relay stores chat mappings and turn metadata under `<root>/relay/`.
+The journal omits prompts and answers. AGY keeps its own history and logs.
+Frontend diagnostics use a 512 KiB memory buffer that disappears on exit.
+Passing `--log-file` with a writable sandbox path bypasses filtering and this limit.
+
+## Share history between accounts
+
+For account switching, save at least two profiles and enable shared history.
+A single-account relay can keep its private history.
+
+**Every linked account can read and update the same conversations.**
+Resuming under another account can send earlier messages to Google under
+that account. Only link profiles that should share this data. The migration
+itself is local. Credentials, settings, logs and summary indexes stay separate.
+
+1. Close AGY workers using the affected saved profiles.
+2. Preview the live directory and counts with `agy-cli-manager relay share-history --json`.
+3. Review the target, normally `~/.gemini/antigravity-cli/conversations/`.
+4. Run `agy-cli-manager relay share-history --apply`. Keep the reported backup.
+
+The manager copies chats to the live directory, preserves private originals
+under `<root>/history-backup-*/` and links saved homes to the shared directory.
+New and reimported profiles inherit the link. Duplicate IDs, unexpected links
+and SQLite sidecar files in private history can block migration.
+
+If interrupted, keep the staging directory and backups. Close AGY in the affected
+profiles and preview again. When `resuming` is true, repeat `relay share-history --apply`
+with the same manager root. The manager verifies its copies before continuing.
+If it cannot establish ownership, preserve both copies for manual review.
+
+To remove the links, close the workers and run
+`agy-cli-manager relay share-history --detach --apply`. Repeat that command if
+detach was interrupted. Chats remain in live storage. Profiles can create new
+private history. Detach before moving the live directory or reverting to an
+older manager. Disabling the relay leaves the links in place.
+
+## Graceful switching
+
+A graceful switch waits for current work, including tools and approvals, to
+finish. It never adds a `continue` prompt. All workspaces using the same
+manager root share one active account and one graceful rule. If you use
+`--root PATH`, put it before the subcommand in every terminal.
+
+**Manual is the default.** Interactive chat warns when a fresh cached reading
+shows 10% or less remaining in either Gemini window. You can keep working
+or request a switch at any time. Print and structured output omit warnings.
+
+For example, refresh usage for your active account and a saved standby named
+`backup`. Both refreshes contact Google. Then enter `/relay switch` in chat.
+
+```bash
+agy-cli-manager refresh-usage
+agy-cli-manager refresh-usage backup
+```
+
+Manual requests use cached readings. The standby needs valid credentials,
+shared history and fresh quota above the manager's threshold in both windows
+of the selected family. The manager rechecks eligibility before switching.
+
+### Build an automatic rule
+
+Automatic switching requires manager Auto mode and an enabled
+[quota policy](../GUIDE.md#quota-policy). Check the current settings first.
+The last command previews a rule without saving it or making a live check.
+
+```bash
+agy-cli-manager switch-mode
+agy-cli-manager quota-policy
+agy-cli-manager relay graceful --mode auto --family gemini --window weekly --threshold 10 --wait hold --preview
+```
+
+Remove `--preview` to save. The first frontend to observe a match at a turn
+boundary requests one switch for the whole manager root.
+
+| Setting | Options |
+|---|---|
+| `--mode` | `manual` warns and waits for your request. `auto` requests a switch when the rule matches. |
+| `--family` | `gemini` or `other` for Claude and GPT |
+| `--window` | `short` for five hours, `weekly` or `either` |
+| `--threshold` | Percentage remaining, from 0 to 100. The rule matches at or below this value. |
+| `--wait hold` | Keep new prompts local while current turns finish. A successful switch runs held prompts on the new account. Disconnecting drops them. |
+| `--wait idle` | Accept more work on the current account until all workers are idle together. Continuous traffic can postpone the switch indefinitely. |
+
+Both standby windows must also exceed the automatic rule's threshold.
+With `auto-refresh` enabled the relay can check active usage between turns,
+normally at most once every five minutes, and check one stale standby at most
+once per minute. There is no periodic relay polling loop.
+
+Use `agy-cli-manager relay graceful --json` to inspect the rule. Changing
+`--mode` back to `manual` cancels a pending automatic request. To request or
+cancel a graceful switch from another terminal, run `agy-cli-manager relay switch`
+or `agy-cli-manager relay switch --cancel`. Cancelling suppresses the current
+automatic quota reading. A new reading can trigger the rule again.
+
+## Failover on exhaustion
+
+To allow interruption on verified exhaustion, opt in for each frontend.
+
+```bash
+agy-cli-manager relay run --failover
+```
+
+This requires shared history, manager Auto mode, an enabled quota policy,
+`auto-refresh` and a verified standby. An individual or weekly quota error
+can trigger verification even if cached usage looked healthy. The relay can
+also check a cached zero before sending a prompt. A generic HTTP 429 alone
+does not trigger a switch. Verification uses a 15-second timeout and a
+one-minute cooldown. Disabling `log-watch` skips the fallback scan of new
+backend log lines.
+
+The manager must confirm zero quota for the affected family. The default is
+Gemini. Known Claude and GPT models use the other family. Unknown model
+families disable automatic exhaustion switching. With Secret Service,
+independent or unverified AGY sessions can block credential replacement.
+
+**One frontend can interrupt busy workers across all workspaces.** The relay
+stops them and confirms shutdown before replacing credentials. One successful
+failover also satisfies any pending graceful request.
+
+| State when the switch happens | Result |
+|---|---|
+| Previously mapped chat, ordinary text saved, no output or tool activity | If this frontend enabled `--failover` and worker events agree with saved history, the replacement resumes the same ID and sends one `continue`. AGY records that prompt in history. |
+| Partial response, tool step, pending decision, interrupted first turn, slash command or `--decisions` turn | Review the interrupted turn before continuing. |
+| Idle or completed chat | Waits for your next prompt. |
+| Cached zero blocked generation before it started | Your prompt stays local. Send a fresh prompt once ready. |
+
+The relay never replays the original prompt. A failed continuation gets no
+second automatic attempt. Failed or unavailable switches [pause new work](#recovery).
+
+## Chat commands
+
+Use the `/relay` prefix to address the relay. Native AGY may handle other
+slash commands locally. Changes in a frontend menu do not necessarily reach
+the backend.
+
+| In chat | Effect |
+|---|---|
+| `/relay usage` | Show cached quota and the time of the last check. |
+| `/relay switch` | Request a graceful account switch or retry a paused switch. |
+| `/relay switch status` | Show the pending switch or pause reason. |
+| `/relay switch cancel` | Withdraw a request or lift a recoverable switch pause. Account checks still apply. |
+| `/relay current` | Show the selected backend ID and cancel a failed selection. |
+| `/relay resume` or `/relay resume ID` | List up to ten recent mapped chats or select one by ID or unique prefix. |
+| `/relay new` or `/relay clear` | Start a new chat on the next prompt. Saved chats remain available. |
+| `/relay compact` | Ask the backend to summarize the current chat. This can consume quota. |
+| `/relay model ID` or `/relay effort LEVEL` | Set an override for this launch. Omit the value to inspect it or use `default` to clear it. |
+| `/relay stop` or `/relay restart` | Stop this frontend's worker between turns or start a fresh one on the next prompt. While stopped, prompts and compaction requests are discarded locally. |
+| `/relay cancel` | Interrupt an unanswered picker if AGY has returned to the prompt. |
+
+Put relay options before `--` and AGY arguments after it. Use `agy-cli-manager models`
+to check model IDs. Each interactive or stream-JSON frontend keeps one worker
+for up to 300 idle seconds. Set `--worker-idle-seconds 0` to disable reuse.
+Print and compaction requests use one-time workers. Closing the frontend
+stops its worker. Idle workers hold credentials in memory until they exit.
+
+```bash
+agy-cli-manager relay run --worker-idle-seconds 60 -- --effort high
+agy-cli-manager relay run -- -p /usage
+```
+
+## Resume a chat
+
+Use native `/resume` to load a transcript. The frontend receives read-only
+snapshots from the ten most recently modified mapped chats in this workspace,
+up to 32 MiB total. The backend saves the actual messages. For an older or
+larger chat, list the IDs and load one full snapshot under `/tmp`.
+
+```bash
+agy-cli-manager relay history
+agy-cli-manager relay run -- --conversation ID
+agy-cli-manager relay run -- --continue
+```
+
+`--continue` opens the most recently modified chat. Use `/relay resume ID` to
+change where the next message goes while leaving the current screen intact.
+Check `/relay current` if unsure. A failed selection blocks
+new prompts until you choose a valid chat, use `/relay current` or start a new
+one. Only one worker can write a given chat at a time.
+
+For persistent workspace labels use `agy-cli-manager relay run --titles`,
+rename a chat with `/rename` and exit normally with `/quit`. Use `--titles`
+on subsequent launches to restore labels. Titles of up to 200 printable
+characters appear in `relay history` and its JSON output. Treat them as
+sensitive. A crash or redirect can prevent a rename from being saved.
+
+## Tool approvals
+
+**Plan mode is unavailable.** The relay rejects `--mode`, `--sandbox`,
+`--settings`, `--agent` and permission overrides such as
+`--dangerously-skip-permissions` before launch. The active saved profile
+controls backend permissions. Already allowed operations can run without
+a picker. The default relay forwards text. A headless tool request can be
+denied even when AGY returns an empty success response. Check the result.
+
+Use `agy-cli-manager relay run --decisions` for experimental approval and
+question forwarding. The frontend can display sensitive tool arguments.
+
+- **Deny** rejects once. Skipping a permission cancels it.
+- **Allow once** displays an `agy-cli-manager relay confirm REQUEST_ID`
+  command. Run it as the same user in a second terminal. Review the exact
+  operation and type `ALLOW` to approve once, or press Enter to cancel.
+- **Questions** support one selection from 2–20 options. Press Esc to skip.
+  Unsupported or skipped questions pause the turn for review. Free-form
+  answers, multiple selections, persistent grants and effort overrides are unavailable.
+
+Decision mode accepts up to four inline PNG or JPEG images with a regular
+text prompt, totaling 2 MiB decoded. The complete request including history
+must fit within 4,000,000 bytes. The backend may save and send images to Google.
+Interactive image paste and live Google tool approvals remain unverified.
+
+## Recovery
+
+In another terminal, use the same project directory and manager root.
+The following commands read local state and accept `--json`.
+
+```bash
+agy-cli-manager relay status
+agy-cli-manager relay workers
+agy-cli-manager relay sessions
+```
+
+**Switch paused.** If no standby qualifies, current jobs can finish. The
+relay stops idle workers and refuses new prompts across all workspaces.
+A shutdown failure or credential rollback also pauses new work. Check
+`/relay switch status`. Refresh a standby with `agy-cli-manager refresh-usage NAME`
+and retry with `/relay switch`, or use `/relay switch cancel` to keep the current
+account if usable. Held prompts from a failed switch are discarded. Send a
+fresh prompt after recovery.
+
+**Quota still at zero.** A cached zero can block new prompts until the limit
+resets or a live check shows available quota. Run
+`agy-cli-manager refresh-usage` to check the active account.
+
+**Chat unavailable.** If the active account has no copy of a mapped chat,
+return to the account that saved it or start a fresh chat with `/relay new`.
+
+**Credentials unconfirmed.** If a switch was interrupted, check
+`agy-cli-manager status` and the pending target in `relay status`.
+Run `agy-cli-manager switch NAME` to reapply the intended account.
+Cancellation and frontend restarts cannot clear this condition.
+
+**Turn interrupted.** Generation has a 300-second timeout including approvals.
+To interrupt a busy turn, get its request ID from `relay workers` and run
+`agy-cli-manager relay cancel REQUEST_ID`. Cancellation cannot undo tool
+effects. Once the worker has stopped, review the conversation and file changes.
+Use `agy-cli-manager relay acknowledge REQUEST_ID` only after review. This
+releases the pending turn without replaying it. Send a new prompt to continue.

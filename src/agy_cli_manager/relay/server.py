@@ -1,0 +1,541 @@
+"""One private manager relay per launched frontend. Linux only."""
+import hashlib
+import json
+import os
+import select
+import signal
+import socketserver
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+from contextlib import closing, suppress, nullcontext
+from pathlib import Path
+from uuid import UUID, uuid4
+from dataclasses import dataclass
+
+from agy_cli_manager.manager import (
+    account_dir, build_paths, default_root, load_state, manager_lock, get_features, SWITCH_RECOVERY_MESSAGE,
+    verify_account, resolve_agy_binary, require_feature, parse_timestamp, utc_now,
+    _usage_windows_for_family, _is_usage_window_exhausted, _family_cooldown_active, _model_quota_family,
+)
+from .isolation import sandbox_command
+from .shared import MIGRATION, RESUME, history_home
+from . import commands, continuation, coordination, graceful, quota, switch_pause, titles
+from .quota import worker_environment
+from .sessions import Turn, TurnBlocked
+from .runtime import Registration
+from .translator import image_blocks
+from .persistent import PersistentWorker, retire_idle
+from .acp import ACPWorker, QuestionPaused
+from .stream import events, response
+from .history import CONVERSATIONS, catalog, history_selection, resolve_resume_args, snapshot_history
+
+
+class AccountError(ValueError):
+    """Safe to display. Never include raw credential or state values."""
+
+
+class QuotaBlocked(AccountError):
+    """Cached quota prevents launching the worker."""
+
+
+class EmptyPool(AccountError):
+    """Allow the isolated frontend to show setup instructions."""
+
+
+def check_cached_quota(accounts, active, family="gemini"):
+    """Only a known zero balance blocks a turn, regardless of switch thresholds."""
+    now = utc_now()
+    label = "Gemini" if family == "gemini" else "Claude/GPT"
+
+    def exhausted(meta):
+        windows = _usage_windows_for_family(meta, family)
+        return [parse_timestamp(window.get("reset_at")) for name, window in windows.items()
+                if _is_usage_window_exhausted(meta, name, now, threshold_percent=0, family=family)]
+
+    if not exhausted(accounts[active]):
+        return
+    resets = []
+    for meta in accounts.values():
+        if not meta.get("enabled", True):
+            continue
+        blocked = exhausted(meta)
+        if not blocked:
+            raise QuotaBlocked(f"Active account {label} quota exhausted. Check agy-cli-manager status "
+                               "or run agy-cli-manager switch NAME.")
+        if None not in blocked:
+            resets.append(max(blocked))
+    timing = f"Earliest known reset is {min(resets).isoformat()}." if resets else "Reset time is unknown."
+    raise QuotaBlocked(f"All enabled accounts have exhausted {label} quota. {timing} "
+                       "Run agy-cli-manager refresh-usage to recheck the active account.")
+
+
+def active_profile(paths, *, for_turn=False, for_history=False, check_quota=True, family="gemini"):
+    """Check local state under the manager lock without probing or switching."""
+    state = load_state(paths)
+    require_feature(state, "relay")
+    if state.get("pending_relay_switch"):
+        raise AccountError(SWITCH_RECOVERY_MESSAGE + " Your message stayed local.")
+    if MIGRATION in state and (for_turn or for_history):
+        raise AccountError(RESUME)
+    if for_turn and (paused := switch_pause.status(state)):
+        raise AccountError(paused["message"] + " Your message stayed local.")
+    accounts = state["accounts"]
+    active = state.get("active")
+    if accounts == {}:
+        raise EmptyPool(
+            "agy-cli-manager has no saved accounts. Your message stayed local.\n\n"
+            "In a terminal, add an account with `agy-cli-manager login work` "
+            "or import your existing login with `agy-cli-manager import-current work`.\n\n"
+            "Run `agy-cli-manager switch work`, then resend your message. "
+            "You can replace `work` with your preferred account name."
+        )
+    if not active or active not in accounts:
+        raise AccountError("No saved account selected. Run agy-cli-manager switch NAME.")
+    meta = accounts[active]
+    if meta.get("enabled") is not True:
+        raise AccountError("Active account disabled. Run agy-cli-manager switch NAME.")
+    home = account_dir(paths, active)
+    check = verify_account(paths, active, meta)
+    if for_turn and check_quota and family:
+        check_cached_quota(accounts, active, family)
+    if check["problem_status"] == "cooldown" or (for_turn and family and _family_cooldown_active(meta, family)):
+        raise AccountError("Active account in cooldown. Wait or run agy-cli-manager switch NAME.")
+    if (not check["has_access_token"] or check["problem_status"] == "logged_out"
+            or not (home / ".gemini").is_dir()):
+        raise AccountError(
+            "Missing, invalid or expired credential. Run agy-cli-manager login NAME "
+            "or agy-cli-manager switch NAME."
+        )
+    if for_turn or for_history:
+        try:
+            storage = history_home(paths, state, home, create=for_turn)
+        except (OSError, ValueError) as exc:
+            raise AccountError("History unavailable. Check agy-cli-manager relay share-history.") from exc
+        if for_history:
+            return storage, check["proxy"]
+    return home, check["proxy"]
+
+
+@dataclass
+class ManagedWorker:
+    binary: Path
+    root: Path
+    failover: bool = False
+    idle_seconds: int = 0
+    persistent: PersistentWorker | None = None
+    decisions: bool = False
+
+    def __call__(self, prompt, previous, **options):
+        return backend(self.binary, prompt, previous, root=self.root, failover=self.failover,
+                       persistent=self.persistent, **options)
+
+
+def _validate_choices(choices):
+    if choices and set(choices) - {"model", "effort"}:
+        raise AccountError("The relay only supports backend model and effort overrides. "
+                           "The active saved profile controls tool permissions.")
+
+
+def backend(binary, prompt, previous, *, root=None, turn=None, emit=None, peer=None, failover=False, registration=None,
+            choices=None, persistent=None, images=None):
+    _validate_choices(choices)
+    content = prompt
+    if images is not None:
+        if not isinstance(persistent, ACPWorker) or prompt.lstrip().startswith("/"):
+            raise AccountError("Images require a regular prompt in --decisions mode. Your message stayed local.")
+        try:
+            content = [{"type": "text", "text": prompt}, *image_blocks(images)]
+        except ValueError as exc:
+            raise AccountError("Invalid image attachment. Your message stayed local.") from exc
+    paths = build_paths(root or default_root())
+    with (graceful.admit(paths, binary, turn, peer) if turn else manager_lock(paths)) as admission:
+        if peer is not None and select.select([peer], [], [], 0)[0]:
+            raise AccountError("The frontend disconnected before generation.")
+        if turn:
+            group, previous = admission
+        if isinstance(persistent, ACPWorker):
+            if (choices or {}).get("effort"):
+                raise AccountError("Decision mode does not support effort overrides. Use /relay effort default.")
+            if prompt.lstrip().startswith("/") and prompt != "/compact":
+                raise AccountError("Unsupported backend slash command in decision mode. Your message stayed local.")
+        model = (choices or {}).get("model")
+        family = _model_quota_family(model) if model else "gemini"
+        try:
+            home, proxy = active_profile(paths, for_turn=True, family=family)
+        except QuotaBlocked as exc:
+            if persistent:
+                persistent.close()
+            if not (failover and turn) or load_state(paths).get(graceful.PENDING):
+                raise
+            home, proxy = active_profile(paths, for_turn=True, check_quota=False, family=family)
+            outcome = quota.verify_locked(paths, home, binary, worker_environment(home, proxy),
+                                          request=turn.request, family=family, before_switch=group.interrupt)
+            raise AccountError(f"{outcome} Your message stayed local. Resend it when ready.") from exc
+        if previous:
+            source = (home / CONVERSATIONS).resolve() / f"{UUID(previous)}.db"
+            if not source.is_file() or source.resolve() != source:
+                raise AccountError(
+                    "This conversation is unavailable in the active account. Your message stayed local. "
+                    "Switch back to the original account or start a new chat."
+                )
+        if previous and (not persistent or prompt == "/compact"):
+            if persistent:
+                persistent.close()
+            retire_idle(paths.root, previous)
+        env = worker_environment(home, proxy)
+        offsets = quota.log_offsets(home) if turn and get_features(paths)["log-watch"] else None
+        if turn:
+            turn.begin(home.name, shared=(home / CONVERSATIONS).is_symlink())
+            if previous != turn.previous:
+                raise AccountError("Conversation changed. Check relay history.")
+            if (failover and previous and not isinstance(persistent, ACPWorker)
+                    and not prompt.lstrip().startswith("/") and (home / CONVERSATIONS).is_symlink()):
+                turn.checkpoint = continuation.checkpoint(home, previous)
+        try:
+            control = (registration.cancellable(turn.request, peer)
+                       if registration and turn and peer is not None else nullcontext())
+            with control:
+                options = dict(turn=turn, emit=emit, peer=peer, registration=registration,
+                               choices=choices, persistent=persistent)
+                try:
+                    with group.running(turn) if turn else nullcontext():
+                        back, reply = worker_turn(binary, content, previous, env, **options)
+                except (quota.WorkerFailure, coordination.SwitchInterrupted) as exc:
+                    # Only the switch owner verifies quota. A second worker
+                    # can fail at the same time and receive the same notice.
+                    interrupted = isinstance(exc, coordination.SwitchInterrupted)
+                    trigger = group.trigger if turn else None
+                    if trigger or interrupted:
+                        message = "A quota switch interrupted this turn."
+                    else:
+                        message = quota.failure_message(
+                            paths, home, binary, env, offsets, str(exc),
+                            request=turn.request if turn and failover else None, family=family,
+                            before_switch=group.interrupt if turn else None)
+                        trigger = turn.request if turn else None
+                    checkpoint = turn.checkpoint if turn and failover else None
+                    if (not trigger or not checkpoint or (not interrupted and str(exc) != "quota")
+                            or not checkpoint.eligible(load_state(paths), home.name, trigger, interrupted=interrupted)):
+                        raise AccountError(message + " Review history before retrying.") from exc
+                    replacement, proxy = active_profile(paths, for_turn=True, family=family)
+                    if not checkpoint.saved(replacement, prompt):
+                        raise AccountError(message + " Could not verify saved progress. Review history.") from exc
+                    if peer is not None and select.select([peer], [], [], 0)[0]:
+                        raise ConnectionAbortedError
+                    turn.transfer(home.name, replacement.name)
+                    try:
+                        with group.running(turn):
+                            back, reply = worker_turn(binary, "continue", previous,
+                                                      worker_environment(replacement, proxy), **options)
+                    except (quota.WorkerFailure, coordination.SwitchInterrupted) as failure:
+                        raise AccountError("Continuation failed after switching. Review history.") from failure
+            if turn:
+                try:
+                    turn.complete(back)
+                except BaseException:
+                    if persistent:
+                        persistent.close()
+                    raise
+            return back, reply
+        except (AccountError, TurnBlocked):
+            raise
+        except ConnectionAbortedError as exc:
+            raise AccountError("Turn interrupted. Review history and any tool effects before retrying.") from exc
+        except QuestionPaused as exc:
+            raise AccountError("Backend question skipped or unsupported. No answer was sent. "
+                               "Review the conversation before continuing.") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise AccountError("The AGY worker timed out. Check conversation history before retrying.") from exc
+        except (OSError, ValueError, IndexError, KeyError, AttributeError, TypeError,
+                subprocess.SubprocessError) as exc:
+            raise AccountError(
+                "The AGY worker could not complete this turn. Check agy-cli-manager relay doctor "
+                "and review history before retrying."
+            ) from exc
+
+
+def worker_turn(binary, prompt, previous, env, *, choices=None, persistent=None, **options):
+    # AGY 1.5.30 ignores --mode plan when slash commands are disabled.
+    _validate_choices(choices)
+    compact = prompt == "/compact"
+    if compact and not previous:
+        raise ValueError("Compaction needs an existing conversation")
+    command = [binary] if compact else [binary, "--disable-slash-commands"]
+    for name in ("model", "effort"):
+        if choices and name in choices:
+            command.extend(["--" + name, choices[name]])
+    if persistent and not compact:
+        options.pop("registration", None)
+        return persistent.run(command, prompt, previous, env, **options)
+    if persistent:
+        persistent.close()
+    back, reply = execute_worker(command, prompt, previous, env, **options)
+    return back, "Backend conversation compacted." if compact else reply
+
+
+def execute_worker(command, prompt, previous, env, *, timeout=300, turn=None, emit=None, peer=None, registration=None):
+    cmd = [*command, "--output-format", "stream-json"]
+    if previous:
+        cmd.extend(["--conversation", previous])
+    cmd.append("--print=" + prompt)
+    with subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, start_new_session=True) as proc:
+        try:
+            lifetime = registration.worker(proc.pid, turn.request) if registration and turn else nullcontext()
+            with lifetime:
+                result = response(events(proc, timeout, peer, stop=getattr(turn, "stop", None)), previous, turn, emit)
+        except BaseException:
+            # Tool subprocesses can outlive AGY and retain the pipe after timeout.
+            with suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            raise
+        if proc.returncode:
+            raise ValueError("Backend exited unsuccessfully")
+    return result
+
+
+class Request(socketserver.StreamRequestHandler):
+    def handle(self):
+        streamed = []
+        streaming = False
+        turn = None
+
+        def emit(text):
+            self.wfile.write(json.dumps({"delta": text}).encode() + b"\n")
+            streamed.append(text)
+
+        try:
+            line = self.rfile.readline(8_000_001)
+            if not line.endswith(b"\n"):
+                raise ValueError
+            message = json.loads(line)
+            if (isinstance(message, dict) and set(message) == {"titles"}
+                    and getattr(self.server, "initial_titles", None) is not None):
+                titles.save(self.server.database, message["titles"], initial=self.server.initial_titles,
+                            aliases=self.server.aliases, opened=self.server.opened, routes=self.server.commands.redirected)
+                self.wfile.write(b'{"saved":true}\n')
+                return
+            if not isinstance(message, list) or len(message) not in (2, 3, 4, 5):
+                raise ValueError("Invalid relay request")
+            effort = message[3] if len(message) >= 4 else None
+            if effort not in (None, "low", "high"):
+                raise ValueError("Invalid frontend effort")
+            streaming = len(message) >= 3
+            request = str(UUID(message[2])) if streaming else str(uuid4())
+            sid, prompt = message[:2]
+            sid = str(UUID(sid))
+            front = self.server.aliases.get(sid, sid)
+            if not isinstance(prompt, str) or not prompt.strip() or len(prompt.encode()) > 120000:
+                raise ValueError
+            images = None
+            if len(message) == 5:
+                images = message[4]
+                if (images is None or prompt.lstrip().startswith("/")
+                        or not isinstance(self.server.worker, ManagedWorker)):
+                    raise AccountError("Images require a regular prompt in --decisions mode. Your message stayed local.")
+            router = getattr(self.server, "commands", None)
+            opened = getattr(self.server, "opened", set())
+            if router:
+                router.observe(sid, effort)
+                local = router.handle(sid, prompt, request, aliases=self.server.aliases, opened=opened)
+                if local is not None:
+                    self.wfile.write(json.dumps({"final": local} if streaming else local).encode() + b"\n")
+                    return
+                front, resumed = router.route(sid, self.server.aliases, opened)
+                if commands.parse_command(prompt) == ("compact", []):
+                    if not resumed:
+                        raise TurnBlocked("Start or resume a conversation before compacting it.")
+                    prompt = "/compact"
+            else:
+                resumed = sid in self.server.aliases or front in opened
+            with closing(sqlite3.connect(self.server.database)) as db:
+                expected = router.selected.get(sid) if router else None
+                if expected is None and sid in self.server.aliases and front == self.server.aliases[sid]:
+                    expected = sid
+                turn = Turn(db, front, request, resumed=resumed, expected=expected)
+                worker = self.server.worker
+                if isinstance(worker, ManagedWorker):
+                    back, reply = worker(prompt, None, turn=turn, images=images, emit=emit if streaming else None,
+                                         peer=getattr(self, "connection", None),
+                                         registration=getattr(self.server, "registration", None),
+                                         choices=router.effective_choices(sid) if router else None)
+                else:
+                    turn.begin(None, shared=True)
+                    back, reply = worker(prompt, turn.previous)
+                    turn.complete(back)
+                if hasattr(self.server, "opened"):
+                    self.server.opened.add(front)
+                if streamed:
+                    prefix = "".join(streamed)
+                    if reply.startswith(prefix):
+                        reply = reply[len(prefix):]
+                    elif prefix.rstrip().endswith(reply.rstrip()):
+                        reply = ""
+                    else:
+                        reply = "\n" + reply
+                if router and isinstance(worker, ManagedWorker) and getattr(self.server, "show_notices", False):
+                    # A local notice must never turn a completed reply into a failed request.
+                    with suppress(OSError, ValueError):
+                        notice = router.switch_notice(turn.notice)
+                        if notice:
+                            reply += "\n\n" + notice
+        except (AccountError, TurnBlocked) as exc:
+            reply = ("\n" if streamed else "") + str(exc)
+            if isinstance(exc, AccountError) and turn and turn.started:
+                reply += f" After reviewing the outcome, run agy-cli-manager relay acknowledge {turn.request}."
+        except (OSError, ValueError, TypeError, IndexError, AttributeError, KeyError,
+                subprocess.SubprocessError, sqlite3.Error) as exc:
+            print("Manager relay failed:", type(exc).__name__, file=sys.stderr)
+            reply = None
+        with suppress(BrokenPipeError, ConnectionResetError):
+            self.wfile.write(json.dumps({"final": reply} if streaming else reply).encode() + b"\n")
+
+
+def workspace_dir(root):
+    workspace = hashlib.sha256(os.fsencode(Path.cwd())).hexdigest()
+    return root / "relay" / workspace
+
+
+def workspace_chats(paths, prefix=None):
+    with coordination.admission(paths) if sys.platform.startswith("linux") else manager_lock(paths):
+        try:
+            home, _ = active_profile(paths, for_history=True)
+            chats = catalog(workspace_dir(paths.root) / "sessions.sqlite", home, prefix=prefix)
+        except EmptyPool:
+            return []
+        except (sqlite3.Error, OSError) as exc:
+            raise ValueError("Could not read the relay history index.") from exc
+    return chats
+
+
+def list_history(paths):
+    chats = workspace_chats(paths)
+    if not chats:
+        return []
+    database = workspace_dir(paths.root) / "sessions.sqlite"
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+        names = titles.labels(db)
+    return [{"conversation_id": chat.back, "size_bytes": chat.size, "modified": chat.modified,
+             "title": names.get((chat.front, chat.back))} for chat in chats]
+
+
+def run(binary, root, args, worker, *, keep_titles=False):
+    choices = commands.launch_choices(args)
+    if not binary or not Path(binary).is_file():
+        raise ValueError("Cannot find the original agy binary.")
+    if not sys.platform.startswith("linux") or not Path("/usr/bin/bwrap").is_file():
+        raise ValueError("Relay mode requires Linux and /usr/bin/bwrap.")
+    state = workspace_dir(root)
+    state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        profile = Path(tmp) / "frontend"
+        profile.mkdir(mode=0o700)
+        (profile / CONVERSATIONS).mkdir(parents=True, mode=0o700)
+        database = state / "sessions.sqlite"
+        aliases = {}
+        selection = history_selection(args)
+        if selection != "fresh" and args not in (["--help"], ["-h"], ["help"]):
+            paths = build_paths(root)
+            try:
+                with coordination.admission(paths):
+                    home, _ = active_profile(paths, for_history=True)
+                    aliases = snapshot_history(database, home, profile, selection=selection)
+            except AccountError:
+                if selection is not None:
+                    raise  # Never silently turn an explicit resume into a fresh chat.
+            except (sqlite3.Error, OSError) as exc:
+                raise ValueError("Could not prepare backend conversation history.") from exc
+        if aliases:
+            # A fresh frontend has no project registry. Resolve AGY's built-in
+            # default locally without importing host resources or project settings.
+            project = profile / ".gemini/config/projects/default-cli-project.json"
+            project.parent.mkdir(parents=True, mode=0o700)
+            project.write_text(json.dumps({"id": "default-cli-project", "name": "CLI Project",
+                                           "projectResources": {}}))
+        args = resolve_resume_args(args, selection, aliases)
+        path = tmp + "/relay.sock"
+        registration = Registration(state, failover=isinstance(worker, ManagedWorker) and worker.failover)
+        with socketserver.UnixStreamServer(path, Request) as relay, registration.active():
+            registration.bind_frontend(path)
+            if isinstance(worker, ManagedWorker) and worker.decisions:
+                worker.persistent = ACPWorker(root, registration, idle_seconds=worker.idle_seconds)
+            elif isinstance(worker, ManagedWorker) and worker.idle_seconds:
+                worker.persistent = PersistentWorker(root, registration, idle_seconds=worker.idle_seconds)
+            relay.initial_titles = None
+            if keep_titles:
+                try:
+                    relay.initial_titles = titles.prepare((profile / CONVERSATIONS).parent, database, aliases)
+                except (OSError, sqlite3.Error) as exc:
+                    raise ValueError("Could not prepare workspace titles. Retry without --titles.") from exc
+            relay.registration = registration
+            relay.database = database
+            relay.aliases = aliases
+            relay.worker = worker
+            # Preserve exact replies for print mode and structured integrations.
+            relay.show_notices = not any(arg.partition("=")[0] in (
+                "-p", "--print", "--prompt", "--input-format", "--output-format") for arg in args)
+            paths = build_paths(root)
+
+            def set_stopped(stopped):
+                # UnixStreamServer handles one request at a time. Only this
+                # frontend's idle worker can be present between turns.
+                if isinstance(worker, ManagedWorker) and worker.persistent:
+                    worker.persistent.close()
+                registration.stopped = stopped
+                registration.publish()
+
+            relay.commands = commands.Commands(paths, lambda prefix: workspace_chats(paths, prefix),
+                                                choices=choices, set_stopped=set_stopped)
+            args = commands.frontend_args(args)
+            relay.opened = set()
+            threading.Thread(target=relay.serve_forever, daemon=True).start()
+            cmd = sandbox_command(binary, ("frontend.py", "translator.py", "isolation.py",
+                                           "frontend_log.py", "picker.py", "titles.py"))
+            if keep_titles:
+                cmd.extend(["--setenv", "RELAY_TITLES", "1"])
+            cmd.extend(["--ro-bind", path, "/app/relay.sock", "--bind", str(profile), "/home/frontend",
+                        "--ro-bind", str(profile / CONVERSATIONS), str(Path("/home/frontend") / CONVERSATIONS),
+                        "--setenv", "HOME", "/home/frontend", "--setenv", "TERM", os.getenv("TERM", "xterm"),
+                        "--dir", "/work", "--chdir", "/work", "--", "/usr/bin/python3", "-B",
+                        "/app/frontend.py", *args])
+            try:
+                return subprocess.call(cmd, env={"PATH": "/usr/bin:/bin"})
+            finally:
+                relay.shutdown()
+                if isinstance(worker, ManagedWorker) and worker.persistent:
+                    worker.persistent.close()
+                    worker.persistent = None
+
+
+def main(args, *, root=None, failover=False, worker_idle_seconds=300, decisions=False, keep_titles=False):
+    # Reject unsupported options before reading any profile or resolving AGY.
+    # Direct callers of run() also enter through the same argument check.
+    commands.launch_choices(args)
+    if not sys.platform.startswith("linux"):
+        raise ValueError("Relay mode requires Linux and /usr/bin/bwrap.")
+    if not 0 <= worker_idle_seconds <= 86400:
+        raise ValueError("Worker idle timeout must be between 0 and 86400 seconds.")
+    root = (root or default_root()).resolve()
+    if args not in (["--help"], ["-h"], ["help"]):
+        paths = build_paths(root)
+        try:
+            with coordination.admission(paths):
+                active_profile(paths)
+        except AccountError:
+            pass  # Ordinary chat displays setup instructions and rechecks each turn.
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            print("agy relay: Cannot read manager state. Check agy-cli-manager status.", file=sys.stderr)
+            return 2
+    binary = Path(resolve_agy_binary()).resolve()
+    previous_mask = os.umask(0o077)
+    try:
+        # Single print requests gain nothing from an idle worker.
+        if any(arg.partition("=")[0] in ("-p", "--print", "--prompt") for arg in args):
+            worker_idle_seconds = 0
+        return run(binary, root, args, ManagedWorker(binary, root, failover, worker_idle_seconds, decisions=decisions),
+                   keep_titles=keep_titles)
+    finally:
+        os.umask(previous_mask)

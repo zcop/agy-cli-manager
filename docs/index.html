@@ -151,13 +151,6 @@
       border: 1px solid var(--line);
       font-size: 0.95rem;
     }
-    .muted {
-      color: var(--muted);
-    }
-    .keywords {
-      font-size: 0.95rem;
-      color: var(--muted);
-    }
     footer {
       margin-top: 48px;
       color: var(--muted);
@@ -180,84 +173,63 @@
         <p class="eyebrow">Antigravity CLI Tooling</p>
         <h1>agy-cli-manager</h1>
         <p class="lede">
-          A multi-account auth and account-switching manager for Antigravity CLI (`agy`)
-          with active-standby failover, quota-aware account switching, coordinated runtime
-          failover, Python API control, and terminal dashboard workflows.
+          Manage multiple Antigravity CLI accounts from one terminal. Track remaining
+          quota, choose a standby and switch manually or automatically. The optional
+          Linux relay can keep your chat open during a switch.
         </p>
         <div class="actions">
-          <a class="button primary" href="https://github.com/zcop/agy-cli-manager">View on GitHub</a>
+          <a class="button primary" href="https://github.com/zcop/agy-cli-manager/blob/main/GUIDE.md">Get started</a>
+          <a class="button" href="https://github.com/zcop/agy-cli-manager">View on GitHub</a>
           <a class="button" href="https://github.com/zcop/agy-cli-manager/releases">Download Release</a>
         </div>
       </div>
       <aside class="card">
-        <h2>What It Solves</h2>
+        <h2>Documentation</h2>
         <ul>
-          <li>Manage multiple `agy` accounts from one runtime.</li>
-          <li>Store and restore multiple AGY login/auth profiles safely.</li>
-          <li>Switch off low-quota or failed accounts automatically.</li>
-          <li>Coordinate runtime failover to avoid double account switching.</li>
-          <li>Expose machine-readable APIs for bots and schedulers.</li>
-          <li>Support manual and automatic switching policies.</li>
+          <li><a href="https://github.com/zcop/agy-cli-manager/blob/main/README.md">Project overview</a></li>
+          <li><a href="https://github.com/zcop/agy-cli-manager/blob/main/GUIDE.md">Accounts, dashboard and quota policy</a></li>
+          <li><a href="https://github.com/zcop/agy-cli-manager/blob/main/docs/RELAY.md">Linux relay and chat recovery</a></li>
+          <li><a href="https://github.com/zcop/agy-cli-manager/blob/main/docs/REFERENCE.md">CLI, JSON and Python reference</a></li>
+          <li><a href="https://github.com/zcop/agy-cli-manager/blob/main/CHANGELOG.md">Changelog</a></li>
         </ul>
       </aside>
     </section>
 
     <section class="section">
       <h2>Install</h2>
-      <p>Requires Python 3.10+ and a working <code>agy</code> binary. Run as your normal user; no root or system service is required.</p>
-      <p>These commands build from the latest stable source archive. For a prebuilt wheel or a specific version, see <a href="https://github.com/zcop/agy-cli-manager/releases">GitHub Releases</a>.</p>
-      <p>Recommended: install with <code>pipx</code> in an automatically managed environment:</p>
+      <p>Use Python 3.10 or newer and the same user account that runs <code>agy</code>. Installing the manager starts no service and leaves <code>agy</code> unchanged.</p>
       <pre><code>pipx install https://github.com/zcop/agy-cli-manager/releases/latest/download/agy-cli-manager.tar.gz
 pipx ensurepath</code></pre>
-      <p>Open a new terminal, then run <code>agy-cli-manager dashboard</code>. No environment activation is needed. Run the manager as the same user who runs <code>agy</code>; data defaults to <code>~/.agy-cli-manager</code>.</p>
-      <p>To upgrade an existing pipx installation:</p>
-      <pre><code>pipx install --force https://github.com/zcop/agy-cli-manager/releases/latest/download/agy-cli-manager.tar.gz</code></pre>
-      <p>Alternatively, install with <code>uv</code>, which can download Python 3.12 if needed:</p>
-      <pre><code>uv tool install --python 3.12 https://github.com/zcop/agy-cli-manager/releases/latest/download/agy-cli-manager.tar.gz
-uv tool update-shell</code></pre>
-      <p>To upgrade an existing uv installation:</p>
-      <pre><code>uv tool install --python 3.12 --force --refresh https://github.com/zcop/agy-cli-manager/releases/latest/download/agy-cli-manager.tar.gz</code></pre>
-      <p>Or use an explicit virtual environment:</p>
-      <pre><code>python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install https://github.com/zcop/agy-cli-manager/releases/latest/download/agy-cli-manager.tar.gz</code></pre>
-      <p>Activate it in each new terminal, or run <code>.venv/bin/agy-cli-manager</code> directly. Avoid <code>sudo pip install</code> into system Python.</p>
-      <p><strong>Safety notice:</strong> v0.2.0 can delete files in <code>~/.gemini</code>, <code>~/.local</code>, <code>~/.cache</code>, and <code>~/.config</code> during login or account switching. If you installed v0.2.0, upgrade to the latest stable release before using those commands.</p>
+      <p>Open a new terminal and follow the <a href="https://github.com/zcop/agy-cli-manager/blob/main/GUIDE.md#save-your-first-account">first account walkthrough</a>. The <a href="https://github.com/zcop/agy-cli-manager/blob/main/GUIDE.md#installation">installation guide</a> also covers upgrades, uv, wheels and local checkouts.</p>
+      <p><strong>Upgrade v0.2.0 before login or switching.</strong> That version can delete files under <code>~/.gemini</code>, <code>~/.local</code>, <code>~/.cache</code> and <code>~/.config</code>.</p>
     </section>
 
     <section class="section">
-      <h2>Quota pools and failover settings</h2>
-      <p>Press <code>U</code> to refresh the selected account. The table shows Gemini five-hour and weekly limits in that order. Press <code>V</code> to see all reported pools, including limits without reset times.</p>
-      <p>Press <code>D</code> to remove a standby account with confirmation and a private recovery copy. The overview adds columns when needed on wide terminals. Use Left/Right to page through extra details.</p>
-      <p>Press <code>F</code> for quota settings: check one or several pools with Space, select all with A, choose ANY or ALL with M, adjust the remaining threshold with +/-, and save with S. Esc cancels. Newly discovered pools start unchecked. <code>B</code> toggles the saved quota policy; automatic switching also requires Auto mode.</p>
-      <p>ANY requires all checked pools available on the replacement. ALL requires at least one available. Unknown or stale quotas never prove availability. If no standby qualifies, the current account remains selected.</p>
-      <pre><code>agy-cli-manager quota-pools my-account --refresh --json
-agy-cli-manager quota-policy --enabled on --match any --pool "Gemini Models" --pool "Claude and GPT models" --threshold 10 --json</code></pre>
       <h2>Core Features</h2>
       <div class="grid">
         <div class="card">
           <h3>Quota-Aware Switching</h3>
-          <p>Use short-window usage thresholds and refresh-failure counters to move off unhealthy accounts before requests break.</p>
+          <p>Choose which quota pools to watch and how much quota should remain before the manager selects a standby.</p>
         </div>
         <div class="card">
           <h3>Ranked Account Pool</h3>
-          <p>Choose fuller and healthier standby accounts instead of blindly rotating in name order.</p>
+          <p>Rank standby accounts by health and remaining quota, or rotate through them in order.</p>
         </div>
         <div class="card">
           <h3>Automation API</h3>
           <p>Control switch mode, switch policy, usage refresh, and failover through CLI commands or a Python API.</p>
         </div>
         <div class="card">
-          <h3>Runtime Failover Control</h3>
-          <p>Coordinate account switching for callers like bots so one failure event leads to one managed switch and one retry.</p>
+          <h3>Standalone AGY</h3>
+          <p>Watch for quota errors and select a standby. Restart a directly launched AGY process to load the new credentials.</p>
         </div>
         <div class="card">
           <h3>Terminal Dashboard</h3>
-          <p>Inspect active, standby, cooldown, usage, and switch runtime state from a focused TUI built for operator workflows.</p>
+          <p>See the active profile, remaining quota and cooldowns together. Select an account to inspect its limits.</p>
         </div>
         <div class="card">
-          <h3>Bot Integration</h3>
-          <p>Use the manager as a switch authority for Telegram bots, automation workers, or any app that needs controlled AGY failover.</p>
+          <h3>Optional Linux relay</h3>
+          <p>Keep the chat open while backend workers change accounts. Review shared history and permissions in the <a href="https://github.com/zcop/agy-cli-manager/blob/main/docs/RELAY.md">relay guide</a>.</p>
         </div>
       </div>
     </section>
@@ -278,31 +250,8 @@ update_switch_policy(
 )</code></pre>
     </section>
 
-    <section class="section">
-      <h2>Use Cases</h2>
-      <p class="muted">
-        `agy-cli-manager` is useful for Telegram bots, automation workers, cron or systemd timers,
-        multi-account Antigravity CLI auth setups, runtime account rotation, account login storage,
-        and failover-aware local tooling.
-      </p>
-      <p class="keywords">
-        Keywords: Antigravity CLI account manager, agy multi account manager, agy multi account auth,
-        agy login manager, agy auth manager, agy account switcher, agy failover,
-        agy quota switching, Antigravity CLI multi account manager, Antigravity multi account auth,
-        Antigravity login manager, Antigravity auth manager, Antigravity account switcher,
-        Gemini CLI multi account auth, Gemini CLI account rotation, active-standby CLI manager,
-        agy automation API, Antigravity automation API, Antigravity CLI failover,
-        runtime account rotation manager.
-      </p>
-    </section>
-
     <footer>
-      <p>
-        agy-cli-manager is an open source Antigravity CLI account manager focused on
-        multi-account auth storage, quota-aware AGY switching, coordinated runtime retry flows,
-        login profile management, and automation-friendly CLI and Python APIs.
-      </p>
-      <p>Source code, releases, and documentation live on GitHub.</p>
+      <p>See the <a href="https://github.com/zcop/agy-cli-manager/blob/main/docs/REFERENCE.md">automation reference</a> for routing decisions, failure reports and Python examples.</p>
     </footer>
   </main>
 </body>

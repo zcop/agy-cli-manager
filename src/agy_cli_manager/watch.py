@@ -353,6 +353,7 @@ def poll_quota_logs(
     on_rotate: str | None = None,
 ) -> WatchPollResult:
     from agy_cli_manager.manager import (
+        require_feature,
         get_live_dir,
         get_switch_mode,
         load_state,
@@ -365,6 +366,7 @@ def poll_quota_logs(
     on_rotate_cmd = None
     with manager_lock(paths):
         state = load_state(paths)
+        require_feature(state, "log-watch")
         live_dir = get_live_dir(state)
         switch_mode = get_switch_mode(state)
         watch_state = load_log_watch_state(paths.root)

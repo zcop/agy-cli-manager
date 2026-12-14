@@ -1,0 +1,212 @@
+"""Loopback Gemini endpoint in the network-isolated frontend."""
+import hmac
+import json
+import select
+from uuid import UUID
+import os
+import secrets
+import socket
+import sqlite3
+import subprocess
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+if __package__:
+    from .titles import collect
+    from .picker import Picker
+    from .frontend_log import frontend_logs
+    from .isolation import verify_offline
+    from .translator import conversation_id, encode_reply, extract_prompt, observed_effort
+else:  # Direct script execution inside the frontend sandbox.
+    from titles import collect
+    from picker import Picker
+    from frontend_log import frontend_logs
+    from isolation import verify_offline
+    from translator import conversation_id, encode_reply, extract_prompt, observed_effort
+
+
+class Frontend(BaseHTTPRequestHandler):
+    relay_path = "/app/relay.sock"
+
+    def log_message(self, *args):
+        pass
+
+    def local_reply(self, message):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        self.wfile.write(encode_reply(message))
+
+    def request_error(self, message):
+        data = json.dumps({"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": message}}).encode()
+        self.send_response(400)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        if self.headers.get("X-Goog-Api-Key") != self.server.key:
+            self.send_error(403)
+            return
+        if not self.path.partition("?")[0].endswith(":streamGenerateContent"):
+            self.send_error(404)
+            return
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 4_000_000:
+                raise ValueError
+            raw = self.rfile.read(size)
+            body = json.loads(raw)
+            if not isinstance(body, dict):
+                raise ValueError
+            pending_picker = getattr(self.server, "pending_picker", None)
+            if pending_picker:
+                channel, picker = pending_picker
+                if select.select([channel], [], [], 0)[0]:
+                    # The manager has timed out or closed this turn already.
+                    self.server.pending_picker = None
+                    channel.close()
+                    self.local_reply("Relay decision expired. No answer sent. Check relay sessions.")
+                    return
+                # Title generation, retries and unrelated requests can arrive
+                # before the actual answer. They must not claim the open IPC.
+                if not picker.addressed_by(body.get("contents")):
+                    # An abandoned native picker may never send a callback. Only
+                    # the same conversation can explicitly abandon its open IPC.
+                    try:
+                        cancel = extract_prompt(body) == (picker.conversation, "/relay cancel", [])
+                    except (ValueError, RecursionError):
+                        cancel = False
+                    if cancel:
+                        self.server.pending_picker = None
+                        channel.close()
+                        self.local_reply("Relay decision interrupted. No answer sent. "
+                                         "Review relay sessions and any tool effects before continuing.")
+                    else:
+                        self.local_reply("A relay decision is pending. Answer the picker or send "
+                                         "/relay cancel in its conversation. This request stayed local.")
+                    return
+                try:
+                    sid = conversation_id(body)
+                except ValueError:
+                    self.local_reply("Picker reply missing valid conversation metadata. No decision sent.")
+                    return
+                if sid != picker.conversation:
+                    self.local_reply("Picker reply belongs to another conversation. No decision sent.")
+                    return
+                self.server.pending_picker = None
+                try:
+                    answer = picker.consume(sid, body["contents"])
+                except (ValueError, RecursionError) as exc:
+                    # Only fixed picker validation messages may reach the UI.
+                    reason = str(exc) if isinstance(exc, ValueError) else "Invalid reply structure"
+                    channel.close()
+                    self.local_reply(f"Relay rejected picker reply. {reason}. No decision sent. Review relay sessions.")
+                    return
+                message = {"picker": picker.call["id"], "answer": answer}
+            else:
+                sid, prompt, images = extract_prompt(body)
+                effort = observed_effort(self.path, body)
+                request = str(UUID(bytes=hmac.digest(self.server.key.encode(), raw, "sha256")[:16]))
+                message = [sid, prompt, request, effort]
+                if images:
+                    message.append(images)
+                channel = socket.socket(socket.AF_UNIX)
+        except (ValueError, RecursionError):
+            self.request_error("Relay requires text or a matching picker reply. "
+                               "Only inline PNG and JPEG images are supported with --decisions "
+                               "(4 images, 2 MiB total). This request stayed local.")
+            return
+        self.started = False
+        try:
+            if not pending_picker:
+                channel.connect(self.relay_path)
+            channel.sendall(json.dumps(message).encode() + b"\n")
+            self.forward(channel, sid)
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except (OSError, ValueError):
+            if self.started:
+                self.wfile.write(encode_reply("\nRelay interrupted. Review history before retrying."))
+            else:
+                self.request_error("Manager worker failed")
+        finally:
+            if not getattr(self.server, "pending_picker", None):
+                channel.close()
+
+    def forward(self, channel, sid):
+        pending = bytearray()
+        while True:
+            readable, _, _ = select.select([channel, self.connection], [], [])
+            if self.connection in readable:
+                return  # HTTP client left. Closing the IPC socket cancels the worker.
+            data = channel.recv(65536)
+            if not data:
+                raise ConnectionError("Incomplete relay stream")
+            pending.extend(data)
+            while (end := pending.find(b"\n")) >= 0:
+                event = json.loads(pending[:end])
+                del pending[:end + 1]
+                final = "final" in event
+                text = event.get("final" if final else "delta")
+                if "picker" not in event and not isinstance(text, str):
+                    raise ValueError
+                if not self.started:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    self.started = True
+                if "picker" in event:
+                    picker = Picker(sid, event["picker"], call_id=event["id"])
+                    candidate = {"index": 0, "finishReason": "STOP", "content": {
+                        "role": "model", "parts": [{"functionCall": picker.call}]}}
+                    self.wfile.write(("data: " + json.dumps({"candidates": [candidate]}) + "\n\n").encode())
+                    self.server.pending_picker = (channel, picker)
+                    return
+                self.wfile.write(encode_reply(text, final=final))
+                self.wfile.flush()
+                if final:
+                    return
+
+
+def main():
+    verify_offline()
+    folder = Path.home() / ".gemini/antigravity-cli"
+    folder.mkdir(parents=True, exist_ok=True)
+    if not os.statvfs(folder / "conversations").f_flag & os.ST_RDONLY:
+        raise RuntimeError("Frontend conversation history must be read-only")
+    settings = folder / "settings.json"
+    if not settings.exists():
+        settings.write_text('{"modelProvider":"gemini"}')
+    with HTTPServer(("127.0.0.1", 0), Frontend) as server:
+        server.key = secrets.token_hex(32)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        env = dict(os.environ, GEMINI_API_KEY=server.key,
+                   GOOGLE_GEMINI_BASE_URL=f"http://127.0.0.1:{server.server_port}",
+                   DBUS_SESSION_BUS_ADDRESS="disabled:")
+        with frontend_logs(sys.argv[1:]) as (args, _):
+            code = subprocess.call(["/app/agy", *args], env=env)
+        if code == 0 and os.getenv("RELAY_TITLES") == "1":
+            server.shutdown()
+            if getattr(server, "pending_picker", None):
+                server.pending_picker[0].close()
+            try:
+                changes = collect(folder)
+                if changes:
+                    with socket.socket(socket.AF_UNIX) as channel:
+                        channel.settimeout(5)
+                        channel.connect(Frontend.relay_path)
+                        channel.sendall(json.dumps({"titles": changes}).encode() + b"\n")
+                        with channel.makefile("rb") as response:
+                            if json.loads(response.readline(128)) != {"saved": True}:
+                                raise ValueError
+            except (OSError, ValueError, sqlite3.Error):
+                print("Relay could not save frontend titles.", file=sys.stderr)
+        return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

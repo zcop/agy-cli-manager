@@ -1,0 +1,407 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import json
+import select
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from uuid import uuid4
+
+from agy_cli_manager import manager
+from agy_cli_manager.relay import coordination, graceful, quota, runtime, server, shared
+from agy_cli_manager.relay.history import CONVERSATIONS
+from agy_cli_manager.relay.sessions import Turn, list_sessions
+from agy_cli_manager.relay.stream import response
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "Linux relay")
+class QuotaTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.paths = manager.build_paths(root / "manager")
+        manager.ensure_layout(self.paths)
+        self.home = manager.account_dir(self.paths, "a")
+        self.bin = root / "fake-worker"
+        self.calls = root / "calls"
+        self.bin.write_text(f"""#!{sys.executable}
+import os, sys, json
+from pathlib import Path
+account = Path(os.environ['HOME']).name
+if '--version' in sys.argv:
+    print("1.5.30")
+elif 'usage' in sys.argv:
+    with open({str(self.calls)!r}, 'a') as log:
+        print('usage', account, file=log)
+    for name in ('5h', 'weekly'):
+        print('Gemini Models', name, '0%' if account == 'a' else '85%', '2099-01-01T00:00:00Z', sep='\\t')
+else:
+    with open({str(self.calls)!r}, 'a') as log:
+        print('worker', account, file=log)
+    print(json.dumps(dict(event='result', result=dict(status='ERROR', error='Individual quota reached'))))
+    sys.exit(1)
+""")
+        self.bin.chmod(0o700)
+        state = {"active": "a", "live_dir": str(root / "live/.gemini"), "accounts": {},
+                 "credential_backend": "file", "switch_mode": "auto"}
+        for name in ("a", "b"):
+            state["accounts"][name] = {"enabled": True, "usage_status": "known", "usage_value": 82}
+            profile = manager.account_dir(self.paths, name) / ".gemini/antigravity-cli"
+            profile.mkdir(parents=True)
+            (profile / "antigravity-oauth-token").write_text(json.dumps({"token": {"access_token": name}}))
+        manager.save_state(self.paths, state)
+        shared.share_history(self.paths, apply=True)
+        self.database = root / "sessions.sqlite"
+        self.db = sqlite3.connect(self.database)
+        self.addCleanup(self.db.close)
+        self.turn = Turn(self.db, str(uuid4()), str(uuid4()))
+
+    def run_turn(self, *, enabled=True):
+        with self.assertRaises(server.AccountError) as failure:
+            server.backend(self.bin, "private", None, root=self.paths.root, turn=self.turn, failover=enabled)
+        return str(failure.exception)
+
+    def test_confirmed_exhaustion_switches_once_without_replay(self):
+        self.assertIn("switched", self.run_turn())
+        state = manager.load_state(self.paths)
+        self.assertEqual(state["active"], "b")
+        self.assertEqual(state["switch_history"][-1]["request_id"], self.turn.request)
+        self.assertEqual(list_sessions(self.database)[0]["pending_request"], self.turn.request)
+        with self.assertRaises(server.TurnBlocked):
+            server.backend(self.bin, "private", None, root=self.paths.root, turn=self.turn, failover=True)
+        self.assertEqual(self.calls.read_text().splitlines(), ["worker a", "usage a", "usage b"])
+
+    def test_manual_mode_and_duplicate_banner(self):
+        manager.set_switch_mode(self.paths, "manual")
+        self.assertIn("disabled", self.run_turn())
+        with manager.manager_lock(self.paths):
+            self.assertIn("already", quota.verify_locked(self.paths, self.home, self.bin, {}))
+        self.assertEqual(manager.load_state(self.paths)["active"], "a")
+        self.assertEqual(self.calls.read_text().splitlines(), ["worker a", "usage a"])
+
+    def mapped_chat(self):
+        front, sid = str(uuid4()), str(uuid4())
+        with self.db:
+            self.db.execute("INSERT INTO sessions VALUES (?,?)", (front, sid))
+        with closing(sqlite3.connect(self.home / CONVERSATIONS / (sid + ".db"))) as db, db:
+            db.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type, status, step_payload)")
+            db.execute("INSERT INTO steps VALUES (0,15,3,NULL)")
+        return front, sid
+
+    def send(self, front, *, failover=True):
+        with closing(sqlite3.connect(self.database)) as db:
+            turn = Turn(db, front, str(uuid4()), resumed=True)
+            return server.backend(self.bin, "task", None, root=self.paths.root, turn=turn, failover=failover)
+
+    def test_simultaneous_limits_and_new_turn_during_switch(self):
+        first, second, queued = [self.mapped_chat() for _ in range(3)]
+        both = threading.Barrier(2, timeout=4)
+        switching, proceed = threading.Event(), threading.Event()
+        calls = []
+        activate = manager._activate_account_locked
+
+        def paused_activation(*args, **kwargs):
+            switching.set()
+            self.assertTrue(proceed.wait(4))
+            return activate(*args, **kwargs)
+
+        def worker(binary, prompt, sid, env, *, turn, **kwargs):
+            account = Path(env["HOME"]).name
+            calls.append((account, sid, prompt))
+            if account == "b":
+                return sid, "done"
+            with closing(sqlite3.connect(turn.checkpoint.source)) as db, db:
+                db.executemany("INSERT INTO steps VALUES (?,?,3,?)", [(1, 14, b"\x12\x04task"), (2, 17, None)])
+            for idx, kind in enumerate(("user_input", "error_message"), 1):
+                turn.checkpoint.observe(dict(event="step_update", step_update=dict(
+                    conversation_id=sid, step_index=idx, step_type=kind, state="DONE")))
+            turn.checkpoint.observe(dict(event="result", result=dict(
+                status="ERROR", conversation_id=sid, response="")))
+            both.wait()
+            raise quota.WorkerFailure("quota")
+
+        with (patch.object(server, "worker_turn", worker),
+              patch.object(manager, "_activate_account_locked", paused_activation), ThreadPoolExecutor(3) as pool):
+            running = [pool.submit(self.send, front) for front, _ in (first, second)]
+            self.assertTrue(switching.wait(5))
+            later = pool.submit(self.send, queued[0])
+            try:
+                self.assertFalse(later.done())
+                self.assertEqual(len(calls), 2)
+            finally:
+                proceed.set()
+            for result, (_, sid) in zip([*running, later], (first, second, queued)):
+                self.assertEqual(result.result(timeout=5), (sid, "done"))
+        self.assertCountEqual(calls, [("a", first[1], "task"), ("a", second[1], "task"),
+                                      ("b", first[1], "continue"), ("b", second[1], "continue"),
+                                      ("b", queued[1], "task")])
+        self.assertEqual(len(manager.load_state(self.paths)["switch_history"]), 1)
+        self.assertEqual(self.calls.read_text().splitlines(), ["usage a", "usage b"])
+        self.assertTrue(all(row["account"] == "b" and not row["pending_request"]
+                            for row in list_sessions(self.database)))
+
+    def test_interrupted_peer_requires_its_own_opt_in(self):
+        front, sid = self.mapped_chat()
+        started = threading.Event()
+
+        def worker(binary, prompt, previous, env, *, turn, **kwargs):
+            if previous == sid:
+                self.assertIsNone(turn.checkpoint)
+                started.set()
+                self.assertTrue(select.select([turn.stop], [], [], 4)[0])
+                raise coordination.SwitchInterrupted
+            raise quota.WorkerFailure("quota")
+
+        with patch.object(server, "worker_turn", worker), ThreadPoolExecutor(1) as pool:
+            result = pool.submit(self.send, front, failover=False)
+            self.assertTrue(started.wait(3))
+            with self.assertRaisesRegex(server.TurnBlocked, "busy"):
+                self.send(front)
+            self.assertIn("switched", self.run_turn())
+            with self.assertRaisesRegex(server.AccountError, "interrupted"):
+                result.result(timeout=4)
+        self.assertEqual(manager.load_state(self.paths)["active"], "b")
+        self.assertTrue(all(row["pending_request"] for row in list_sessions(self.database)))
+
+    def test_finished_peer_does_not_continue_when_switch_notice_arrives(self):
+        front, sid = self.mapped_chat()
+        started, finished = threading.Event(), threading.Event()
+        activate = manager._activate_account_locked
+        calls = []
+
+        def worker(binary, prompt, previous, env, *, turn, **kwargs):
+            if previous != sid:
+                raise quota.WorkerFailure("quota")
+            calls.append(prompt)
+            started.set()
+            self.assertTrue(select.select([turn.stop], [], [], 4)[0])
+            # The terminal response won the race with the retirement notice.
+            finished.set()
+            return sid, "finished"
+
+        def switch(*args, **kwargs):
+            self.assertTrue(finished.is_set())
+            return activate(*args, **kwargs)
+
+        with (patch.object(server, "worker_turn", worker),
+              patch.object(manager, "_activate_account_locked", switch), ThreadPoolExecutor(1) as pool):
+            result = pool.submit(self.send, front)
+            self.assertTrue(started.wait(3))
+            self.assertIn("switched", self.run_turn())
+            self.assertEqual(result.result(timeout=4), (sid, "finished"))
+        self.assertEqual(calls, ["task"])
+        row, = [item for item in list_sessions(self.database) if item["conversation_id"] == sid]
+        self.assertEqual(row["completed_turns"], 1)
+        self.assertIsNone(row["pending_request"])
+        self.assertEqual(row["account"], "a")
+
+    def test_unconfirmed_worker_shutdown_keeps_current_profile(self):
+        import fcntl
+
+        with coordination.admission(self.paths) as group:
+            barrier = group.barrier
+        with barrier.open("a+") as busy:
+            fcntl.flock(busy, fcntl.LOCK_SH)
+            with patch.object(coordination, "monotonic", side_effect=[0, 6]):
+                self.assertIn("shutdown", self.run_turn())
+        self.assertEqual(manager.load_state(self.paths)["active"], "a")
+        self.assertTrue(list_sessions(self.database)[0]["pending_request"])
+
+    def test_one_writer_per_chat_and_ordinary_switch_excluded(self):
+        import fcntl
+
+        _, sid = self.mapped_chat()
+        with coordination.admission(self.paths) as owner:
+            owner.claim(sid)
+            with owner.running(self.turn):
+                with self.paths.lock_file.open("a+") as manager_lock, self.assertRaises(BlockingIOError):
+                    fcntl.flock(manager_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                for _ in range(2):
+                    with coordination.admission(self.paths) as other, self.assertRaisesRegex(server.TurnBlocked, "busy"):
+                        other.claim(sid)
+                with coordination.admission(self.paths) as other:
+                    other.claim(str(uuid4()))
+        with coordination.admission(self.paths) as other:
+            other.claim(sid)
+        self.assertIsNone(self.turn.stop)
+        self.assertEqual(list(owner.directory.iterdir()), [])
+        self.assertEqual(list((owner.root / "writers").iterdir()), [])
+
+    def test_cached_zero_verifies_before_any_worker_launch(self):
+        state = manager.load_state(self.paths)
+        state["accounts"]["a"]["usage_value"] = 0
+        manager.save_state(self.paths, state)
+        self.assertIn("stayed local", self.run_turn())
+        self.assertEqual(manager.load_state(self.paths)["active"], "b")
+        self.assertEqual(list_sessions(self.database), [])
+        self.assertEqual(self.calls.read_text().splitlines(), ["usage a", "usage b"])
+
+    def test_no_candidate_retains_active(self):
+        manager.set_enabled(self.paths, "b", False)
+        with patch.object(coordination.Group, "interrupt", side_effect=AssertionError("unexpected interrupt")):
+            self.assertIn("retained", self.run_turn())
+        state = manager.load_state(self.paths)
+        self.assertEqual(state["active"], "a")
+        self.assertEqual(state["switch_history"], [])
+        self.assertEqual(graceful.status(state)["trigger"], "quota")
+        self.assertEqual(list_sessions(self.database)[0]["pending_request"], self.turn.request)
+        with self.assertRaisesRegex(server.TurnBlocked, "Relay paused"):
+            server.backend(self.bin, "another chat", None, root=self.paths.root, failover=True,
+                           turn=Turn(self.db, str(uuid4()), str(uuid4())))
+        self.assertEqual(self.calls.read_text().splitlines(), ["worker a", "usage a"])
+
+    def test_cached_zero_with_no_standby_pauses_before_worker_and_does_not_poll(self):
+        state = manager.load_state(self.paths)
+        state["accounts"]["a"]["usage_value"] = 0
+        state["accounts"]["b"]["enabled"] = False
+        manager.save_state(self.paths, state)
+        self.assertIn("Relay paused", self.run_turn())
+        with self.assertRaisesRegex(server.TurnBlocked, "stayed local"):
+            self.run_turn()
+        self.assertEqual(list_sessions(self.database), [])
+        self.assertEqual(self.calls.read_text().splitlines(), ["usage a"])
+
+    def test_no_opt_in_no_switch(self):
+        self.assertIn("no remaining", self.run_turn(enabled=False))
+        state = manager.load_state(self.paths)
+        self.assertEqual(state["active"], "a")
+        self.assertEqual(graceful.status(state)["status"], "idle")
+
+    def test_auto_refresh_off(self):
+        manager.update_features(self.paths, {"auto-refresh": False})
+        self.assertIn("refresh-usage", self.run_turn())
+        self.assertEqual(self.calls.read_text().splitlines(), ["worker a"])
+
+    def test_selected_pool_does_not_trigger(self):
+        state = manager.load_state(self.paths)
+        state["quota_policy"] = {"configured": True, "enabled": True, "pools": ["Unrelated"]}
+        manager.save_state(self.paths, state)
+        self.assertIn("do not trigger", self.run_turn())
+        self.assertEqual(manager.load_state(self.paths)["active"], "a")
+
+    def test_failed_activation(self):
+        with patch.object(manager, "_activate_account_locked", side_effect=ValueError("private")):
+            self.assertIn("blocked", self.run_turn())
+        state = manager.load_state(self.paths)
+        self.assertEqual(state["active"], "a")
+        self.assertEqual(graceful.status(state)["reason"], "activation_failed")
+        self.assertEqual(graceful.status(state)["trigger"], "quota")
+        with self.assertRaisesRegex(server.TurnBlocked, "Relay paused"):
+            server.backend(self.bin, "new", None, root=self.paths.root, failover=True,
+                           turn=Turn(self.db, str(uuid4()), str(uuid4())))
+        self.assertEqual(self.calls.read_text().splitlines(), ["worker a", "usage a", "usage b"])
+
+    def test_process_exit_between_live_and_runtime_copy(self):
+        manager.switch_account(self.paths, "a")
+        program = """
+import os, sqlite3, sys
+from pathlib import Path
+from agy_cli_manager import manager
+from agy_cli_manager.relay import server
+from agy_cli_manager.relay.sessions import Turn
+copy = manager._copy_account_profile
+def interrupt(source, target):
+    copy(source, target)
+    os._exit(73)
+manager._copy_account_profile = interrupt
+turn = Turn(sqlite3.connect(sys.argv[3]), sys.argv[4], sys.argv[5])
+server.backend(Path(sys.argv[1]), "private", None, root=Path(sys.argv[2]), turn=turn, failover=True)
+"""
+        child = subprocess.run([sys.executable, "-B", "-c", program, self.bin, self.paths.root,
+                                self.database, self.turn.front, self.turn.request], timeout=15)
+        self.assertEqual(child.returncode, 73)
+        state = manager.load_state(self.paths)
+        token = manager.MANAGED_PROFILE_FILES[0]
+        live = Path(state["live_dir"]) / token
+        saved = self.paths.runtime_dir / ".gemini" / token
+        self.assertNotEqual(live.read_bytes(), saved.read_bytes())
+        self.assertEqual(state["active"], "a")
+        self.assertEqual(state["pending_relay_switch"]["request_id"], self.turn.request)
+        status = runtime.status(self.paths, self.database.parent)
+        self.assertTrue(status["switch_pending"])
+        self.assertEqual(status["pending_relay_target"], "b")
+        self.assertEqual(status["switch_blocked_reason"], "unconfirmed")
+        self.assertEqual(graceful.request(self.paths, cancel=True)["status"], "blocked")
+        self.assertIn("switch NAME", manager.format_status(self.paths))
+        with self.assertRaisesRegex(server.AccountError, "switch NAME"):
+            server.backend(self.bin, "other", None, root=self.paths.root)
+        for action in (manager.apply_active, manager.capture_active_credential,
+                       lambda paths: manager.set_credential_backend(paths, "auto"),
+                       lambda paths: manager.rotate_after_failure(paths, "quota")):
+            with self.assertRaisesRegex(ValueError, "switch NAME"):
+                action(self.paths)
+        with patch.object(manager, "_copy_account_profile", side_effect=OSError):
+            with self.assertRaises(OSError):
+                manager.switch_account(self.paths, "b")
+        self.assertTrue(manager.load_state(self.paths)["pending_relay_switch"])
+        manager.switch_account(self.paths, "b")
+        state = manager.load_state(self.paths)
+        self.assertNotIn("pending_relay_switch", state)
+        self.assertEqual(state["active"], "b")
+        self.assertEqual(live.read_bytes(), saved.read_bytes())
+        self.assertEqual(state["switch_history"][-1]["outcome"], "recovered")
+        self.assertEqual(server.active_profile(self.paths, for_turn=True)[0].name, "b")
+        self.assertEqual(list_sessions(self.database)[0]["pending_request"], self.turn.request)
+        with self.assertRaises(server.TurnBlocked):
+            self.run_turn()
+        self.assertEqual(self.calls.read_text().splitlines(), ["worker a", "usage a", "usage b"])
+
+    def test_normal_copy_failure_rolls_back_and_clears_marker(self):
+        manager.switch_account(self.paths, "a")
+        copy = manager._copy_account_profile
+
+        def fail_runtime(source, target):
+            if target == self.paths.runtime_dir:
+                raise OSError("copy failed")
+            copy(source, target)
+
+        with patch.object(manager, "_copy_account_profile", side_effect=fail_runtime):
+            self.assertIn("blocked", self.run_turn())
+        state = manager.load_state(self.paths)
+        self.assertNotIn("pending_relay_switch", state)
+        self.assertEqual(state["active"], "a")
+        token = manager.MANAGED_PROFILE_FILES[0]
+        self.assertEqual((Path(state["live_dir"]) / token).read_bytes(),
+                         (self.home / ".gemini" / token).read_bytes())
+
+    def test_interruption_after_commit_does_not_undo_switch(self):
+        save = manager.save_state
+
+        def interrupt(paths, state):
+            save(paths, state)
+            if state["active"] == "b":
+                raise KeyboardInterrupt
+
+        with patch.object(manager, "save_state", side_effect=interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_turn()
+        state = manager.load_state(self.paths)
+        self.assertEqual(state["active"], "b")
+        self.assertNotIn("pending_relay_switch", state)
+        token = manager.MANAGED_PROFILE_FILES[0]
+        self.assertEqual((Path(state["live_dir"]) / token).read_bytes(),
+                         (manager.account_dir(self.paths, "b") / ".gemini" / token).read_bytes())
+
+    def test_log_offsets_exclude_history(self):
+        log = self.home / ".gemini/antigravity-cli/cli.log"
+        log.write_text("weekly quota reached\n")
+        offsets = quota.log_offsets(self.home)
+        self.assertFalse(quota.new_quota_event(self.home, offsets))
+        with log.open("a") as out:
+            out.write("Individual quota reached\n")
+        self.assertTrue(quota.new_quota_event(self.home, offsets))
+        self.assertFalse(quota.new_quota_event(self.home, None))
+
+    def test_other_errors_are_not_quota(self):
+        for error, kind in [("HTTP 429", "rate_limit"), ("503", "overload"), ("UNAUTHENTICATED", "auth")]:
+            with self.assertRaises(quota.WorkerFailure) as exc:
+                response([{"event": "error", "error": {"message": error}}], None)
+            self.assertEqual(str(exc.exception), kind)
+            quota.failure_message(self.paths, self.home, self.bin, {}, {}, kind)
+        self.assertFalse(self.calls.exists())

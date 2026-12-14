@@ -1,0 +1,260 @@
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+from agy_cli_manager import manager
+from agy_cli_manager.relay import runtime, server
+from agy_cli_manager.relay.persistent import PersistentWorker, retire_idle
+from agy_cli_manager.relay.quota import WorkerFailure
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "Linux relay")
+class PersistentTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as listener:
+            try:
+                listener.bind(tmp + "/probe")
+                listener.listen(1)
+            except PermissionError:
+                raise unittest.SkipTest("Local Unix socket listeners denied by sandbox")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / ("deep" * 30)
+        self.paths = manager.build_paths(self.root)
+        manager.ensure_layout(self.paths)
+        self.binary = self.root / "worker"
+        self.binary.write_text(f"""#!{sys.executable}
+import json, os, sys, time
+from pathlib import Path
+from uuid import uuid4
+if "STALL" in os.environ:
+    time.sleep(15)
+sid = sys.argv[sys.argv.index("--conversation")+1] if "--conversation" in sys.argv else str(uuid4())
+print(json.dumps(dict(event="init", conversation_id=sid)), flush=True)
+for line in sys.stdin:
+    prompt = json.loads(line)["message"]["content"]
+    if prompt == "exit":
+        sys.exit(1)
+    if prompt == "hang":
+        time.sleep(15)
+    if prompt == "fail":
+        print(json.dumps(dict(event="result",result=dict(status="ERROR",error="weekly quota reached"))),flush=True)
+        continue
+    if prompt == "wrong":
+        sid = str(uuid4())
+    print(json.dumps(dict(event="result",result=dict(status="SUCCESS",conversation_id=sid,
+        response=str(os.getpid())+" "+prompt))),flush=True)
+""")
+        self.binary.chmod(0o700)
+        self.env = {"HOME": str(self.root)}
+        self.worker = self.make_worker()
+
+    def make_worker(self, idle=60):
+        worker = PersistentWorker(self.root, idle_seconds=idle)
+        self.addCleanup(worker.close)
+        return worker
+
+    def send(self, prompt, sid=None, *, worker=None, env=None, **kwargs):
+        return server.worker_turn(self.binary, prompt, sid, env or self.env,
+                                  persistent=worker or self.worker, **kwargs)
+
+    def test_reuse_large_prompt_and_restart_boundaries(self):
+        sid, reply = self.send("start")
+        pid = self.worker.proc.pid
+        self.assertEqual(reply, f"{pid} start")
+        prompt = "漢\n" * 26000
+        self.assertEqual(self.send(prompt, sid), (sid, f"{pid} " + prompt))
+        previous = self.worker.proc
+        self.send("model", sid, choices={"model": "gemini-test"})
+        self.assertIsNotNone(previous.poll())
+        previous = self.worker.proc
+        self.send("proxy", sid, env=dict(self.env, HTTPS_PROXY="http://localhost:1234"))
+        self.assertIsNotNone(previous.poll())
+        new, _ = self.send("new")
+        self.assertNotEqual(sid, new)
+        self.assertEqual(self.send("return", sid)[0], sid)
+
+    def test_credential_replacement_restarts_worker(self):
+        sid, _ = self.send("start")
+        proc = self.worker.proc
+        token = self.root / ".gemini/antigravity-cli/antigravity-oauth-token"
+        token.parent.mkdir(parents=True, exist_ok=True)
+        token.write_text("changed")
+        self.assertEqual(self.send("next", sid)[0], sid)
+        self.assertIsNotNone(proc.poll())
+
+    def test_saved_permission_edits_restart_before_next_turn(self):
+        settings = self.root / ".gemini/antigravity-cli/settings.json"
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        sid, _ = self.send("start")
+        for rule in ("allow", "deny", None):
+            old = self.worker.proc
+            if rule:
+                settings.write_text(json.dumps({"permissions": {rule: ["mcp(review/review_only)"]}}))
+            else:
+                settings.unlink()
+            self.assertEqual(self.send("next", sid)[0], sid)
+            self.assertIsNotNone(old.poll())
+            current = self.worker.proc
+            config = json.loads(settings.read_text()) if rule else {}
+            settings.write_text(json.dumps(dict(config, modelProvider="gemini"), indent=2))
+            self.send("same settings", sid)
+            self.assertIs(self.worker.proc, current)
+
+    def test_unavailable_control_socket_preserves_reply(self):
+        with patch.object(socket.socket, "bind", side_effect=PermissionError):
+            sid, reply = self.send("once")
+        self.assertTrue(reply.endswith(" once"))
+        self.assertIsNone(self.worker.proc)
+        self.assertEqual(self.send("next", sid)[0], sid)
+
+    def test_launcher_defaults_and_opt_out(self):
+        with patch.object(server, "resolve_agy_binary", return_value=str(self.binary)), \
+                patch.object(server, "run") as launch:
+            for args, options, expected in [([], {}, 300), (["-p", "hello"], {}, 0),
+                                            ([], {"worker_idle_seconds": 0}, 0),
+                                            ([], {"worker_idle_seconds": 45}, 45)]:
+                server.main(args, root=self.root, **options)
+                self.assertEqual(launch.call_args.args[-1].idle_seconds, expected)
+            with self.assertRaises(ValueError):
+                server.main([], root=self.root, worker_idle_seconds=-1)
+
+    def test_same_chat_moves_between_frontends(self):
+        other = self.make_worker()
+        sid, _ = self.send("start")
+        proc = self.worker.proc
+        self.send("second", sid, worker=other)
+        self.assertIsNotNone(proc.poll())
+        self.assertIsNone(self.worker.proc)
+        self.assertTrue(other.proc)
+        self.assertEqual(self.send("back", sid)[0], sid)
+        self.assertIsNone(other.proc)
+
+    def test_switch_reaps_all_before_profile_change(self):
+        other = self.make_worker()
+        self.send("one")
+        self.send("two", worker=other)
+        procs = [self.worker.proc, other.proc]
+        state = {"accounts": {}, "active": "a", "credential_backend": "file", "live_dir": None}
+        for name in ("a", "b"):
+            state["accounts"][name] = {"enabled": True}
+            folder = manager.account_dir(self.paths, name) / ".gemini/antigravity-cli"
+            folder.mkdir(parents=True)
+            (folder / "antigravity-oauth-token").write_text(json.dumps({"token": {"access_token": name}}))
+        manager.save_state(self.paths, state)
+        original = manager._copy_account_profile
+
+        def verify(*args):
+            self.assertTrue(all(proc.poll() is not None for proc in procs))
+            return original(*args)
+
+        with patch.object(manager, "_copy_account_profile", side_effect=verify) as copied:
+            manager.switch_account(self.paths, "b")
+            copied.assert_called_once()
+        self.assertEqual(manager.load_state(self.paths)["active"], "b")
+        self.assertEqual(list((self.root / "relay/idle").iterdir()), [])
+
+    def test_idle_expiry_and_feature_disable(self):
+        worker = self.make_worker(.1)
+        sid, _ = self.send("idle", worker=worker)
+        worker.thread.join(3)
+        self.assertIsNone(worker.proc)
+        self.send("resume", sid, worker=worker)
+        manager.update_features(self.paths, {"relay": False})
+        self.assertIsNone(worker.proc)
+
+    def test_cancel_busy_worker_by_request_only(self):
+        request = str(uuid4())
+        with runtime.Registration(self.root).active() as registration, ThreadPoolExecutor(1) as pool:
+            self.worker.registration = registration
+            reader, writer = socket.socketpair()
+            with reader, writer, registration.cancellable(request, reader):
+                turn = Mock(request=request, stop=None, checkpoint=None)
+                turn.initialized.side_effect = lambda sid: runtime.cancel(self.root, request)
+                with self.assertRaises(ValueError):
+                    runtime.cancel(self.root, request)
+                future = pool.submit(self.send, "hang", peer=reader, turn=turn, timeout=3)
+                with self.assertRaises(ConnectionAbortedError):
+                    future.result(timeout=2)
+                reader.sendall(b"review")
+                self.assertEqual(writer.recv(6), b"review")
+            self.assertIsNone(self.worker.proc)
+            self.assertFalse(runtime.workers(self.root))
+            self.assertFalse(list(registration.directory.glob("*.cancel")))
+            with self.assertRaises(ValueError):
+                runtime.cancel(self.root, request)
+
+    def test_timeout_disconnect_and_uncertain_errors_stop_worker(self):
+        for prompt, error in (("hang", subprocess.TimeoutExpired), ("exit", WorkerFailure),
+                              ("fail", WorkerFailure), ("wrong", ValueError)):
+            with self.subTest(prompt=prompt):
+                sid, _ = self.send("start")
+                with self.assertRaises(error):
+                    self.send(prompt, sid, timeout=.3)
+                self.assertIsNone(self.worker.proc)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.send("x" * 110000, env=dict(self.env, STALL="1"), timeout=.3)
+        reader, writer = socket.socketpair()
+        writer.close()
+        with reader, self.assertRaises(ConnectionAbortedError):
+            self.send("hang", peer=reader, timeout=1)
+        self.assertIsNone(self.worker.proc)
+
+    def test_frontend_exception_requires_live_registration_and_private_namespaces(self):
+        entry = self.root / "process"
+        app = entry / "root/app"
+        app.mkdir(parents=True)
+        (app / "agy").touch()
+        (entry / "exe").symlink_to(app / "agy")
+        (entry / "ns").mkdir()
+        for name in ("mnt", "pid", "net"):
+            (entry / "ns" / name).touch()
+        reg = runtime.Registration(self.root / "relay/other-workspace")
+        path = app / "relay.sock"
+        from agy_cli_manager.relay.persistent import _address
+        with socket.socket(socket.AF_UNIX) as sock, _address(app, path.name) as address:
+            sock.bind(address)
+            with reg.active():
+                self.assertFalse(runtime.isolated_frontend(entry, self.root))
+                reg.bind_frontend(path)
+                self.assertTrue(runtime.isolated_frontend(entry, self.root))
+                self.assertFalse(runtime.isolated_frontend(entry, self.root / "another"))
+                for name in ("mnt", "pid", "net"):
+                    ns = entry / "ns" / name
+                    ns.unlink()
+                    self.assertFalse(runtime.isolated_frontend(entry, self.root))
+                    ns.symlink_to(Path("/proc/self/ns") / name)
+                    self.assertFalse(runtime.isolated_frontend(entry, self.root))
+                    ns.unlink()
+                    ns.touch()
+                reg.publish({"pid": 1234, "state": "busy"})
+                self.assertTrue(runtime.isolated_frontend(entry, self.root))
+                (entry / "exe").unlink()
+                (entry / "exe").touch()
+                self.assertFalse(runtime.isolated_frontend(entry, self.root))
+                (entry / "exe").unlink()
+                (entry / "exe").symlink_to(app / "agy")
+            reg.slot.touch()
+            reg.publish()
+            self.assertFalse(runtime.isolated_frontend(entry, self.root))
+
+    def test_stale_socket_is_recovered(self):
+        self.send("start")
+        path = self.root / "relay/idle"
+        self.worker.close()
+        with socket.socket(socket.AF_UNIX) as listener:
+            from agy_cli_manager.relay.persistent import _address
+            with _address(path, str(uuid4())) as address:
+                listener.bind(address)
+        retire_idle(self.root)
+        self.assertEqual(list(path.iterdir()), [])

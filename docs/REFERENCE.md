@@ -1,0 +1,201 @@
+# Automation reference
+
+[README](../README.md) · [User guide](../GUIDE.md) · [Relay guide](RELAY.md)
+
+Use `agy-cli-manager [--root PATH] COMMAND [--json]`. Put `--root` before
+the command and `--json` after the subcommand that supports it. The default
+manager root is `~/.agy-cli-manager`. Check `live_dir` separately before
+switching accounts. Two manager roots can point at the same live AGY home.
+
+Read JSON from standard output and diagnostics from standard error. Inspect
+the result even on exit code 0. A routing decision can succeed without
+finding an account. Invalid arguments generally exit 2. Treat raw output
+as private because it can include identities, paths, proxy URLs and errors.
+
+## Read local state
+
+```bash
+agy-cli-manager status --json
+agy-cli-manager switch-runtime --json
+agy-cli-manager switch-history --limit 10 --json
+agy-cli-manager switch-policy --json
+agy-cli-manager quota-policy --json
+```
+
+`status` reads local data. It reports one `active` account name or `null`
+and an `accounts` object keyed by account name. Use `accounts[active]` only
+when the active name exists. Each account has separate groups of fields.
+
+| Information | Fields |
+| --- | --- |
+| Account selection | `enabled`, `status`, `cooldown_until`, `family_cooldowns`, `fail_count`, `last_error` |
+| Health | `health_status` (derived), `stored_health_status`, `last_live_check_at`, `last_live_check_error` |
+| Refresh scheduling | `next_live_check_at`, `refresh_policy_seconds`, `refresh_fail_count` |
+| Quota | `usage_families`, `usage_source`, `quota_pools`, `quota_pools_refreshed_at`, `quota_evaluation` |
+
+For example, `usage_families.gemini.weekly.value` is the percentage
+**remaining**. Both `gemini` and `other` have `short` (five-hour) and
+`weekly` windows with `status`, `value` and `reset_at`. Preserve `null` as
+unknown. Zero is a valid reading. Older callers can read Gemini windows
+from `usage_windows` and the short window from `usage_status`, `usage_value`
+and `reset_at`.
+
+Use `switch_runtime.status` to coordinate callers after a failover.
+
+| Value | Caller action |
+| --- | --- |
+| `idle` | Check `active` before starting work. |
+| `switching` | Wait and read the state again before submitting work. |
+| `ready` | Read the new `active` account and restart any directly launched AGY process that still has the previous credentials. |
+| `no_account` | Pause work until an eligible account is available. |
+
+If `pending_relay_switch` is set, pause work until an operator confirms the
+active profile with `agy-cli-manager switch NAME`. See [relay recovery](RELAY.md).
+
+## Decide where to send a request
+
+Choose one operation before starting work. Both can change the active
+profile for all callers using this manager.
+
+- `ensure-active --family gemini --json` checks the required family's
+  quota, account health and refresh failures. In manual mode it returns
+  the current selection without evaluating the policy unless you pass
+  `--force`. Check `active`, `triggered`, `reason` and `switched_to`.
+- `resolve-route` chooses an account and a model family. Use this when the
+  caller can select a concrete model based on `selected_family`.
+
+```bash
+agy-cli-manager resolve-route --family gemini --fallback-strategy same-account-first --json
+```
+
+The two families are `gemini` and `other`. Routing tries the current
+account with the requested family first. `--fallback-strategy` overrides
+the saved strategy for this request.
+
+| Strategy | Next choices, in order |
+| --- | --- |
+| `same-family-first` (default) | Another account with the requested family, current account with the alternate family, then another account with the alternate family |
+| `same-account-first` | Current account with the alternate family, another account with the requested family, then another account with the alternate family |
+| `strict-family` | Another account with the requested family only |
+
+Branch on `outcome` before using `active` and `selected_family`.
+
+| Outcome | Meaning |
+| --- | --- |
+| `active_ready` | The current account can serve the requested family according to local state. |
+| `family_fallback` | Use the alternate family on the current account. |
+| `account_switch` | The manager activated another account for the requested family. |
+| `account_and_family_fallback` | Both the account and family changed. |
+| `switch_required` | Manual mode prevented activation. Treat `recommended_account` and `selected_family` as a proposal. |
+| `no_route` | Stop. The manager found no eligible route and `selected_family` is `null`. |
+
+Use `--force-switch` only to authorize an account change for this call.
+A route can be eligible with unknown usage. A real request can still fail.
+
+## Report a quota failure
+
+For an independently managed request, serialize failure reports and check
+that the failed account is still active. `rotate-after-failure` acts on the
+account active **at call time**. Let the relay handle its own failures.
+
+```bash
+agy-cli-manager rotate-after-failure --reason quota --family gemini \
+  --cooldown-minutes 60 --trigger my-app --request-id task-42 --json
+```
+
+Specifying `--family` scopes the cooldown to that family. Omitting it
+applies an account-wide cooldown. In `auto` mode the manager looks for a
+replacement. In `manual` mode it clears the selection and leaves activation
+to the operator unless you supply `--force-switch`.
+
+| `outcome` | Next step |
+| --- | --- |
+| `switched` | Use `active` after checking whether the interrupted task can safely resume. |
+| `already_switched` | Use `active`. A recent matching switch was reused and `switched_to` is `null`. |
+| `no_candidate` | Pause for an eligible account or manual activation. |
+| `no_active`, `active_missing` | Recheck the selection and saved profiles. |
+
+The short deduplication window matches the failure reason and family.
+`--request-id` is for tracing. Check for completed tool actions before
+retrying an interrupted request.
+
+For log-based detection, `watch --once --no-rotate --json` checks new
+log data without switching. The watcher normally starts at the end of a
+new log. If `log_watch.restart_required` is true after a switch, restart
+the directly launched AGY process, then run `ack-restart --json`.
+
+## Schedule usage checks
+
+| Command | Behavior |
+| --- | --- |
+| `quota-pools [NAME] --json` | Reads cached pools. Add `--refresh` to query AGY. |
+| `refresh-usage [NAME] --json` | Runs a live refresh for the named or active account. Returns `usage_families` and nullable plan and credit details. |
+| `refresh-due --json` | Refreshes at most one due account, preferring the active account. If `refreshed` is false, inspect `reason` for `no_due_account` or `auto_refresh_disabled`. |
+| `models [NAME] --json` | Runs AGY and returns a `models` array for the named or active account. |
+
+Use `update-meta` when your application already has an observation to save.
+For example, this stores a known short-window reading of 42% remaining.
+
+```bash
+agy-cli-manager update-meta account1 --short-usage-status known --short-usage-value 42 --json
+```
+
+## Monitor the optional relay
+
+Run these commands from the workspace where the relay was launched.
+
+```bash
+agy-cli-manager relay status --json
+agy-cli-manager relay workers --json
+agy-cli-manager relay sessions --json
+agy-cli-manager relay history --json
+agy-cli-manager relay graceful --mode auto --family gemini --window weekly \
+  --threshold 10 --wait hold --preview --json
+```
+
+- `status` counts `frontends`, `workers`, `busy_workers` and `idle_workers`
+  in this workspace. Account state and switch decisions span workspaces
+  under the same root. Check `active_account`, `quota_fresh`, `switch_pending`
+  and `history_migration_pending` before starting work.
+- `workers` lists running processes under `workers`. `sessions` maps
+  `frontend_id` to `conversation_id` under `sessions`, with `checkpoint_at`,
+  `completed_turns` and `pending_request`. `history` returns `conversations`.
+  Review uncertain tool effects before acknowledgment. The command
+  `relay acknowledge REQUEST_ID --json` returns `replayed: false`.
+- The preview reports `rule` and `matches` with `saved` set to false.
+  `graceful_switch` in the status report can be `idle`, `waiting` or
+  `blocked`. While waiting, `graceful_wait` indicates whether new prompts
+  are held (`hold`) or accepted until all workers are idle (`idle`).
+- `relay switch --json` requests a graceful switch. Inspect `status` for
+  `switched`, `waiting`, `cancelled` or `blocked`. A blocked request exits
+  1. Read `switch_blocked_reason` and `switch_blocked_reset_at` from relay
+  status before retrying. Use `relay switch --cancel --json` to cancel a
+  pending request. It returns `idle` if nothing is waiting.
+
+## Python API
+
+Import public helpers from `agy_cli_manager`. This example reads cached
+quota without launching AGY or changing accounts.
+
+```python
+from agy_cli_manager import build_paths, default_root, get_status_snapshot
+
+paths = build_paths(default_root())
+snapshot = get_status_snapshot(paths)
+account = snapshot["accounts"].get(snapshot["active"])
+if account and not snapshot["pending_relay_switch"]:
+    window = account["usage_families"]["gemini"]["weekly"]
+    print(window["status"], window["value"], window["reset_at"])
+```
+
+The following calls use the same manager state as the CLI. The first
+three can change the active account.
+
+| Call | Result |
+| --- | --- |
+| `ensure_active_account(paths, required_family="gemini")` | Inspect `.active`, `.triggered` and `.reason`. |
+| `resolve_route(paths, "gemini", fallback_strategy="strict-family")` | A `RouteResult` with `.outcome`, `.active` and `.selected_family`. |
+| `rotate_after_failure(paths, reason="quota", required_family="gemini")` | A `RotationResult` with `.outcome`, `.active` and `.switched_to`. |
+| `pick_due_refresh_account(paths)` | A candidate name or `None`. |
+| `refresh_due_account(paths)` | A live refresh result or `None`. |
+| `get_switch_policy(paths)`, `get_quota_policy(paths)`, `get_features(paths)` | Current policy and feature dictionaries. |

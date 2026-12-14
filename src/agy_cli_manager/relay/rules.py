@@ -1,0 +1,112 @@
+"""Local, manager-wide rules for requesting a graceful relay switch."""
+import sys
+
+from agy_cli_manager import manager
+from agy_cli_manager.quota_policy import normalize_policy, timestamp
+from . import coordination
+
+
+DEFAULT = dict(mode="manual", family="gemini", window="either",
+               threshold_percent=manager.DEFAULT_SHORT_SWITCH_THRESHOLD_PERCENT, wait="hold")
+CHOICES = {
+    "mode": ("manual", "auto"),
+    "family": manager.USAGE_FAMILY_NAMES,
+    "window": ("either", *manager.USAGE_WINDOW_NAMES),
+    "wait": ("hold", "idle"),
+}
+
+
+def _percent(value):
+    return type(value) in (int, float) and 0 <= value <= 100
+
+
+def validate(rule):
+    if not isinstance(rule, dict) or rule.keys() != DEFAULT.keys():
+        raise ValueError("Invalid graceful relay rule fields.")
+    for key, options in CHOICES.items():
+        if rule[key] not in options:
+            raise ValueError(f"Invalid graceful relay {key}.")
+    if not _percent(rule["threshold_percent"]):
+        raise ValueError("The graceful relay threshold must be between 0 and 100.")
+    return dict(rule, threshold_percent=float(rule["threshold_percent"]))
+
+
+def get_rule(state):
+    """A damaged saved rule must never enable automatic switching."""
+    try:
+        return validate(state.get("relay_graceful", DEFAULT))
+    except ValueError:
+        return DEFAULT.copy()
+
+
+def matches(state, rule, now=None):
+    """Check the active account's cached quota, including for manual warnings."""
+    return low_reading(state, rule, now) is not None
+
+
+def low_reading(state, rule, now=None):
+    """Return the lowest matching (window, percentage) from fresh local data."""
+    try:
+        rule = validate(rule)
+    except ValueError:
+        return None
+    active, accounts = state.get("active"), state.get("accounts")
+    if not isinstance(active, str) or not active or not isinstance(accounts, dict):
+        return None
+    meta = accounts.get(active)
+    if not isinstance(meta, dict):
+        return None
+    now = now or manager.utc_now()
+    checked = timestamp(meta.get("quota_pools_refreshed_at"))
+    max_age = normalize_policy(state.get("quota_policy"))["max_age_seconds"]
+    if not checked or not now.tzinfo or not 0 <= (now - checked).total_seconds() <= max_age:
+        return None
+    windows = manager._usage_windows_for_family(meta, rule["family"])
+    lowest = None
+    for name, window in windows.items():
+        if rule["window"] not in ("either", name):
+            continue
+        value = window["value"]
+        reset = timestamp(window["reset_at"])
+        if (window["status"] == "known" and _percent(value)
+                and value <= rule["threshold_percent"] and reset and reset > now):
+            if lowest is None or value < lowest[1]:
+                lowest = name, value
+    return lowest
+
+
+def configure(paths, *, preview=False, **changes):
+    """Merge edits under relay admission so active turns can keep running."""
+    lock = coordination.admission if sys.platform.startswith("linux") else manager.manager_lock
+    with lock(paths):
+        state = manager.load_state(paths)
+        manager.require_feature(state, "relay")
+        current = get_rule(state)
+        rule = validate({**current, **changes})
+        saved = bool(changes) and not preview
+        if saved:
+            if rule != current:
+                state.pop("relay_graceful_suppressed", None)
+                pending = state.get("relay_graceful_pending")
+                if isinstance(pending, dict) and pending.get("automatic"):
+                    state.pop("relay_graceful_pending")
+            state["relay_graceful"] = rule
+            manager.save_state(paths, state)
+        return dict(rule=rule, matches=matches(state, rule), preview=preview, saved=saved)
+
+
+def describe(rule):
+    family = "Gemini" if rule["family"] == "gemini" else "Claude/GPT"
+    window = {"short": "the five-hour", "weekly": "the weekly", "either": "either the five-hour or weekly"}
+    condition = (f"fresh cached usage shows {rule['threshold_percent']:g}% or less {family} quota remaining "
+                 f"in {window[rule['window']]} window")
+    if rule["mode"] == "manual":
+        action = f"Manual mode. Warn when {condition}. Use /relay switch at any time."
+    else:
+        action = (f"Automatic mode. Request a switch when {condition}.\n"
+                  "This requires shared history and automatic switching enabled in the manager. "
+                  "With auto-refresh enabled, the relay may make throttled usage checks between turns.")
+    wait = ("hold new prompts until current turns finish and the switch is resolved."
+            if rule["wait"] == "hold" else
+            "keep accepting prompts until all workers are idle together. Continuous traffic may delay the switch indefinitely.")
+    return f"{action}\nWhile a switch is pending, {wait}"

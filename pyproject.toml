@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agy-cli-manager"
-version = "0.2.5"
+version = "0.3.0"
 description = "Active-standby account manager for Antigravity CLI"
 requires-python = ">=3.10"
 readme = "README.md"
@@ -12,6 +12,11 @@ authors = [
   { name = "zcop" }
 ]
 dependencies = []
+
+[project.urls]
+Repository = "https://github.com/zcop/agy-cli-manager"
+Documentation = "https://github.com/zcop/agy-cli-manager/blob/main/GUIDE.md"
+Changelog = "https://github.com/zcop/agy-cli-manager/blob/main/CHANGELOG.md"
 
 [project.scripts]
 agy-cli-manager = "agy_cli_manager.cli:main"

@@ -1,0 +1,130 @@
+"""Single-use frontend questions and independent host confirmation for ACP."""
+import json
+import select
+import shlex
+import socket
+import sys
+from time import monotonic
+from uuid import UUID, uuid4
+
+from agy_cli_manager.manager import default_root
+from .coordination import SwitchInterrupted
+from .persistent import _address
+
+
+def _wait(reads, deadline, stop):
+    if stop is not None:
+        reads.append(stop)
+    ready = select.select(reads, [], [], max(0, deadline - monotonic()))[0]
+    if stop in ready:
+        raise SwitchInterrupted
+    return ready
+
+
+def _line(channel, deadline, peer=None, *, stop=None):
+    data = bytearray()
+    while len(data) <= 65536:
+        reads = [channel] if peer is None else [channel, peer]
+        ready = _wait(reads, deadline, stop)
+        if peer in ready:
+            raise ConnectionAbortedError("Frontend closed")
+        if not ready:
+            raise TimeoutError("Decision timed out")
+        chunk = channel.recv(65536)
+        if not chunk:
+            raise ConnectionAbortedError("Decision channel closed")
+        data.extend(chunk)
+        if b"\n" in data:
+            if data.count(b"\n") != 1 or not data.endswith(b"\n"):
+                raise ValueError("Ambiguous reply")
+            return json.loads(data)
+    raise ValueError("Oversized reply")
+
+
+def _send(channel, message):
+    channel.sendall(json.dumps(message).encode() + b"\n")
+
+
+def ask(peer, args, deadline, *, stop=None):
+    """Only one question with a fixed set of single-select options is supported."""
+    questions = args.get("questions")
+    if not isinstance(questions, list) or len(questions) != 1:
+        raise ValueError("Expected one question")
+    question = questions[0]
+    options = question.get("options")
+    if (question.get("is_multi_select") or not isinstance(question.get("question"), str)
+            or not question["question"].strip()
+            or any(not c.isprintable() and c != "\n" for c in question["question"])
+            or not isinstance(options, list) or not 2 <= len(options) <= 20
+            or not all(isinstance(value, str) and value.strip() == value and value
+                       and value.isprintable() and value != "User Skipped" for value in options)
+            or len(set(options)) != len(options) or len(json.dumps(args)) > 16000):
+        raise ValueError("Unsupported question")
+    key = str(uuid4())
+    _send(peer, {"picker": args, "id": key})
+    reply = _line(peer, deadline, stop=stop)
+    if not isinstance(reply, dict) or reply.get("picker") != key:
+        raise ValueError("Unrelated picker response")
+    for value in options:
+        if reply.get("answer") == "A1: " + value:
+            return value
+    return None
+
+
+def permission(peer, root, call, deadline, progress=None, *, stop=None):
+    """Picker text alone never authorizes execution. Only an exact allow-once is supported."""
+    if not isinstance(call.get("name"), str) or not isinstance(call.get("rawInput"), dict):
+        return "cancelled"
+    operation = json.dumps({"tool": call["name"], "arguments": call["rawInput"]}, ensure_ascii=True)
+    if len(operation) > 3500:
+        return "cancelled"
+    key = str(uuid4())
+    directory = root / "relay" / "confirm"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with socket.socket(socket.AF_UNIX) as listener, _address(directory, key) as address:
+        listener.bind(address)
+        try:
+            listener.listen(1)
+            prefix = ["agy-cli-manager"]
+            if root != default_root().resolve():
+                prefix.extend(["--root", str(root)])
+            command = shlex.join([*prefix, "relay", "confirm", key])
+            label = (f"Backend permission request {operation}\n"
+                     "Allow once requires a separate terminal confirmation.")
+            choice = ask(peer, {"questions": [{"question": label, "options": ["Deny", "Allow once"]}]}, deadline, stop=stop)
+            if choice != "Allow once":
+                return "reject_once" if choice == "Deny" else "cancelled"
+            if progress:
+                progress("confirmation")
+            _send(peer, {"delta": f"Review in another terminal to allow once:\n{command}\n"})
+            ready = _wait([listener, peer], deadline, stop)
+            if peer in ready or listener not in ready:
+                return "cancelled"
+            client, _ = listener.accept()
+            with client:
+                _send(client, {"id": key, "operation": operation})
+                if _line(client, deadline, peer, stop=stop) != {"allow": key}:
+                    return "cancelled"
+                return "allow_once"
+        finally:
+            (directory / key).unlink(missing_ok=True)
+
+
+def confirm(root, key):
+    """The second terminal must be outside the isolated frontend and manager lock."""
+    key = str(UUID(key))
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise ValueError("Confirmation requires a human terminal.")
+    try:
+        with socket.socket(socket.AF_UNIX) as client, _address(root / "relay/confirm", key) as address:
+            client.settimeout(5)
+            client.connect(address)
+            request = _line(client, monotonic() + 10)
+            if request["id"] != key or not request["operation"].isascii() or not request["operation"].isprintable():
+                raise ValueError("Unexpected permission request")
+            print("Review this single backend operation carefully.\n" + request["operation"])
+            answer = input("Type ALLOW to authorize once, or press Enter to cancel: ")
+            _send(client, {"allow": key if answer == "ALLOW" else None})
+            return answer == "ALLOW"
+    except (OSError, EOFError, KeyError, TypeError, AttributeError) as exc:
+        raise ValueError("No matching pending approval. Check the manager root and request ID.") from exc

@@ -1,5 +1,16 @@
 # Changelog
 
+[Project overview](README.md) · [User guide](GUIDE.md)
+
+## v0.3.0 - 2026-12-14
+
+- Add an optional [Linux relay](docs/RELAY.md) that keeps the native AGY frontend open while backend workers change accounts. The standalone manager continues to work without the relay.
+- Coordinate manual and automatic graceful switches across workspaces. On verified exhaustion, optional failover can resume eligible conversations with one `continue`.
+- Pause new work if no replacement qualifies or activation fails. Preserve uncertain turns for review and prevent replay of held prompts after recovery.
+- Add workspace chat history, restartable history sharing with backups, and optional tool decision forwarding. Reject unsupported execution and permission overrides before launch.
+- Add independent controls for the dashboard, scheduled usage checks, log watcher and relay. Show selected quota pools with matching colors in the dashboard.
+- Move setup and everyday commands to the [user guide](GUIDE.md) and document [CLI, JSON and Python integrations](docs/REFERENCE.md).
+
 ## v0.2.5 - 2026-12-13
 
 - Fix weekly Gemini quota appearing in the five-hour column. The dashboard, CLI and failover now use the same quota response.

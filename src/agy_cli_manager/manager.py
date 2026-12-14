@@ -231,6 +231,47 @@ def manager_lock(paths: ManagerPaths):
                     fcntl.flock(f.fileno(), fcntl.LOCK_UN)
 
 
+OPTIONAL_FEATURES = {
+    "dashboard": "Account and proxy dashboards",
+    "log-watch": "Quota log monitoring",
+    "auto-refresh": "Scheduled usage refresh",
+    "relay": "Foreground chat relay",
+}
+
+
+def _feature_flags(state: dict) -> dict[str, bool]:
+    # Missing settings retain the existing commands and scheduling behavior.
+    raw = state.get("features")
+    saved = raw if isinstance(raw, dict) else {}
+    return {"accounts": True, **{name: saved.get(name, True) is True for name in OPTIONAL_FEATURES}}
+
+
+def get_features(paths: ManagerPaths) -> dict[str, bool]:
+    return _feature_flags(load_state(paths))
+
+
+def update_features(paths: ManagerPaths, changes: dict[str, bool]) -> dict[str, bool]:
+    """Apply a complete set of requested changes atomically, preserving other settings."""
+    for name, enabled in changes.items():
+        if name == "accounts":
+            raise ValueError("Account management is always enabled.")
+        if name not in OPTIONAL_FEATURES or type(enabled) is not bool:
+            raise ValueError(f"Invalid feature or setting: {name}")
+    with manager_lock(paths):
+        state = load_state(paths)
+        saved = state.get("features")
+        if changes.get("relay") is False:
+            _stop_idle_relay_workers(paths)
+        state["features"] = {**(saved if isinstance(saved, dict) else {}), **changes}
+        save_state(paths, state)
+        return _feature_flags(state)
+
+
+def require_feature(state: dict, name: str) -> None:
+    if not _feature_flags(state)[name]:
+        raise ValueError(f"{name} is disabled. Run agy-cli-manager features enable {name}.")
+
+
 def load_state(paths: ManagerPaths) -> dict:
     ensure_layout(paths)
     with paths.state_file.open("r", encoding="utf-8") as f:
@@ -636,7 +677,7 @@ def _restore_file(path: Path, snapshot: tuple[bool, bytes | None]) -> None:
         path.unlink(missing_ok=True)
 
 
-def _agy_processes_running() -> list[str]:
+def _agy_processes_running(*, relay_root: Path | None = None) -> list[str]:
     if not sys.platform.startswith("linux"):
         return []
     running: list[str] = []
@@ -649,6 +690,11 @@ def _agy_processes_running() -> list[str]:
         except (OSError, UnicodeError):
             continue
         if name.lower() in {"agy", "agy.exe"}:
+            if relay_root is not None:
+                from agy_cli_manager.relay.runtime import isolated_frontend
+
+                if isolated_frontend(entry, relay_root):
+                    continue
             running.append(f"{name} pid={entry.name}")
     return running
 
@@ -1543,6 +1589,8 @@ def resolve_route(
 def pick_due_refresh_account(paths: ManagerPaths) -> str | None:
     with manager_lock(paths):
         state = sync_state_from_disk(paths, load_state(paths))
+        if not _feature_flags(state)["auto-refresh"]:
+            return None
         now = utc_now()
         active_name = state.get("active")
         if active_name:
@@ -1728,6 +1776,8 @@ def refresh_due_account(
     agy_binary: str | None = None,
     warmup_timeout_seconds: int = 45,
 ) -> UsageRefreshResult | None:
+    if not get_features(paths)["auto-refresh"]:
+        return None
     ensure_active_account(paths)
     target = pick_due_refresh_account(paths)
     if target is None:
@@ -2422,12 +2472,13 @@ def refresh_account_quota_pools(
 
 def _refresh_native_locked(
     paths: ManagerPaths, account_name: str, resolved_binary: str, timeout_seconds: int,
+    *, environment: dict | None = None,
 ) -> UsageRefreshResult:
     """Save a single agy response for the table, pool view and both policy modes."""
     source_home = account_dir(paths, account_name)
     if not profile_has_login_artifacts(source_home / ".gemini"):
         raise ValueError(f"Saved account has no usable credential: {account_name}")
-    env = os.environ.copy()
+    env = (os.environ if environment is None else environment).copy()
     env["HOME"] = str(source_home)
     for variable, directory in (
         ("XDG_CONFIG_HOME", ".config"), ("XDG_DATA_HOME", ".local/share"),
@@ -2757,19 +2808,27 @@ def save_account_profile(paths: ManagerPaths, name: str, source_dir: Path, overw
         raise ValueError(f"Profile source is missing required auth files: {profile_source}")
 
     target = account_dir(paths, name)
-    target_exists = target.exists()
-    if target_exists and not overwrite:
-        raise ValueError(f"Account already exists: {name}")
-    if target_exists:
-        _clear_directory(target)
-    else:
-        target.mkdir(parents=True, exist_ok=False)
-    _copy_account_profile(home_source, target)
-    identity = _best_effort_saved_profile_identity(target)
-
     with manager_lock(paths):
         state = load_state(paths)
+        _require_confirmed_profile(state)
+        _require_stable_history(state)
+        target_exists = target.exists()
+        if target_exists:
+            if not overwrite:
+                raise ValueError(f"Account already exists: {name}")
+            if state.get("active") == name:
+                _stop_idle_relay_workers(paths)
+            _clear_directory(target)
+        else:
+            target.mkdir(parents=True, exist_ok=False)
+        _copy_account_profile(home_source, target)
+        identity = _best_effort_saved_profile_identity(target)
+
         state = sync_state_from_disk(paths, state)
+        if state.get("shared_conversations"):
+            from agy_cli_manager.relay.shared import history_home
+
+            history_home(paths, state, target, create=True)
         previous_meta = state["accounts"].get(name, {})
         state["accounts"][name] = {
             "enabled": previous_meta.get("enabled", True),
@@ -2818,6 +2877,8 @@ def add_account(paths: ManagerPaths, name: str, source_dir: Path) -> None:
 def import_current(paths: ManagerPaths, name: str, source_dir: Path | None = None) -> None:
     with manager_lock(paths):
         state = sync_state_from_disk(paths, load_state(paths))
+        _require_confirmed_profile(state)
+        _require_stable_history(state)
         live_dir = source_dir or get_live_dir(state)
         if live_dir is None:
             raise ValueError("No source_dir provided and no live_dir configured.")
@@ -2840,6 +2901,25 @@ def _copy_active_runtime(paths: ManagerPaths, name: str) -> None:
     _copy_account_profile(src, paths.runtime_dir)
 
 
+SWITCH_RECOVERY_MESSAGE = (
+    "An interrupted relay switch left credentials unconfirmed. "
+    "Run agy-cli-manager switch NAME to reapply the intended profile."
+)
+
+
+def _require_confirmed_profile(state: dict) -> None:
+    if state.get("pending_relay_switch"):
+        raise ValueError(SWITCH_RECOVERY_MESSAGE)
+
+
+def _require_stable_history(state: dict) -> None:
+    """Preserve the inputs needed to resume an interrupted history migration."""
+    if "relay_history_migration" in state:
+        from agy_cli_manager.relay.shared import RESUME
+
+        raise ValueError(RESUME)
+
+
 def _sync_runtime_to_live_dir(paths: ManagerPaths, state: dict) -> None:
     live_dir = get_live_dir(state)
     if live_dir is None:
@@ -2847,18 +2927,31 @@ def _sync_runtime_to_live_dir(paths: ManagerPaths, state: dict) -> None:
     _copy_account_profile(paths.runtime_dir, live_dir.parent)
 
 
-def _activate_account_locked(paths: ManagerPaths, state: dict, name: str) -> dict:
+def _stop_idle_relay_workers(paths: ManagerPaths) -> None:
+    """Before replacing credentials, let each relay reap its own idle worker."""
+    if sys.platform.startswith("linux") and (paths.root / "relay/idle").is_dir():
+        from agy_cli_manager.relay.persistent import retire_idle
+
+        try:
+            retire_idle(paths.root)
+        except OSError as exc:
+            raise ValueError("Could not confirm idle relay worker shutdown. Retry the switch.") from exc
+
+
+def _activate_account_locked(paths: ManagerPaths, state: dict, name: str, *, relay_switch=None) -> dict:
+    _require_confirmed_profile(state)
     source_home = account_dir(paths, name)
     source_profile = _resolve_profile_source(source_home)
     if not source_home.exists() or not profile_has_login_artifacts(source_profile):
         raise ValueError(f"Account {name} is missing required auth files")
 
+    _stop_idle_relay_workers(paths)
     live_dir = get_live_dir(state)
     backend = _effective_credential_backend(state)
-    if backend == "secret-service" and _agy_processes_running():
+    if backend == "secret-service" and _agy_processes_running(relay_root=paths.root):
         raise ValueError(
             "Refusing to switch the Linux Secret Service credential while agy is running. "
-            "Exit agy and retry; the next chatbox worker will coordinate this automatically."
+            "Close independent or unverified agy sessions and retry."
         )
 
     source_token = source_profile / MANAGED_PROFILE_FILES[0]
@@ -2879,6 +2972,10 @@ def _activate_account_locked(paths: ManagerPaths, state: dict, name: str) -> dic
     else:
         source_blob = None
 
+    # Publish intent only after preflight. The final state replacement commits
+    # the new account and removes the marker together. No token is journaled.
+    if relay_switch is not None:
+        save_state(paths, dict(state, pending_relay_switch=relay_switch))
     try:
         if source_blob is not None:
             from agy_cli_manager.credential_store import write_linux_live_credential
@@ -2888,19 +2985,25 @@ def _activate_account_locked(paths: ManagerPaths, state: dict, name: str) -> dic
             _copy_account_profile(source_home, live_dir.parent)
         _copy_account_profile(source_home, paths.runtime_dir)
     except BaseException:
+        restored = True
         if backend == "secret-service" and live_dir is not None:
             from agy_cli_manager.credential_store import restore_linux_live_credential
 
             try:
                 restore_linux_live_credential(secret_snapshot)
             except BaseException:
-                pass
+                restored = False
         if live_token is not None and live_snapshot is not None:
             _restore_file(live_token, live_snapshot)
         _restore_file(runtime_token, runtime_snapshot)
+        if relay_switch is not None and restored:
+            save_state(paths, state)
         raise
 
     state["active"] = name
+    # A request to leave the old profile cannot authorize a later switch.
+    state.pop("relay_graceful_pending", None)
+    state.pop("relay_switch_pause", None)
     return sync_state_from_disk(paths, state)
 
 
@@ -2917,7 +3020,18 @@ def switch_account(paths: ManagerPaths, name: str) -> str:
             raise ValueError(f"Account is in cooldown until {cooldown_until.isoformat()}: {name}")
 
         previous = state.get("active")
+        # Only an explicit selection resolves an interrupted relay activation.
+        # A failed retry leaves the on-disk marker in place.
+        pending = state.pop("pending_relay_switch", None)
         state = _activate_account_locked(paths, state, name)
+        if pending:
+            details = dict(reason=pending.get("reason", "quota"), trigger="relay-recovery", request_id=pending["request_id"],
+                           required_family=pending["required_family"], previous_active=pending["previous_active"],
+                           active=name)
+            _mark_switch_runtime(state, status="ready", started_at=pending["started_at"],
+                                 completed_at=utc_now().isoformat(), **details)
+            _append_switch_history(state, outcome="recovered", cooldown_minutes=0,
+                                   switched_to=name if name != pending["previous_active"] else None, **details)
         save_state(paths, state)
         return previous or ""
 
@@ -2979,6 +3093,7 @@ def get_status_snapshot(paths: ManagerPaths) -> dict:
     active_name = state.get("active")
     active_meta = state["accounts"].get(active_name) if active_name else None
     return {
+        "features": _feature_flags(state),
         "root": str(paths.root),
         "runtime_dir": str(paths.runtime_dir),
         "lock_file": str(paths.lock_file),
@@ -2990,6 +3105,7 @@ def get_status_snapshot(paths: ManagerPaths) -> dict:
         "switch_policy": _state_switch_policy(state),
         "quota_policy": _quota_policy(state.get("quota_policy")),
         "switch_runtime": _normalize_switch_runtime(state.get("switch_runtime")),
+        "pending_relay_switch": state.get("pending_relay_switch"),
         "switch_history": _normalize_switch_history(state.get("switch_history")),
         "log_watch": get_log_watch_snapshot(paths),
         "accounts": snapshot_accounts,
@@ -3027,6 +3143,7 @@ def set_credential_backend(paths: ManagerPaths, backend: str) -> dict:
         raise ValueError(f"Unsupported credential backend: {backend}")
     with manager_lock(paths):
         state = sync_state_from_disk(paths, load_state(paths))
+        _require_confirmed_profile(state)
         state["credential_backend"] = normalized
         save_state(paths, state)
     return get_credential_status(paths)
@@ -3035,6 +3152,7 @@ def set_credential_backend(paths: ManagerPaths, backend: str) -> dict:
 def capture_active_credential(paths: ManagerPaths) -> str:
     with manager_lock(paths):
         state = sync_state_from_disk(paths, load_state(paths))
+        _require_confirmed_profile(state)
         active = state.get("active")
         if not active:
             raise ValueError("No active account is set.")
@@ -3091,6 +3209,8 @@ def set_account_proxy(
         meta = state["accounts"].get(name)
         if meta is None:
             raise ValueError(f"Unknown account: {name}")
+        if state.get("active") == name:
+            _stop_idle_relay_workers(paths)
         meta["proxy"] = _normalize_proxy_config(
             {
                 "enabled": enabled,
@@ -3108,6 +3228,8 @@ def clear_account_proxy(paths: ManagerPaths, name: str) -> None:
         meta = state["accounts"].get(name)
         if meta is None:
             raise ValueError(f"Unknown account: {name}")
+        if state.get("active") == name:
+            _stop_idle_relay_workers(paths)
         meta["proxy"] = _default_proxy_config()
         save_state(paths, state)
 
@@ -3177,6 +3299,7 @@ def remove_account(paths: ManagerPaths, name: str) -> dict:
     with manager_lock(paths):
         target = account_dir(paths, name)
         state = sync_state_from_disk(paths, load_state(paths))
+        _require_stable_history(state)
         if name not in state["accounts"] or not target.is_dir():
             raise ValueError(f"Account not found: {name}")
         if state.get("active") == name:
@@ -3212,6 +3335,7 @@ def set_enabled(paths: ManagerPaths, name: str, enabled: bool) -> None:
             raise ValueError(f"Account not found: {name}")
         meta["enabled"] = enabled
         if not enabled and state.get("active") == name:
+            _stop_idle_relay_workers(paths)
             state["active"] = None
         state = sync_state_from_disk(paths, state)
         save_state(paths, state)
@@ -3315,6 +3439,8 @@ def update_account_runtime_metadata(
 def set_live_dir(paths: ManagerPaths, live_dir: Path | None) -> None:
     with manager_lock(paths):
         state = sync_state_from_disk(paths, load_state(paths))
+        _require_confirmed_profile(state)
+        _require_stable_history(state)
         state["live_dir"] = str(live_dir.resolve()) if live_dir else None
         if state.get("active"):
             _sync_runtime_to_live_dir(paths, state)
@@ -3376,6 +3502,7 @@ def rotate_after_failure_locked(
 
     family = _normalize_usage_family(required_family, allow_none=True)
     state = sync_state_from_disk(paths, load_state(paths))
+    _require_confirmed_profile(state)
     if live_dir is not None:
         state["live_dir"] = str(live_dir.resolve())
     switch_mode = get_switch_mode(state)
@@ -3652,6 +3779,8 @@ def login_account(
         # between its snapshot and restoration, including a failed login.
         with manager_lock(paths):
             login_state = sync_state_from_disk(paths, load_state(paths))
+            _require_confirmed_profile(login_state)
+            _require_stable_history(login_state)
             login_state["credential_backend"] = _effective_credential_backend(login_state)
             isolate_keyring = login_state["credential_backend"] == "file"
             with _isolated_linux_login_credential(login_state, login_dir):
@@ -3714,6 +3843,8 @@ def format_status(paths: ManagerPaths) -> str:
         ),
         "accounts:",
     ]
+    if state.get("pending_relay_switch"):
+        lines.insert(0, SWITCH_RECOVERY_MESSAGE)
     for name, meta in sorted(state["accounts"].items()):
         flag = "enabled" if meta.get("enabled", True) else "disabled"
         extra = []

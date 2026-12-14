@@ -13,6 +13,10 @@ from queue import Empty, SimpleQueue
 
 from agy_cli_manager.manager import (
     _account_due_for_refresh,
+    OPTIONAL_FEATURES,
+    get_features,
+    update_features,
+    require_feature,
     add_account,
     apply_active,
     build_paths,
@@ -64,12 +68,78 @@ from agy_cli_manager.watch import (
     watch_quota_logs,
 )
 
+RELAY_PERMISSIONS = """Run as your normal Linux user. The foreground relay needs Bubblewrap
+and permission to create user and network namespaces. It uses a private
+Unix socket under /tmp and a loopback port inside the frontend sandbox.
+It stores session mappings under <root>/relay/. The frontend uses temporary
+copies of conversations from the active account home.
+The backend runs outside that sandbox with your file permissions in the
+current directory. It uses the active saved account and can send prompts,
+project context and attached images to Google. Prompts may be visible in
+process arguments.
+Backend permissions come from the saved profile. The relay rejects --mode
+(including plan), --sandbox, --settings, --agent and permission overrides.
+No service, firewall change, shell hook or sudo request is part of relay run."""
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agy-cli-manager")
     parser.add_argument("--root", type=Path, default=default_root(), help="Manager root directory")
 
     sub = parser.add_subparsers(dest="command")
 
+    features = sub.add_parser("features", help="List or configure optional features")
+    features.add_argument("action", nargs="?", choices=("list", "enable", "disable"), default="list")
+    features.add_argument("names", nargs="*", metavar="FEATURE", help=", ".join(OPTIONAL_FEATURES))
+    features.add_argument("--json", action="store_true")
+    relay = sub.add_parser("relay", help="Optional chat relay (experimental)",
+                           description=RELAY_PERMISSIONS, formatter_class=argparse.RawDescriptionHelpFormatter)
+    relay_commands = relay.add_subparsers(dest="relay_command", required=True)
+    share = relay_commands.add_parser("share-history", help="Preview linking saved profiles to live AGY conversations")
+    share.add_argument("--apply", action="store_true", help="Apply the previewed changes")
+    share.add_argument("--detach", action="store_true", help="Remove managed links and leave chats in live storage")
+    share.add_argument("--json", action="store_true")
+    for command in ("status", "workers"):
+        inspection = relay_commands.add_parser(command, help=f"Show current workspace relay {command}")
+        inspection.add_argument("--json", action="store_true")
+    sessions = relay_commands.add_parser("sessions", help="Inspect workspace turn checkpoints and pending requests")
+    sessions.add_argument("--json", action="store_true")
+    ack = relay_commands.add_parser("acknowledge", help="Release a reviewed uncertain turn without replaying it")
+    ack.add_argument("request_id")
+    ack.add_argument("--json", action="store_true")
+    history = relay_commands.add_parser("history", help="List mapped workspace chats without copying history")
+    history.add_argument("--json", action="store_true")
+    doctor = relay_commands.add_parser("doctor", help="Inspect prerequisites without starting the relay")
+    doctor.add_argument("--json", action="store_true")
+    graceful = relay_commands.add_parser(
+        "graceful", help="Show or edit the graceful switch rule for all relay workspaces",
+        description="Show the current rule, or save changes to the options you supply. Uses cached quota only.")
+    graceful.add_argument("--mode", choices=("manual", "auto"), help="Request switches manually or automatically")
+    graceful.add_argument("--family", choices=("gemini", "other"), help="Watch Gemini or Claude/GPT quota")
+    graceful.add_argument("--window", choices=("either", "short", "weekly"), help="Short means five hours")
+    graceful.add_argument("--threshold", dest="threshold_percent", type=float, metavar="N",
+                          help="Match at or below this percentage remaining (0 to 100)")
+    graceful.add_argument("--wait", choices=("hold", "idle"),
+                          help="Hold new prompts or keep accepting them until all workers are idle")
+    graceful.add_argument("--preview", action="store_true", help="Show the proposed rule without saving it")
+    graceful.add_argument("--json", action="store_true")
+    relay_switch = relay_commands.add_parser("switch", help="Request a graceful switch across relay workspaces")
+    relay_switch.add_argument("--cancel", action="store_true", help="Cancel a pending graceful switch")
+    relay_switch.add_argument("--json", action="store_true")
+    relay_run = relay_commands.add_parser("run", help="Run a foreground relay session (Linux, Bubblewrap)",
+                                           description=RELAY_PERMISSIONS,
+                                           formatter_class=argparse.RawDescriptionHelpFormatter)
+    cancel = relay_commands.add_parser("cancel", help="Interrupt one busy relay request in this workspace")
+    cancel.add_argument("request_id")
+    approval = relay_commands.add_parser("confirm", help="Review a pending one-time backend permission")
+    approval.add_argument("request_id")
+    relay_run.add_argument("--titles", action="store_true", help="Remember frontend titles in local workspace history")
+    relay_run.add_argument("--decisions", action="store_true", help="Use experimental ACP decisions and inline PNG/JPEG forwarding")
+    relay_run.add_argument("--worker-idle-seconds", type=int, default=None,
+                           help="Keep the backend warm between turns (default 300, 0 launches per turn)")
+    relay_run.add_argument("--failover", action="store_true",
+                           help="Allow automatic quota switching and one 'continue' for eligible shared chats")
+    relay_run.add_argument("agy_args", nargs=argparse.REMAINDER, help="Pass agy options after --")
     sub.add_parser("init", help="Create initial manager layout")
     sub.add_parser("dashboard", help="Open the full-screen dashboard")
     sub.add_parser("proxy-dashboard", help="Open the proxy dashboard")
@@ -837,6 +907,7 @@ def _draw_action_bar(stdscr, y: int) -> int:
         ("V", "Quota Pools"),
         ("B", "Quota On/Off"),
         ("F", "Quota Settings"),
+        ("G", "Features"),
         ("T", "UI Refresh"),
         ("Q", "Quit"),
     ]
@@ -1339,6 +1410,8 @@ def _format_last_switch_event(snapshot: dict, now: datetime) -> str:
 
 
 def _pick_auto_refresh_target(snapshot: dict, now: datetime, backoff=None) -> tuple[str | None, dict | None]:
+    if not snapshot.get("features", {}).get("auto-refresh", True):
+        return None, None
     active_name = snapshot.get("active")
     accounts = snapshot.get("accounts", {})
     for name in sorted(accounts, key=lambda name: name != active_name):
@@ -1417,6 +1490,42 @@ def _quota_policy_summary(policy: dict) -> str:
     if not policy["configured"]:
         return "Legacy Gemini policy | F configure pools"
     return f"{'ON' if policy['enabled'] else 'OFF'} | {policy['match'].upper()} of {len(policy['pools'])} checked | <= {policy['threshold_percent']:g}%"
+
+
+def _feature_dashboard(stdscr, paths) -> str:
+    original = get_features(paths)
+    draft = original.copy()
+    names = list(OPTIONAL_FEATURES)
+    selected = 0
+    while True:
+        stdscr.erase()
+        height, _ = stdscr.getmaxyx()
+        _safe_addstr(stdscr, 0, 0, "Features | Account management is always on")
+        for index, name in enumerate(names):
+            mark = ">" if index == selected else " "
+            _safe_addstr(stdscr, index + 2, 0,
+                         f"{mark} [{'x' if draft[name] else ' '}] {name:<14} {OPTIONAL_FEATURES[name]}")
+        if not draft["dashboard"]:
+            _safe_addstr(stdscr, 7, 0, "Saving closes this dashboard. Restore with agy-cli-manager features enable dashboard")
+        _safe_addstr(stdscr, height - 1, 0, "Up/Down select | Space toggle | S save | Esc cancel")
+        stdscr.refresh()
+        key = stdscr.getch()
+        if key in (27, ord("q"), ord("Q")):
+            return "Feature changes cancelled."
+        if key in (curses.KEY_DOWN, ord("j")):
+            selected = min(len(names) - 1, selected + 1)
+        elif key in (curses.KEY_UP, ord("k")):
+            selected = max(0, selected - 1)
+        elif key == ord(" "):
+            name = names[selected]
+            draft[name] = not draft[name]
+        elif key in (ord("s"), ord("S")):
+            changes = {name: draft[name] for name in names if draft[name] != original[name]}
+            if changes:
+                update_features(paths, changes)
+            return "Feature settings saved."
+        elif key == -1:
+            time.sleep(0.1)
 
 
 def _quota_policy_dashboard(stdscr, paths) -> None:
@@ -1580,6 +1689,8 @@ def _proxy_dashboard(stdscr, paths) -> int:
     message = "Proxy metadata only. Runtime proxy wiring is not enabled."
 
     while True:
+        if not get_features(paths)["dashboard"]:
+            return 0
         payload = list_account_proxies(paths)
         accounts_map = payload.get("accounts", {}) if isinstance(payload, dict) else {}
         names = sorted(accounts_map)
@@ -1674,7 +1785,7 @@ def _dashboard(stdscr, paths) -> int:
     refresh_idx = 0
     selected_idx = 0
     sort_idx = 0
-    message = "Live status refresh runs on due timers and manual refresh."
+    message = "G opens feature settings. U refreshes usage manually."
     snapshot = _refresh_dashboard_snapshot(paths)
     last_refresh = 0.0
     check_due = True
@@ -1711,6 +1822,12 @@ def _dashboard(stdscr, paths) -> int:
             last_refresh = now
             check_due = True
 
+        features = snapshot["features"]
+        if not features["dashboard"]:
+            return 0
+        watch_label = "off"
+        if features["log-watch"]:
+            watch_label = "restart agy" if snapshot["log_watch"].get("restart_required") else "on"
         verification_snapshot = verify_accounts(paths)
         verification_accounts = verification_snapshot.get("accounts", {}) if isinstance(verification_snapshot, dict) else {}
         problem_summary, problem_counts = _summarize_problem_counts(verification_accounts)
@@ -1739,8 +1856,8 @@ def _dashboard(stdscr, paths) -> int:
             f" | UI Refresh: {interval}s"
             f" | Sort: {sort_mode_name}"
             f" | Switch: {snapshot.get('switch_mode') or 'auto'}"
-            f" | LogWatch: {'restart agy' if (snapshot.get('log_watch') or {}).get('restart_required') else 'on'}"
-            " | Live Status: Auto+Manual"
+            f" | LogWatch: {watch_label}"
+            f" | Live Status: {'Auto+Manual' if features['auto-refresh'] else 'Manual'}"
         )
         top_lines = _draw_wrapped_lines(stdscr, 0, top, _color_attr(COLOR_HEADER, curses.A_BOLD))
         action_y = top_lines
@@ -1867,7 +1984,7 @@ def _dashboard(stdscr, paths) -> int:
 
         # The native quota worker holds the profile lock. Don't block the
         # curses event loop waiting for the log watcher to acquire it too.
-        if refresh_inflight_name is None and now - last_log_poll >= 1.0:
+        if features["log-watch"] and refresh_inflight_name is None and now - last_log_poll >= 1.0:
             last_log_poll = now
             try:
                 watch_result = poll_quota_logs(
@@ -1903,6 +2020,11 @@ def _dashboard(stdscr, paths) -> int:
             continue
         if key in (curses.KEY_DOWN, ord("j"), ord("J")) and selected_idx < max(0, len(accounts) - 1):
             selected_idx += 1
+            continue
+        if key in (ord("g"), ord("G")):
+            message = _feature_dashboard(stdscr, paths)
+            snapshot = _refresh_dashboard_snapshot(paths)
+            check_due = True
             continue
         if key in (ord("t"), ord("T")):
             refresh_idx = (refresh_idx + 1) % len(refresh_options)
@@ -2012,14 +2134,14 @@ def _dashboard(stdscr, paths) -> int:
 
 
 def run_dashboard(paths) -> int:
-    ensure_layout(paths)
+    require_feature(load_state(paths), "dashboard")
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise ValueError("Dashboard requires an interactive TTY.")
     return curses.wrapper(_dashboard, paths)
 
 
 def run_proxy_dashboard(paths) -> int:
-    ensure_layout(paths)
+    require_feature(load_state(paths), "dashboard")
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise ValueError("Proxy dashboard requires an interactive TTY.")
     return curses.wrapper(_proxy_dashboard, paths)
@@ -2166,7 +2288,169 @@ def main() -> int:
     paths = build_paths(args.root)
 
     try:
+        if args.command == "features":
+            if args.action == "list":
+                if args.names:
+                    raise ValueError("features list takes no feature names.")
+                flags = get_features(paths)
+            else:
+                if not args.names:
+                    raise ValueError("Specify at least one feature.")
+                flags = update_features(paths, {name: args.action == "enable" for name in args.names})
+            if args.json:
+                print(json.dumps({"features": flags}, indent=2))
+            else:
+                print("accounts       always on   Account management")
+                for name, description in OPTIONAL_FEATURES.items():
+                    print(f"{name:<14} {'on' if flags[name] else 'off':<11} {description}")
+            return 0
+        if args.command == "relay":
+            if args.relay_command == "doctor":
+                from agy_cli_manager.relay.doctor import inspect_relay
+
+                report = inspect_relay(paths.root)
+                if args.json:
+                    print(json.dumps(report, indent=2))
+                else:
+                    print(RELAY_PERMISSIONS)
+                    print(f"\nManager root  {report['manager_root']}")
+                    print(f"agy binary    {report['agy_binary'] or 'missing'}")
+                    for name, passed in report["checks"].items():
+                        print(f"[{'ok' if passed else 'failed'}] {name}")
+                    print("Static checks only. Namespace isolation is verified at launch.")
+                return 0 if report["static_checks_passed"] else 1
+            require_feature(load_state(paths), "relay")
+            if args.relay_command == "graceful":
+                from agy_cli_manager.relay import rules
+
+                changes = {key: getattr(args, key) for key in rules.DEFAULT if getattr(args, key) is not None}
+                result = rules.configure(paths, preview=args.preview, **changes)
+                if args.json:
+                    print(json.dumps(result, indent=2))
+                else:
+                    if args.preview:
+                        print("Preview only. Settings are unchanged.")
+                    elif result["saved"]:
+                        print("Saved for all relay workspaces under this manager root.")
+                    print(rules.describe(result["rule"]))
+                    print("Cached quota matches the rule." if result["matches"] else
+                          "No matching fresh quota reading for the active account.")
+                return 0
+            if args.relay_command == "switch":
+                from agy_cli_manager.relay import graceful
+
+                result = graceful.request(paths, cancel=args.cancel)
+                print(json.dumps(result, indent=2) if args.json else result["message"])
+                return 1 if result["status"] == "blocked" else 0
+            if args.relay_command == "confirm":
+                from agy_cli_manager.relay.decisions import confirm
+
+                accepted = confirm(paths.root, args.request_id)
+                print("Confirmation sent." if accepted else "Cancelled.")
+                return 0
+            if args.relay_command == "share-history":
+                from agy_cli_manager.relay.shared import share_history
+
+                try:
+                    result = share_history(paths, apply=args.apply, detach=args.detach)
+                except OSError as exc:
+                    raise ValueError(f"Cannot update conversation links: {exc.strerror}") from exc
+                if args.json:
+                    print(json.dumps(result, indent=2))
+                else:
+                    print("Shared directory", result["directory"])
+                    if result.get("resuming"):
+                        print("Interrupted migration completed." if args.apply else
+                              "Interrupted migration found. Use --apply to resume it.")
+                    print("Profiles", result["profiles"], "Links needed", result["links_needed"],
+                          "Chats to copy", result["chats_to_copy"])
+                    if result["backup"]:
+                        print("Original directories saved under", result["backup"])
+                    if args.detach:
+                        print("Links removed. Chats stay in live storage." if args.apply else
+                              "Preview only. Use --detach --apply to remove links and leave chats in live storage.")
+                    else:
+                        print("Shared history enabled." if args.apply else
+                              "Preview only. Use --apply to let all saved accounts access these conversations.")
+                return 0
+            if args.relay_command in ("status", "workers", "cancel"):
+                from agy_cli_manager.relay import runtime
+                from agy_cli_manager.relay.server import workspace_dir
+
+                workspace = workspace_dir(paths.root)
+                if args.relay_command == "cancel":
+                    runtime.cancel(workspace, args.request_id)
+                    print("Cancellation requested. Check relay sessions and review any tool effects.")
+                    return 0
+                if args.relay_command == "status":
+                    report = runtime.status(paths, workspace)
+                    if args.json:
+                        print(json.dumps(report, indent=2))
+                    else:
+                        for key, value in report.items():
+                            print(key.replace("_", " "), value if value is not None else "unknown")
+                else:
+                    rows = runtime.workers(workspace)
+                    if args.json:
+                        print(json.dumps({"workers": rows}, indent=2))
+                    elif not rows:
+                        print("No running workers in this workspace.")
+                    else:
+                        for row in rows:
+                            print(row["pid"], row.get("state", "busy"), row["request"] or "-", row["started_at"],
+                                  row.get("phase", "-"))
+                return 0
+            if args.relay_command in ("sessions", "acknowledge"):
+                from agy_cli_manager.relay.server import workspace_dir
+                from agy_cli_manager.relay.sessions import acknowledge, list_sessions
+
+                database = workspace_dir(paths.root) / "sessions.sqlite"
+                if args.relay_command == "acknowledge":
+                    acknowledge(paths, database, args.request_id)
+                    print(json.dumps({"acknowledged": args.request_id, "replayed": False}) if args.json else
+                          "Request acknowledged. Nothing was replayed.")
+                    return 0
+                rows = list_sessions(database)
+                if args.json:
+                    print(json.dumps({"sessions": rows}, indent=2))
+                elif not rows:
+                    print("No relay sessions for this workspace.")
+                else:
+                    for row in rows:
+                        print(row["conversation_id"] or row["frontend_id"], row["account"] or "-",
+                              "completed", row["completed_turns"], row["checkpoint_at"] or "-",
+                              "pending", row["pending_request"] or "-")
+                return 0
+            if args.relay_command == "history":
+                from agy_cli_manager.relay.server import list_history
+
+                chats = list_history(paths)
+                if args.json:
+                    print(json.dumps({"conversations": chats}, indent=2))
+                elif not chats:
+                    print("No mapped chats for this workspace and active account.")
+                else:
+                    for chat in chats:
+                        modified = datetime.fromtimestamp(chat["modified"], timezone.utc)
+                        label = "  " + chat["title"] if chat.get("title") else ""
+                        print(f"{modified:%Y-%m-%d %H:%M UTC}  {chat['size_bytes']:>12} B  {chat['conversation_id']}{label}")
+                    print("Resume with agy-cli-manager relay run -- --conversation ID")
+                return 0
+            from agy_cli_manager.relay.server import main as run_relay
+
+            forwarded = args.agy_args
+            options = {"failover": True} if args.failover else {}
+            if args.titles:
+                options["keep_titles"] = True
+            if args.decisions:
+                options["decisions"] = True
+            if args.worker_idle_seconds is not None:
+                options["worker_idle_seconds"] = args.worker_idle_seconds
+            return run_relay(forwarded[1:] if forwarded[:1] == ["--"] else forwarded, root=paths.root, **options)
         if args.command is None:
+            if not get_features(paths)["dashboard"]:
+                print_account_list(paths, False)
+                return 0
             return run_dashboard(paths)
         if args.command == "dashboard":
             return run_dashboard(paths)
@@ -2437,6 +2721,10 @@ def main() -> int:
                 )
             return 0
         if args.command == "refresh-due":
+            if not get_features(paths)["auto-refresh"]:
+                payload = {"refreshed": False, "account": None, "reason": "auto_refresh_disabled"}
+                print(json.dumps(payload) if args.json else "refresh-due: auto-refresh disabled")
+                return 0
             candidate = pick_due_refresh_account(paths)
             result = refresh_due_account(
                 paths,
