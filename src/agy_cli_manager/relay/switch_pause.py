@@ -9,39 +9,6 @@ PAUSE = "relay_switch_pause"
 LAST_STOP = "relay_last_switch_stop"
 
 
-def _reason(state, candidates, family, minimum):
-    """Explain a rejected selection without treating unknown usage as exhaustion."""
-    if not state["accounts"]:
-        return "no_account", None
-    if state.get("active") not in state["accounts"]:
-        return "no_selection", None
-    if not candidates:
-        return "no_standby", None
-    threshold = max(minimum, manager._state_switch_policy(state)["family_thresholds"][family])
-    max_age = manager._quota_policy(state.get("quota_policy"))["max_age_seconds"]
-    now = manager.utc_now()
-    resets = []
-    exhausted = True
-    for name in candidates:
-        meta = state["accounts"][name]
-        checked = timestamp(meta.get("quota_pools_refreshed_at"))
-        if not checked or not 0 <= (now - checked).total_seconds() <= max_age:
-            return "unverified", None
-        limits = []
-        for window in manager._usage_windows_for_family(meta, family).values():
-            value = window.get("value")
-            reset = timestamp(window.get("reset_at"))
-            if (window.get("status") == "known" and type(value) in (int, float)
-                    and 0 <= value <= threshold and reset and reset > now):
-                limits.append((value, reset))
-        if not limits:
-            return "unverified", None
-        exhausted = exhausted and any(value == 0 for value, _ in limits)
-        # Each standby needs all of its limiting windows to reset.
-        resets.append(max(reset for _, reset in limits))
-    return ("no_quota" if exhausted else "low_quota"), min(resets).isoformat()
-
-
 def status(state):
     if state.get("pending_relay_switch"):
         return dict(status="blocked", reason="unconfirmed", message=manager.SWITCH_RECOVERY_MESSAGE)
@@ -55,9 +22,12 @@ def status(state):
         "no_account": "No saved accounts. Run agy-cli-manager login NAME or agy-cli-manager import-current NAME.",
         "no_selection": "No saved account selected.",
         "no_standby": "No eligible standby. Add or enable another account and check shared history.",
-        "no_quota": f"All eligible standbys are out of {label} quota.",
-        "low_quota": f"No eligible standby has enough {label} quota for this switch.",
-        "unverified": f"No verified {label} standby. Check quota policy and usage.",
+        "no_quota": (f"All eligible standbys are out of {label} quota." if family else
+                     "Every eligible standby is blocked by exhausted quota in the selected pools."),
+        "low_quota": (f"No eligible standby has enough {label} quota for this switch." if family else
+                      "No eligible standby meets the selected pool threshold."),
+        "unverified": (f"No verified {label} standby. Check quota policy and usage." if family else
+                       "No standby has verified quota for the selected pool policy."),
         "activation_failed": "Profile activation was blocked or failed. Check agy-cli-manager status.",
         "shutdown_failed": "Could not confirm backend shutdown. Check agy-cli-manager relay workers.",
     }
@@ -88,7 +58,7 @@ def record_stop(paths, state, *, trigger, family, reason, reset=None):
 
 def block(paths, state, *, trigger, family, candidates=(), minimum=0):
     """Publish the stop before retiring idle workers. Running turns may finish."""
-    reason, reset = _reason(state, candidates, family, minimum)
+    reason, reset = manager._standby_shortfall(state, candidates, family, minimum)
     record_stop(paths, state, trigger=trigger, family=family, reason=reason, reset=reset)
     result = status(state)
     try:

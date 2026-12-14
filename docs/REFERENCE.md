@@ -54,9 +54,13 @@ active profile with `agy-cli-manager switch NAME`. See [relay recovery](RELAY.md
 
 ## Decide where to send a request
 
-Choose one operation before starting work. Both can change the active
+Choose one operation before starting work. Each can change the active
 profile for all callers using this manager.
 
+- `ensure-active --json` evaluates the manager policy. When a configured
+  pool rule matches while a relay is open, `reason` can be
+  `awaiting_relay` with `triggered: false`. The manager waits for a relay
+  turn boundary to coordinate workers. Log watching reports the same outcome.
 - `ensure-active --family gemini --json` checks the required family's
   quota, account health and refresh failures. In manual mode it returns
   the current selection without evaluating the policy unless you pass
@@ -149,8 +153,7 @@ agy-cli-manager relay status --json
 agy-cli-manager relay workers --json
 agy-cli-manager relay sessions --json
 agy-cli-manager relay history --json
-agy-cli-manager relay graceful --mode auto --family gemini --window weekly \
-  --threshold 10 --wait hold --preview --json
+agy-cli-manager relay graceful --mode auto --wait hold --preview --json
 ```
 
 - `status` counts `frontends`, `workers`, `busy_workers` and `idle_workers`
@@ -163,6 +166,13 @@ agy-cli-manager relay graceful --mode auto --family gemini --window weekly \
   Review uncertain tool effects before acknowledgment. The command
   `relay acknowledge REQUEST_ID --json` returns `replayed: false`.
 - The preview reports `rule` and `matches` with `saved` set to false.
+  `quota_source` is `family`, `pools` or `disabled`. With `pools`, use
+  `quota_policy` for the effective threshold and selection. The family
+  fields in `rule` stay available as fallback settings. `low_readings`
+  identifies the limiting readings when the rule matches. The manager's
+  `action` is `stay`, `warn` or `switch`. Status reports `graceful_quota_source`,
+  `graceful_matches` and `graceful_action` for the saved configuration.
+  A `switch` decision still requires an eligible standby and a safe handoff.
   `graceful_switch` in the status report can be `idle`, `waiting` or
   `blocked`. While waiting, `graceful_wait` indicates whether new prompts
   are held (`hold`) or accepted until all workers are idle (`idle`).
@@ -178,7 +188,7 @@ Import public helpers from `agy_cli_manager`. This example reads cached
 quota without launching AGY or changing accounts.
 
 ```python
-from agy_cli_manager import build_paths, default_root, get_status_snapshot
+from agy_cli_manager import build_paths, decide_quota_failover, default_root, get_status_snapshot
 
 paths = build_paths(default_root())
 snapshot = get_status_snapshot(paths)
@@ -186,7 +196,14 @@ account = snapshot["accounts"].get(snapshot["active"])
 if account and not snapshot["pending_relay_switch"]:
     window = account["usage_families"]["gemini"]["weekly"]
     print(window["status"], window["value"], window["reset_at"])
+    decision = decide_quota_failover(snapshot, allow_automatic=False)
+    print(decision.action, decision.low_readings)
 ```
+
+Use `decide_quota_failover` to evaluate cached readings without changing
+accounts. A caller can require a warning with `allow_automatic=False`.
+Manager Manual mode always takes precedence. Pass `exhaustion=True` and
+the affected `family` to also require a fresh zero for that model family.
 
 The following calls use the same manager state as the CLI. The first
 three can change the active account.

@@ -113,7 +113,8 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.add_argument("--json", action="store_true")
     graceful = relay_commands.add_parser(
         "graceful", help="Show or edit the graceful switch rule for all relay workspaces",
-        description="Show the current rule, or save changes to the options you supply. Uses cached quota only.")
+        description="Show or edit the relay rule using cached quota. A configured manager pool policy "
+                    "takes precedence over --family, --window and --threshold.")
     graceful.add_argument("--mode", choices=("manual", "auto"), help="Request switches manually or automatically")
     graceful.add_argument("--family", choices=("gemini", "other"), help="Watch Gemini or Claude/GPT quota")
     graceful.add_argument("--window", choices=("either", "short", "weekly"), help="Short means five hours")
@@ -2332,9 +2333,12 @@ def main() -> int:
                         print("Preview only. Settings are unchanged.")
                     elif result["saved"]:
                         print("Saved for all relay workspaces under this manager root.")
-                    print(rules.describe(result["rule"]))
-                    print("Cached quota matches the rule." if result["matches"] else
-                          "No matching fresh quota reading for the active account.")
+                    print(rules.describe(result["rule"], result["quota_policy"]))
+                    print({
+                        "stay": "No matching fresh quota reading for the active account.",
+                        "warn": "The manager would warn in chat and wait for /relay switch.",
+                        "switch": "The manager would check for an eligible standby before switching.",
+                    }[result["action"]])
                 return 0
             if args.relay_command == "switch":
                 from agy_cli_manager.relay import graceful

@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from agy_cli_manager.manager import (
     account_dir, build_paths, default_root, load_state, manager_lock, get_features, SWITCH_RECOVERY_MESSAGE,
     verify_account, resolve_agy_binary, require_feature, parse_timestamp, utc_now,
-    _usage_windows_for_family, _is_usage_window_exhausted, _family_cooldown_active, _model_quota_family,
+    _usage_windows_for_family, _is_usage_window_exhausted, _family_cooldown_active, _model_quota_family, _quota_policy,
 )
 from .isolation import sandbox_command
 from .shared import MIGRATION, RESUME, history_home
@@ -38,14 +38,22 @@ class AccountError(ValueError):
 
 
 class QuotaBlocked(AccountError):
-    """Cached quota prevents launching the worker."""
+    """A quota limit blocked the turn. Interactive clients can show the pool rule."""
 
 
 class EmptyPool(AccountError):
     """Allow the isolated frontend to show setup instructions."""
 
 
-def check_cached_quota(accounts, active, family="gemini"):
+def _quota_error(paths, home, message):
+    """Offer a switch only if verification left the same account in service."""
+    state = load_state(paths)
+    if state.get("active") == home.name and not switch_pause.status(state):
+        return QuotaBlocked(message)
+    return AccountError(message)
+
+
+def check_cached_quota(accounts, active, family="gemini", *, pool_policy=False):
     """Only a known zero balance blocks a turn, regardless of switch thresholds."""
     now = utc_now()
     label = "Gemini" if family == "gemini" else "Claude/GPT"
@@ -63,6 +71,8 @@ def check_cached_quota(accounts, active, family="gemini"):
             continue
         blocked = exhausted(meta)
         if not blocked:
+            if pool_policy:
+                raise QuotaBlocked(f"Active account {label} quota exhausted. Check /relay usage for other pools.")
             raise QuotaBlocked(f"Active account {label} quota exhausted. Check agy-cli-manager status "
                                "or run agy-cli-manager switch NAME.")
         if None not in blocked:
@@ -100,7 +110,7 @@ def active_profile(paths, *, for_turn=False, for_history=False, check_quota=True
     home = account_dir(paths, active)
     check = verify_account(paths, active, meta)
     if for_turn and check_quota and family:
-        check_cached_quota(accounts, active, family)
+        check_cached_quota(accounts, active, family, pool_policy=_quota_policy(state.get("quota_policy"))["configured"])
     if check["problem_status"] == "cooldown" or (for_turn and family and _family_cooldown_active(meta, family)):
         raise AccountError("Active account in cooldown. Wait or run agy-cli-manager switch NAME.")
     if (not check["has_access_token"] or check["problem_status"] == "logged_out"
@@ -173,7 +183,7 @@ def backend(binary, prompt, previous, *, root=None, turn=None, emit=None, peer=N
             home, proxy = active_profile(paths, for_turn=True, check_quota=False, family=family)
             outcome = quota.verify_locked(paths, home, binary, worker_environment(home, proxy),
                                           request=turn.request, family=family, before_switch=group.interrupt)
-            raise AccountError(f"{outcome} Your message stayed local. Resend it when ready.") from exc
+            raise _quota_error(paths, home, f"{outcome} Your message stayed local. Resend it when ready.") from exc
         if previous:
             source = (home / CONVERSATIONS).resolve() / f"{UUID(previous)}.db"
             if not source.is_file() or source.resolve() != source:
@@ -208,18 +218,26 @@ def backend(binary, prompt, previous, *, root=None, turn=None, emit=None, peer=N
                     # can fail at the same time and receive the same notice.
                     interrupted = isinstance(exc, coordination.SwitchInterrupted)
                     trigger = group.trigger if turn else None
+                    kind = str(exc)
                     if trigger or interrupted:
                         message = "A quota switch interrupted this turn."
                     else:
+                        # A new log event can prompt verification and a warning.
+                        # Only an explicit worker quota error can authorize continuation.
+                        if kind == "unknown" and quota.new_quota_event(home, offsets):
+                            kind = "quota"
                         message = quota.failure_message(
-                            paths, home, binary, env, offsets, str(exc),
+                            paths, home, binary, env, kind,
                             request=turn.request if turn and failover else None, family=family,
                             before_switch=group.interrupt if turn else None)
                         trigger = turn.request if turn else None
                     checkpoint = turn.checkpoint if turn and failover else None
                     if (not trigger or not checkpoint or (not interrupted and str(exc) != "quota")
                             or not checkpoint.eligible(load_state(paths), home.name, trigger, interrupted=interrupted)):
-                        raise AccountError(message + " Review history before retrying.") from exc
+                        message += " Review history before retrying."
+                        if kind == "quota":
+                            raise _quota_error(paths, home, message) from exc
+                        raise AccountError(message) from exc
                     replacement, proxy = active_profile(paths, for_turn=True, family=family)
                     if not checkpoint.saved(replacement, prompt):
                         raise AccountError(message + " Could not verify saved progress. Review history.") from exc
@@ -298,6 +316,18 @@ def execute_worker(command, prompt, previous, env, *, timeout=300, turn=None, em
 
 
 class Request(socketserver.StreamRequestHandler):
+    def _with_notice(self, reply, turn):
+        if not getattr(self.server, "show_notices", False) or not isinstance(self.server.worker, ManagedWorker):
+            return reply
+        router = getattr(self.server, "commands", None)
+        if router and turn:
+            # Local feedback must never turn a completed reply into a failed request.
+            with suppress(OSError, ValueError, TypeError):
+                notice = router.switch_notice(turn.notice)
+                if notice:
+                    return reply + "\n\n" + notice
+        return reply
+
     def handle(self):
         streamed = []
         streaming = False
@@ -376,16 +406,13 @@ class Request(socketserver.StreamRequestHandler):
                         reply = ""
                     else:
                         reply = "\n" + reply
-                if router and isinstance(worker, ManagedWorker) and getattr(self.server, "show_notices", False):
-                    # A local notice must never turn a completed reply into a failed request.
-                    with suppress(OSError, ValueError):
-                        notice = router.switch_notice(turn.notice)
-                        if notice:
-                            reply += "\n\n" + notice
+                reply = self._with_notice(reply, turn)
         except (AccountError, TurnBlocked) as exc:
             reply = ("\n" if streamed else "") + str(exc)
             if isinstance(exc, AccountError) and turn and turn.started:
                 reply += f" After reviewing the outcome, run agy-cli-manager relay acknowledge {turn.request}."
+            if isinstance(exc, QuotaBlocked):
+                reply = self._with_notice(reply, turn)
         except (OSError, ValueError, TypeError, IndexError, AttributeError, KeyError,
                 subprocess.SubprocessError, sqlite3.Error) as exc:
             print("Manager relay failed:", type(exc).__name__, file=sys.stderr)

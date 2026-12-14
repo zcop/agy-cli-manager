@@ -36,12 +36,14 @@ def evaluate(meta, policy, now=None):
 
     A pool blocks when any fresh, unexpired limit is at/below threshold.
     A pool is usable only when every reported limit is fresh and above it.
+    Keep the lowest valid reading and the last blocking reset for each low
+    pool so callers can explain the decision using exactly the same evidence.
     """
     policy = normalize_policy(policy)
     now = now or datetime.now(timezone.utc)
     refreshed = timestamp(meta.get("quota_pools_refreshed_at"))
     fresh = refreshed is not None and 0 <= (now - refreshed).total_seconds() <= policy["max_age_seconds"]
-    states = {}
+    states, limiting = {}, {}
     pools = meta.get("quota_pools") or {}
     # Absence is account-specific, not proof of a global model retirement.
     missing = [name for name in policy["pools"] if name not in pools] if (
@@ -49,7 +51,7 @@ def evaluate(meta, policy, now=None):
     ) else []
     for name in policy["pools"]:
         limits = pools.get(name) if isinstance(pools, dict) else None
-        statuses = []
+        statuses, blocked = [], []
         for limit in limits if isinstance(limits, list) else []:
             if not isinstance(limit, dict):
                 statuses.append("unknown")
@@ -59,13 +61,21 @@ def evaluate(meta, policy, now=None):
             if (not fresh or reset is None or reset <= now or isinstance(value, bool)
                     or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 <= value <= 100):
                 statuses.append("unknown")
+            elif value > policy["threshold_percent"]:
+                statuses.append("available")
             else:
-                statuses.append("exhausted" if value <= policy["threshold_percent"] else "available")
+                statuses.append("exhausted")
+                blocked.append((value, limit.get("window"), reset))
+        if blocked:
+            value, window, _ = min(blocked, key=lambda item: item[0])
+            limiting[name] = {"remaining_percent": value,
+                              "window": window if window in ("5h", "weekly") else None,
+                              "last_reset_at": max(item[2] for item in blocked).isoformat()}
         states[name] = ("exhausted" if "exhausted" in statuses else
                         "available" if statuses and all(s == "available" for s in statuses) else "unknown")
     enabled = policy["enabled"] and bool(states)
     any_rule = policy["match"] == "any"
-    return {"pools": states, "fresh": fresh, "missing_pools": missing,
+    return {"pools": states, "fresh": fresh, "missing_pools": missing, "limiting": limiting,
             "triggered": enabled and (any(s == "exhausted" for s in states.values()) if any_rule
                                       else all(s == "exhausted" for s in states.values())),
             "replacement_usable": enabled and (all(s == "available" for s in states.values()) if any_rule

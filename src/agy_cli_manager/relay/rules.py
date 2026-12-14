@@ -2,7 +2,6 @@
 import sys
 
 from agy_cli_manager import manager
-from agy_cli_manager.quota_policy import normalize_policy, timestamp
 from . import coordination
 
 
@@ -39,40 +38,33 @@ def get_rule(state):
         return DEFAULT.copy()
 
 
+def decision(state, rule, now=None):
+    """Supply the user's timing preferences and session constraints to the manager."""
+    rule = validate(rule)
+    return manager.decide_quota_failover(
+        state, family=rule["family"], window=rule["window"], threshold_percent=rule["threshold_percent"],
+        allow_automatic=rule["mode"] == "auto" and bool(state.get("shared_conversations")), now=now,
+    )
+
+
 def matches(state, rule, now=None):
-    """Check the active account's cached quota, including for manual warnings."""
-    return low_reading(state, rule, now) is not None
-
-
-def low_reading(state, rule, now=None):
-    """Return the lowest matching (window, percentage) from fresh local data."""
     try:
-        rule = validate(rule)
+        return bool(decision(state, rule, now).low_readings)
     except ValueError:
-        return None
-    active, accounts = state.get("active"), state.get("accounts")
-    if not isinstance(active, str) or not active or not isinstance(accounts, dict):
-        return None
-    meta = accounts.get(active)
-    if not isinstance(meta, dict):
-        return None
-    now = now or manager.utc_now()
-    checked = timestamp(meta.get("quota_pools_refreshed_at"))
-    max_age = normalize_policy(state.get("quota_policy"))["max_age_seconds"]
-    if not checked or not now.tzinfo or not 0 <= (now - checked).total_seconds() <= max_age:
-        return None
-    windows = manager._usage_windows_for_family(meta, rule["family"])
-    lowest = None
-    for name, window in windows.items():
-        if rule["window"] not in ("either", name):
-            continue
-        value = window["value"]
-        reset = timestamp(window["reset_at"])
-        if (window["status"] == "known" and _percent(value)
-                and value <= rule["threshold_percent"] and reset and reset > now):
-            if lowest is None or value < lowest[1]:
-                lowest = name, value
-    return lowest
+        return False
+
+
+def pool_label(name):
+    """Pool names can come from the usage response. Keep notices on one line."""
+    return "".join(c if c.isprintable() else " " for c in name[:80])
+
+
+def policy_summary(policy):
+    if not policy["enabled"]:
+        return "Quota switching is disabled."
+    names = ", ".join(pool_label(name) for name in policy["pools"])
+    match = policy["match"].upper() if len(policy["pools"]) > 1 else "Single pool"
+    return f"{match} ({names}) at {policy['threshold_percent']:g}% remaining or less."
 
 
 def configure(paths, *, preview=False, **changes):
@@ -92,20 +84,31 @@ def configure(paths, *, preview=False, **changes):
                     state.pop("relay_graceful_pending")
             state["relay_graceful"] = rule
             manager.save_state(paths, state)
-        return dict(rule=rule, matches=matches(state, rule), preview=preview, saved=saved)
+        result = decision(state, rule)
+        return dict(rule=rule, matches=bool(result.low_readings), preview=preview, saved=saved,
+                    quota_source=result.source, quota_policy=result.policy, low_readings=result.low_readings,
+                    action=result.action)
 
 
-def describe(rule):
-    family = "Gemini" if rule["family"] == "gemini" else "Claude/GPT"
-    window = {"short": "the five-hour", "weekly": "the weekly", "either": "either the five-hour or weekly"}
-    condition = (f"fresh cached usage shows {rule['threshold_percent']:g}% or less {family} quota remaining "
-                 f"in {window[rule['window']]} window")
-    if rule["mode"] == "manual":
+def describe(rule, policy=None):
+    if policy is None:
+        family = "Gemini" if rule["family"] == "gemini" else "Claude/GPT"
+        window = {"short": "the five-hour", "weekly": "the weekly", "either": "either the five-hour or weekly"}
+        condition = (f"fresh cached usage shows {rule['threshold_percent']:g}% or less {family} quota remaining "
+                     f"in {window[rule['window']]} window")
+    else:
+        condition = "the manager's quota policy matches"
+    if policy is not None and not policy["enabled"]:
+        action = "Quota warnings and automatic switches are disabled. Use /relay switch to request a switch."
+    elif rule["mode"] == "manual":
         action = f"Manual mode. Warn when {condition}. Use /relay switch at any time."
     else:
         action = (f"Automatic mode. Request a switch when {condition}.\n"
                   "This requires shared history and automatic switching enabled in the manager. "
                   "With auto-refresh enabled, the relay may make throttled usage checks between turns.")
+    if policy and policy["enabled"]:
+        action += (f"\nManager quota policy: {policy_summary(policy)}\n"
+                   "Use quota-policy to change the pools or threshold. Family and window settings are inactive.")
     wait = ("hold new prompts until current turns finish and the switch is resolved."
             if rule["wait"] == "hold" else
             "keep accepting prompts until all workers are idle together. Continuous traffic may delay the switch indefinitely.")

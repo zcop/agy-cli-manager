@@ -109,9 +109,44 @@ finish. It never adds a `continue` prompt. All workspaces using the same
 manager root share one active account and one graceful rule. If you use
 `--root PATH`, put it before the subcommand in every terminal.
 
-**Manual is the default.** Interactive chat warns when a fresh cached reading
-shows 10% or less remaining in either Gemini window. You can keep working
-or request a switch at any time. Print and structured output omit warnings.
+**Manual is the default.** Interactive AGY shows a local warning when the
+manager's [quota policy](../GUIDE.md#quota-policy) matches. The warning names
+the low pools, their limiting windows when known and the remaining percentages.
+You can keep working or request a switch with `/relay switch`. The warning
+adds no backend prompt. Print and structured output omit it.
+
+The manager decides whether to stay, warn or switch. It also checks standby
+quota and credentials and selects the replacement. The relay reports AGY
+errors, checks whether a chat can resume, and coordinates workers across
+workspaces. Manager Manual mode always prevents automatic account changes.
+
+### Choose which pools to watch
+
+Use `F` in the dashboard or `agy-cli-manager quota-policy` to select pools.
+For example, this rule warns once either pool reaches 10% remaining.
+Use the exact names from `agy-cli-manager quota-pools`.
+
+```bash
+agy-cli-manager quota-policy --enabled on --pool "Gemini Models" --pool "Claude and GPT models" --match any --threshold 10
+agy-cli-manager relay graceful --preview
+```
+
+| Selection | Warn or request a switch when | Required on the standby |
+| --- | --- | --- |
+| Single pool | The selected pool is low | That pool is available |
+| ANY | At least one selected pool is low | Every selected pool is available |
+| ALL | Every selected pool is low | At least one selected pool is available |
+
+A pool is low when any fresh limit with a future reset reaches the threshold.
+Availability requires every reported limit to be fresh, unexpired and above
+the threshold. Missing or stale data cannot prove either condition. With ALL,
+one exhausted model can still block a prompt while another pool remains usable.
+Check `/relay usage` or change models with `/relay model ID`.
+
+Without a configured pool policy, the relay uses its family rule. The default
+is either Gemini window at 10% or less. Disabling quota switching suppresses
+warnings and automatic requests. An explicit `/relay switch` remains available
+and checks the standby's family quota.
 
 For example, refresh usage for your active account and a saved standby named
 `backup`. Both refreshes contact Google. Then enter `/relay switch` in chat.
@@ -121,9 +156,9 @@ agy-cli-manager refresh-usage
 agy-cli-manager refresh-usage backup
 ```
 
-Manual requests use cached readings. The standby needs valid credentials,
-shared history and fresh quota above the manager's threshold in both windows
-of the selected family. The manager rechecks eligibility before switching.
+Manual requests use cached readings and can be made before the active account
+is low. The standby needs valid credentials, shared history and enough quota
+under the applicable rule. The manager rechecks eligibility before switching.
 
 ### Build an automatic rule
 
@@ -134,7 +169,7 @@ The last command previews a rule without saving it or making a live check.
 ```bash
 agy-cli-manager switch-mode
 agy-cli-manager quota-policy
-agy-cli-manager relay graceful --mode auto --family gemini --window weekly --threshold 10 --wait hold --preview
+agy-cli-manager relay graceful --mode auto --wait hold --preview
 ```
 
 Remove `--preview` to save. The first frontend to observe a match at a turn
@@ -143,13 +178,20 @@ boundary requests one switch for the whole manager root.
 | Setting | Options |
 |---|---|
 | `--mode` | `manual` warns and waits for your request. `auto` requests a switch when the rule matches. |
-| `--family` | `gemini` or `other` for Claude and GPT |
-| `--window` | `short` for five hours, `weekly` or `either` |
-| `--threshold` | Percentage remaining, from 0 to 100. The rule matches at or below this value. |
+| `--family` | Family rule only. Use `gemini` or `other` for Claude and GPT. |
+| `--window` | Family rule only. Use `short` for five hours, `weekly` or `either`. |
+| `--threshold` | Family rule only. Percentage remaining, from 0 to 100. |
 | `--wait hold` | Keep new prompts local while current turns finish. A successful switch runs held prompts on the new account. Disconnecting drops them. |
 | `--wait idle` | Accept more work on the current account until all workers are idle together. Continuous traffic can postpone the switch indefinitely. |
 
-Both standby windows must also exceed the automatic rule's threshold.
+The family rule requires both standby windows to exceed the manager's family
+threshold and, for automatic requests, the relay threshold. A selected pool
+policy takes precedence over those family settings for graceful switches.
+While a relay is open, a matching pool rule found by a dashboard refresh
+or the log watcher waits for a relay turn boundary. The manager rechecks
+quota before changing accounts. Closing the last frontend restores standalone
+handling on the next check.
+
 With `auto-refresh` enabled the relay can check active usage between turns,
 normally at most once every five minutes, and check one stale standby at most
 once per minute. There is no periodic relay polling loop.
@@ -158,7 +200,9 @@ Use `agy-cli-manager relay graceful --json` to inspect the rule. Changing
 `--mode` back to `manual` cancels a pending automatic request. To request or
 cancel a graceful switch from another terminal, run `agy-cli-manager relay switch`
 or `agy-cli-manager relay switch --cancel`. Cancelling suppresses the current
-automatic quota reading. A new reading can trigger the rule again.
+automatic quota reading. A new reading or a changed pool policy can trigger
+the rule again. Changing the pool selection cancels a pending request at the
+next turn boundary.
 
 ## Failover on exhaustion
 
@@ -175,6 +219,11 @@ also check a cached zero before sending a prompt. A generic HTTP 429 alone
 does not trigger a switch. Verification uses a 15-second timeout and a
 one-minute cooldown. Disabling `log-watch` skips the fallback scan of new
 backend log lines.
+
+With a configured pool policy, its ANY or ALL condition must also match.
+The standby must satisfy the pool policy **and** have verified quota in
+both windows of the interrupted model's family. A healthy unrelated pool
+alone cannot resume that work.
 
 The manager must confirm zero quota for the affected family. The default is
 Gemini. Known Claude and GPT models use the other family. Unknown model
@@ -203,9 +252,9 @@ the backend.
 
 | In chat | Effect |
 |---|---|
-| `/relay usage` | Show cached quota and the time of the last check. |
+| `/relay usage` | Show cached quota, the selected pool policy and the time of the last check. |
 | `/relay switch` | Request a graceful account switch or retry a paused switch. |
-| `/relay switch status` | Show the pending switch or pause reason. |
+| `/relay switch status` | Show the switch state, pause reason and whether the selected pools match. |
 | `/relay switch cancel` | Withdraw a request or lift a recoverable switch pause. Account checks still apply. |
 | `/relay current` | Show the selected backend ID and cancel a failed selection. |
 | `/relay resume` or `/relay resume ID` | List up to ten recent mapped chats or select one by ID or unique prefix. |

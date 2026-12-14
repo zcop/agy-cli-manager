@@ -171,11 +171,16 @@ agy-cli-manager switch-mode auto
 agy-cli-manager ensure-active --json
 ```
 
-`ensure-active` evaluates the policy and can switch immediately. If no
-standby satisfies the pool rule, the current selection stays in place.
-`agy-cli-manager switch-mode manual` returns control to you. The relay has
-a separate [graceful switching rule](docs/RELAY.md#graceful-switching)
-that defaults to manual.
+In standalone use, `ensure-active` evaluates the policy and can switch
+immediately. If no standby satisfies the pool rule, the current selection
+stays in place. `agy-cli-manager switch-mode manual` returns control to you.
+
+With a relay open, the manager still evaluates your pool rule and chooses
+the standby. The relay shows the manager's warning inside AGY and coordinates
+the [graceful switch](docs/RELAY.md#graceful-switching) across running chats.
+By default, the manager waits for `/relay switch`. To allow automatic switches,
+enable Auto mode in both the manager and the relay. Check the effective rule
+with `agy-cli-manager relay graceful`.
 
 ### Watch for exhaustion in standalone AGY
 

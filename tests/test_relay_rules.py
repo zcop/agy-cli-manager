@@ -49,6 +49,22 @@ class RuleTests(unittest.TestCase):
             self.low["reset_at"] = reset
             self.assertFalse(rules.matches(self.state, self.rule, self.now))
 
+    def test_pool_notice_only_uses_valid_low_limits(self):
+        self.state["quota_policy"].update(configured=True, pools=["Custom"], threshold_percent=8)
+        valid = dict(window="weekly", remaining_percent=7, reset_at=self.low["reset_at"])
+        self.meta["quota_pools"] = {"Custom": [
+            dict(valid, window="5h", remaining_percent=8, reset_at="2026-06-03T00:00:00Z"),
+            dict(valid, remaining_percent=0, reset_at=None),
+            dict(valid, remaining_percent=0, reset_at=self.now.isoformat()),
+            dict(valid, remaining_percent=False), valid,
+        ]}
+        self.assertEqual(rules.decision(self.state, self.rule, self.now).low_readings, {
+            "Custom": dict(window="weekly", remaining_percent=7, last_reset_at="2026-06-03T00:00:00+00:00"),
+        })
+        self.assertFalse(rules.matches(self.state, self.rule, self.now + timedelta(seconds=61)))
+        self.state["quota_policy"]["pools"] = []
+        self.assertFalse(rules.matches(self.state, self.rule, self.now))
+
     def test_bad_data_cannot_request_a_switch(self):
         for value in (None, -1, 101, True, "9", float("nan"), float("inf")):
             self.low["value"] = value
@@ -114,6 +130,29 @@ class RelayRuleCLITests(unittest.TestCase):
             updated = manager.load_state(self.paths)
             self.assertNotIn("relay_graceful_suppressed", updated)
             self.assertEqual("relay_graceful_pending" in updated, not automatic)
+
+    def test_preview_reports_effective_pool_policy_without_saving(self):
+        state = manager.load_state(self.paths)
+        state.update(active="a", accounts={"a": {
+            "quota_pools_refreshed_at": manager.utc_now().isoformat(),
+            "quota_pools": {"Argon": [dict(remaining_percent=12, reset_at="2099-01-01T00:00:00Z")]},
+        }})
+        manager.save_state(self.paths, state)
+        policy = manager.update_quota_policy(self.paths, pools=["Argon", "Other"], threshold_percent=12)
+        initial = self.paths.state_file.read_bytes()
+        options = ("graceful", "--mode", "auto", "--threshold", "1", "--preview")
+        preview = self.invoke(*options, "--json")
+        self.assertTrue(preview["matches"])
+        self.assertEqual(preview["quota_source"], "pools")
+        self.assertEqual(preview["quota_policy"], policy)
+        self.assertEqual(list(preview["low_readings"]), ["Argon"])
+        for part in ("Argon", "ANY", "12%", "inactive"):
+            self.assertIn(part, self.invoke(*options))
+        self.assertEqual(self.paths.state_file.read_bytes(), initial)
+        manager.update_quota_policy(self.paths, match="all")
+        self.assertFalse(self.invoke(*options, "--json")["matches"])
+        manager.update_quota_policy(self.paths, enabled=False)
+        self.assertEqual(self.invoke("graceful", "--json")["quota_source"], "disabled")
 
     def test_reject_invalid_threshold_without_saving(self):
         initial = self.paths.state_file.read_bytes()

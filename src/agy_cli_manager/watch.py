@@ -430,6 +430,8 @@ def poll_quota_logs(
                         on_rotate_cmd = on_rotate
                 elif rotation.outcome == "already_switched":
                     message = f"already switched to {rotation.active or '-'}"
+                elif rotation.outcome == "awaiting_relay":
+                    message = "The manager found a quota match. Check /relay switch status in chat."
                 elif switch_mode == "manual" and not force_switch:
                     message = "quota error observed; switch-mode is manual"
                 else:

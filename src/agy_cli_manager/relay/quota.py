@@ -2,7 +2,6 @@
 import stat
 
 from agy_cli_manager import manager
-from agy_cli_manager.quota_policy import timestamp
 from agy_cli_manager.watch import iter_live_agy_log_files, parse_quota_log_line
 from . import switch_pause
 
@@ -107,8 +106,8 @@ def verify_locked(paths, home, binary, env, *, request=None, family="gemini", be
     return f"Usage refreshed. The check did not confirm zero {label} quota."
 
 
-def failure_message(paths, home, binary, env, offsets, kind, *, request=None, family="gemini", before_switch=None):
-    if kind == "quota" or (kind == "unknown" and new_quota_event(home, offsets)):
+def failure_message(paths, home, binary, env, kind, *, request=None, family="gemini", before_switch=None):
+    if kind == "quota":
         return "AGY reported a quota limit. " + verify_locked(
             paths, home, binary, env, request=request, family=family, before_switch=before_switch)
     return {
@@ -121,17 +120,19 @@ def failure_message(paths, home, binary, env, offsets, kind, *, request=None, fa
 def switch_verified_locked(paths, state, binary, request, *, family="gemini", before_switch=None):
     """Opt-in, single-active recovery. Only run after the failed worker exits."""
     active = state["active"]
-    policy = manager._quota_policy(state.get("quota_policy"))
-    if manager.get_switch_mode(state) != "auto" or not policy["enabled"]:
+    decision = manager.decide_quota_failover(state, family=family, exhaustion=True)
+    if not decision.automatic:
         return "Automatic switching is disabled."
     if not state.get("shared_conversations"):
         return "Shared history is required for relay failover."
-    now = manager.utc_now()
-    if policy["configured"] and not manager.evaluate_quota_policy(state["accounts"][active], policy, now)["triggered"]:
+    if decision.action != "switch":
         return "The selected quota pools do not trigger a switch."
+    family = decision.required_family
     state, selected, candidates = standby_locked(paths, state, family=family, binary=binary)
     if state.get("active") != active:
         return "The active account changed during verification."
+    if manager.decide_quota_failover(state, family=family, exhaustion=True).action != "switch":
+        return "Quota changed during verification. No switch was made."
     if not selected:
         return switch_pause.block(paths, state, trigger="quota", family=family,
                                   candidates=candidates)["message"]
@@ -147,68 +148,36 @@ def standby_locked(paths, state, *, family, binary=None, minimum=0):
     from .shared import history_home
 
     active = state["active"]
-    policy = manager._quota_policy(state.get("quota_policy"))
-    threshold = max(minimum, manager._state_switch_policy(state)["family_thresholds"][family])
 
-    def eligible(candidate_state, name):
-        meta = candidate_state["accounts"][name]
-        check = manager.verify_account(paths, name, meta)
-        if (not check["has_access_token"] or check["problem_status"] in {"disabled", "cooldown", "logged_out"}
-                or manager._family_cooldown_active(meta, family)):
-            return False
+    def can_resume(name):
         try:
-            history_home(paths, candidate_state, manager.account_dir(paths, name))
+            history_home(paths, state, manager.account_dir(paths, name))
         except (OSError, ValueError):
             return False
         return True
 
-    def usable(meta):
-        now = manager.utc_now()
-        when = timestamp(meta.get("quota_pools_refreshed_at"))
-        if not when or not 0 <= (now - when).total_seconds() <= policy["max_age_seconds"]:
-            return False
-        if (policy["enabled"] and policy["configured"]
-                and not manager.evaluate_quota_policy(meta, policy, now)["replacement_usable"]):
-            return False
-        windows = manager._usage_windows_for_family(meta, family)
-        for window in windows.values():
-            reset = timestamp(window.get("reset_at"))
-            value = manager._coerce_usage_value(window.get("value"))
-            if (window.get("status") != "known" or value is None or not threshold < value <= 100
-                    or not reset or reset <= now):
-                return False
-        return True
+    def select_standby():
+        return manager._select_quota_standby(
+            paths, state, required_family=family, minimum=minimum, can_resume=can_resume)
 
-    candidates = [name for name in manager._eligible_switch_candidates(state, exclude=active)
-                  if eligible(state, name)]
-    verified = [name for name in candidates if usable(state["accounts"][name])]
-    if not verified and binary is not None:
-        # At most one stale standby query per confirmed event. Never probe the entire pool.
-        now = manager.utc_now()
-        for name in candidates:
-            meta = state["accounts"][name]
-            last = timestamp(meta.get("quota_pools_refreshed_at"))
-            if last and 0 <= (now - last).total_seconds() <= policy["max_age_seconds"]:
-                continue
-            home = manager.account_dir(paths, name)
-            env = worker_environment(home, manager._normalize_proxy_config(meta.get("proxy")))
-            try:
-                manager._refresh_native_locked(paths, name, str(binary), CHECK_TIMEOUT, environment=env)
-            except (OSError, ValueError):
-                break
-            state = manager.load_state(paths)
-            if state.get("active") != active:
-                return state, None, []
-            if eligible(state, name) and usable(state["accounts"][name]):
-                verified.append(name)
-            break
-    ranked = dict(state, accounts={name: state["accounts"][name] for name in verified})
-    selected = manager._best_switch_candidate(paths, ranked, required_family=family) if verified else None
+    selected, candidates, stale = select_standby()
+    if stale and binary is not None:
+        # Probe only the standby requested by the manager, then ask it again.
+        home = manager.account_dir(paths, stale)
+        env = worker_environment(home, manager._normalize_proxy_config(state["accounts"][stale].get("proxy")))
+        try:
+            manager._refresh_native_locked(paths, stale, str(binary), CHECK_TIMEOUT, environment=env)
+        except (OSError, ValueError):
+            return state, None, candidates
+        state = manager.load_state(paths)
+        if state.get("active") != active:
+            return state, None, []
+        selected, candidates, _ = select_standby()
     return state, selected, candidates
 
 
 def activate_locked(paths, state, selected, request, *, family, reason="quota", trigger="relay",
-                    before_switch=None):
+                    before_switch=None, pause_trigger=None):
     """Commit a verified switch, keeping failed attempts paused even through rollback."""
     active = state["active"]
     previous_stop = state.get(switch_pause.LAST_STOP)
@@ -217,7 +186,8 @@ def activate_locked(paths, state, selected, request, *, family, reason="quota", 
     try:
         # Close admission durably before shutdown or credential preflight can
         # fail. The manager's credential journal takes precedence once written.
-        switch_pause.record_stop(paths, state, trigger=reason, family=family, reason="activation_failed")
+        switch_pause.record_stop(paths, state, trigger=pause_trigger or reason, family=family,
+                                 reason="activation_failed")
         if before_switch:
             try:
                 before_switch(request)

@@ -2,12 +2,14 @@
 
 from agy_cli_manager.manager import (
     ManagerPaths,
+    QuotaDecision,
     RotationResult,
     RouteResult,
     apply_active,
     capture_active_credential,
     build_paths,
     default_root,
+    decide_quota_failover,
     ensure_active_account,
     ensure_layout,
     get_features,
@@ -48,12 +50,14 @@ from agy_cli_manager.watch import (
 
 __all__ = [
     "ManagerPaths",
+    "QuotaDecision",
     "RotationResult",
     "RouteResult",
     "apply_active",
     "capture_active_credential",
     "build_paths",
     "default_root",
+    "decide_quota_failover",
     "ensure_active_account",
     "ensure_layout",
     "get_features",

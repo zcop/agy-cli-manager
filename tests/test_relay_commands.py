@@ -43,6 +43,17 @@ class SlashCommandTests(unittest.TestCase):
         self.assertIn("Unsupported", self.send("/relay cancel other"))
         self.assertFalse(self.router.stopped)
 
+    def test_usage_keeps_fallback_readings_and_empty_cache_with_a_pool_policy(self):
+        state = dict(active="a", accounts={"a": {"enabled": True}},
+                     quota_policy=dict(configured=True, pools=["Argon"]))
+        manager.save_state(self.paths, state)
+        self.assertIn("No cached quota available", self.send("/relay usage"))
+        state["accounts"]["a"].update(usage_status="known", usage_value=28)
+        manager.save_state(self.paths, state)
+        reply = self.send("/relay usage")
+        self.assertIn("28%", reply)
+        self.assertIn("Argon", reply)
+
     def test_command_scoping_and_duplicate_clear(self):
         self.assertIsNone(self.send("/home/user/file needs review"))
         self.assertIsNone(self.send("explain /clear"))

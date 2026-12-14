@@ -1,4 +1,5 @@
 import io
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -8,6 +9,7 @@ from contextlib import redirect_stdout
 
 from agy_cli_manager import manager as m, cli
 from agy_cli_manager.quota_policy import evaluate
+from agy_cli_manager.relay.runtime import Registration
 from agy_cli_manager.watch import poll_quota_logs
 
 
@@ -43,6 +45,33 @@ class QuotaPolicyTests(unittest.TestCase):
         del meta['quota_pools']['Argon']
         self.assertFalse(evaluate(meta, {**self.policy, 'match': 'all'}, self.now)['triggered'])
         self.assertFalse(evaluate(meta, self.policy, self.now)['replacement_usable'])
+
+    def test_manager_decision_controls_warnings_and_switches_without_io(self):
+        state = dict(active="a", accounts={"a": self.meta(90, 5)}, quota_policy=self.policy, switch_mode="auto")
+        decision = m.decide_quota_failover(state, now=self.now)
+        self.assertEqual((decision.source, decision.action, decision.required_family), ("pools", "switch", None))
+        self.assertEqual(list(decision.low_readings), ["Argon"])
+        self.assertEqual(m.decide_quota_failover(state, allow_automatic=False, now=self.now).action, "warn")
+        state["switch_mode"] = "manual"
+        self.assertEqual(m.decide_quota_failover(state, allow_automatic=True, now=self.now).action, "warn")
+        state["quota_policy"]["match"] = "all"
+        self.assertEqual(m.decide_quota_failover(state, now=self.now).action, "stay")
+        state["quota_policy"].update(pools=["Argon"], enabled=False)
+        self.assertEqual(m.decide_quota_failover(state, now=self.now).action, "stay")
+
+    def test_manager_requires_fresh_model_zero_in_addition_to_pool_match(self):
+        meta = self.meta(90, 4)
+        state = dict(active="a", accounts={"a": meta}, quota_policy=self.policy, switch_mode="auto")
+        meta.update(usage_status="known", usage_value=75)
+        self.assertEqual(m.decide_quota_failover(state, exhaustion=True, now=self.now).action, "stay")
+        meta.update(usage_value=0)
+        confirmed = m.decide_quota_failover(state, exhaustion=True, now=self.now)
+        self.assertEqual((confirmed.action, confirmed.required_family), ("switch", "gemini"))
+        state["quota_policy"]["match"] = "all"
+        self.assertEqual(m.decide_quota_failover(state, exhaustion=True, now=self.now).action, "stay")
+        state.pop("quota_policy")
+        stale = self.now + timedelta(hours=1)
+        self.assertEqual(m.decide_quota_failover(state, exhaustion=True, now=stale).action, "stay")
 
     def test_missing_selected_pool_warning_is_fresh_and_account_specific(self):
         paths = self.setup_manager()
@@ -123,6 +152,52 @@ class QuotaPolicyTests(unittest.TestCase):
         self.assertIsNone(m.ensure_active_account(paths).switched_to)
         self.set_quotas(paths, {'a': (0, 0)})
         self.assertEqual(m.ensure_active_account(paths).switched_to, 'b')
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux relay")
+    def test_pool_rotation_defers_only_to_a_live_relay_in_this_root(self):
+        paths = self.setup_manager()
+        self.set_quotas(paths, {'a': (99, 9), 'b': (99, 99)})
+        relay = Registration(paths.root / 'relay/workspace')
+        with relay.active():
+            result = m.ensure_active_account(paths)
+            self.assertFalse(result.triggered)
+            self.assertEqual((result.active, result.reason), ('a', 'awaiting_relay'))
+            self.assertEqual(m.load_state(paths)['switch_history'], [])
+        # Simulate a stale registration after a crash. Only a held lock counts.
+        relay.slot.touch()
+        relay.publish()
+        with Registration(paths.root.parent / 'other/relay/workspace').active():
+            self.assertEqual(m.ensure_active_account(paths).switched_to, 'b')
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux relay")
+    def test_pool_refresh_defers_until_relay_disabled(self):
+        paths = self.setup_manager()
+        self.set_quotas(paths, {'a': (5, 99), 'b': (99, 99)})
+        with (Registration(paths.root / 'relay/workspace').active(),
+              mock.patch.object(m, 'resolve_agy_binary', return_value='/fake/agy'),
+              mock.patch.object(m, '_refresh_native_locked')):
+            self.assertTrue(m.refresh_account_quota_pools(paths, 'a')['evaluation']['triggered'])
+            self.assertEqual(m.load_state(paths)['active'], 'a')
+            m.update_features(paths, {'relay': False})
+            m.refresh_account_quota_pools(paths, 'a')
+            self.assertEqual(m.load_state(paths)['active'], 'b')
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux relay")
+    def test_pool_log_event_defers_to_relay_but_force_can_switch(self):
+        paths = self.setup_manager()
+        m.update_quota_policy(paths, match='all')
+        self.set_quotas(paths, {'a': (0, 0), 'b': (99, 99)})
+        log = m.get_live_dir(m.load_state(paths)) / 'antigravity-cli/log/cli-test.log'
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text('Individual quota reached\n')
+        with Registration(paths.root / 'relay/workspace').active():
+            result = poll_quota_logs(paths, from_start=True)
+            self.assertFalse(result.rotated)
+            self.assertFalse(result.restart_required)
+            self.assertEqual(result.rotation.outcome, 'awaiting_relay')
+            self.assertIn('/relay switch status', result.message)
+            self.assertEqual(m.load_state(paths)['active'], 'a')
+            self.assertEqual(m.ensure_active_account(paths, force=True).switched_to, 'b')
 
     def test_unknown_standby_keeps_current_account_and_profile(self):
         paths = self.setup_manager()

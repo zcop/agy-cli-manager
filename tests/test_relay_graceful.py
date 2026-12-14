@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import timedelta
+import io
 import json
 from pathlib import Path
 import socket
@@ -59,6 +60,18 @@ class GracefulTests(unittest.TestCase):
         state["relay_graceful"] = dict(mode="auto", family="gemini", window="weekly",
                                        wait=wait, threshold_percent=10.0)
         manager.save_state(self.paths, {**state, **changes})
+
+    def set_pools(self, active, standby):
+        state = self.state()
+        for account, readings in (("a", active), ("b", standby)):
+            pools = manager._parse_usage_pools("\n".join(
+                f"{name}\t{window}\t{value}%\t2099-01-01T00:00:00Z"
+                for name, value in readings.items() for window in ("5h", "weekly")
+            ))
+            state["accounts"][account].update(
+                quota_pools=pools, usage_families=manager._families_from_pools(pools),
+                quota_pools_refreshed_at=manager.utc_now().isoformat())
+        manager.save_state(self.paths, state)
 
     def local(self, suffix=""):
         return self.router.handle(str(uuid4()), "/relay switch" + suffix, str(uuid4()))
@@ -215,6 +228,226 @@ class GracefulTests(unittest.TestCase):
         self.assertEqual(self.send("first"), "ok")
         self.assertEqual(self.calls, [("b", "first")])
         self.assertEqual(self.state()["switch_history"][0]["reason"], "threshold")
+
+    def test_single_custom_pool_uses_manager_threshold_without_family_windows(self):
+        self.configure()
+        manager.update_quota_policy(self.paths, pools=["Argon"], threshold_percent=15)
+        self.set_pools({"Argon": 15}, {"Argon": 16})
+        self.send("first")
+        self.assertEqual(self.calls, [("b", "first")])
+        self.assertEqual(self.state()["switch_history"][0]["reason"], "threshold")
+        self.refresh.assert_not_called()
+
+    def test_relay_obeys_manager_warning_even_when_auto_is_requested(self):
+        self.configure()
+        manager.update_quota_policy(self.paths, pools=["Argon"])
+        self.set_pools({"Argon": 4}, {"Argon": 80})
+        warn = manager.decide_quota_failover(self.state(), allow_automatic=False)
+        with (patch.object(manager, "decide_quota_failover", return_value=warn),
+              patch.object(manager, "_select_quota_standby", side_effect=AssertionError("unexpected rotation"))):
+            self.assertIn("Argon", self.frontend_reply())
+            self.assertEqual(runtime.status(self.paths, self.paths.root)["graceful_action"], "warn")
+        self.assertEqual(self.calls, [("a", "test")])
+        self.assertFalse(self.state()["switch_history"])
+
+    def frontend_reply(self, notices=True, *, failover=False):
+        request = object.__new__(server.Request)
+        request.server = SimpleNamespace(
+            aliases={}, database=self.paths.root / "test.sqlite", show_notices=notices,
+            commands=self.router, worker=server.ManagedWorker(Path("fake"), self.paths.root, failover=failover),
+        )
+        request.rfile = io.BytesIO(json.dumps([str(uuid4()), "test"]).encode() + b"\n")
+        request.wfile = io.BytesIO()
+        request.handle()
+        return json.loads(request.wfile.getvalue())
+
+    def test_frontend_notices_follow_matching_pools_once_per_condition(self):
+        manager.update_quota_policy(self.paths, pools=["Argon", "Other"], threshold_percent=15)
+        self.set_pools({"Gemini Models": 5, "Argon": 14, "Other": 80}, {"Argon": 50})
+        self.assertEqual(self.frontend_reply(notices=False), "ok")
+        notice = self.frontend_reply()
+        for part in ("ANY", "Argon", "14%", "/relay switch"):
+            self.assertIn(part, notice)
+        self.assertNotIn("Gemini", notice)
+        self.assertNotIn("Other", notice)
+        self.assertEqual(self.frontend_reply(), "ok")
+        self.assertIn("Argon", self.local(" status"))
+        manager.update_quota_policy(self.paths, match="all")
+        self.assertEqual(self.frontend_reply(), "ok")
+        self.set_pools({"Argon": 14, "Other": 7}, {"Argon": 50})
+        notice = self.frontend_reply()
+        for part in ("ALL", "Other", "7%", "Argon", "14%"):
+            self.assertIn(part, notice)
+        manager.update_quota_policy(self.paths, pools=["Other"])
+        notice = self.frontend_reply()
+        self.assertIn("Other", notice)
+        self.assertNotIn("Argon", notice)
+        self.assertEqual(self.calls, [("a", "test")] * 6)
+        self.assertEqual(self.state()["switch_history"], [])
+        self.refresh.assert_not_called()
+
+    def test_cached_zero_blocks_model_but_only_matching_policy_signals_switch(self):
+        manager.update_quota_policy(self.paths, pools=["Gemini Models", "Argon"], match="all")
+        self.set_pools({"Gemini Models": 0, "Argon": 80}, {"Gemini Models": 90, "Argon": 60})
+        blocked = self.frontend_reply()
+        self.assertIn("Gemini quota exhausted", blocked)
+        self.assertNotIn("/relay switch", blocked)
+        manager.update_quota_policy(self.paths, match="any")
+        self.assertIn("/relay switch", self.frontend_reply())
+        self.assertEqual(self.calls, [])
+        self.assertFalse(self.state()["switch_history"])
+
+    def test_backend_quota_error_warns_after_refresh_without_sending_a_second_prompt(self):
+        self.check_backend_quota_warning(failover=False)
+
+    def test_manual_manager_warns_on_backend_exhaustion_even_with_failover(self):
+        manager.set_switch_mode(self.paths, "manual")
+        self.check_backend_quota_warning(failover=True)
+
+    def test_new_log_event_can_trigger_a_verified_pool_warning(self):
+        with patch.object(quota, "new_quota_event", return_value=True) as event:
+            self.check_backend_quota_warning(failover=False, kind="unknown")
+        event.assert_called_once()
+
+    def check_backend_quota_warning(self, *, failover, kind="quota"):
+        manager.update_quota_policy(self.paths, pools=["Gemini Models", "Argon"], match="any")
+
+        def refresh(*args, **kwargs):
+            self.set_pools({"Gemini Models": 0, "Argon": 80}, {"Gemini Models": 90, "Argon": 60})
+
+        self.refresh.side_effect = refresh
+        with patch.object(server, "worker_turn", side_effect=quota.WorkerFailure(kind)) as worker:
+            blocked = self.frontend_reply(failover=failover)
+        self.assertIn("ANY", blocked)
+        self.assertIn("0%", blocked)
+        self.assertIn("/relay switch", blocked)
+        self.assertIn("acknowledge", blocked)
+        worker.assert_called_once()
+        self.refresh.assert_called_once()
+        self.assertFalse(self.state()["switch_history"])
+
+    def test_manual_manager_warns_on_verified_cached_zero_even_with_failover(self):
+        manager.set_switch_mode(self.paths, "manual")
+        manager.update_quota_policy(self.paths, pools=["Gemini Models", "Argon"], match="any")
+        self.set_pools({"Gemini Models": 0, "Argon": 80}, {"Gemini Models": 90, "Argon": 60})
+        self.refresh.side_effect = None
+        blocked = self.frontend_reply(failover=True)
+        for part in ("ANY", "Gemini Models", "0%", "/relay switch"):
+            self.assertIn(part, blocked)
+        self.refresh.assert_called_once()
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.state()["active"], "a")
+        self.assertFalse(self.state()["switch_history"])
+
+    def test_manual_retry_uses_new_pool_policy_after_ordinary_family_pause(self):
+        self.set_pools({"Gemini Models": 9, "Argon": 5}, {"Gemini Models": 5, "Argon": 80})
+        self.assertEqual(graceful.request(self.paths)["status"], "blocked")
+        manager.update_quota_policy(self.paths, pools=["Argon"])
+        self.assertEqual(graceful.request(self.paths)["status"], "switched")
+        self.assertEqual(self.state()["active"], "b")
+        self.refresh.assert_not_called()
+
+    def test_verified_exhaustion_retry_still_requires_the_affected_family(self):
+        manager.update_quota_policy(self.paths, pools=["Gemini Models", "Argon"], match="all")
+        self.set_pools({"Gemini Models": 0, "Argon": 5}, {"Gemini Models": 0, "Argon": 90})
+        self.refresh.side_effect = None
+        with self.assertRaisesRegex(server.AccountError, "Relay paused"):
+            self.send("blocked", failover=True)
+        for _ in range(2):
+            self.assertEqual(graceful.request(self.paths)["status"], "blocked")
+            self.assertEqual(self.state()["active"], "a")
+        self.set_pools({"Gemini Models": 0, "Argon": 5}, {"Gemini Models": 75, "Argon": 0})
+        self.assertEqual(graceful.request(self.paths)["status"], "switched")
+        self.assertEqual(self.calls, [])
+        self.refresh.assert_called_once()
+
+    def test_standby_reset_uses_pool_replacement_rule(self):
+        self.set_pools({"Argon": 4, "Other": 2}, {"Argon": 0, "Other": 7})
+        state = self.state()
+        pools = state["accounts"]["b"]["quota_pools"]
+        pools["Argon"][1]["reset_at"] = "2099-01-04T00:00:00Z"
+        pools["Other"][0]["reset_at"] = "2099-01-03T00:00:00Z"
+        manager.save_state(self.paths, state)
+        for match, reason, day in (("any", "no_quota", "04"), ("all", "low_quota", "03")):
+            manager.update_quota_policy(self.paths, pools=list(pools), match=match)
+            result = graceful.request(self.paths)
+            self.assertEqual(result["reason"], reason)
+            self.assertIsNone(result["family"])
+            self.assertNotIn("Gemini", result["message"])
+            self.assertEqual(result["reset_at"], f"2099-01-{day}T00:00:00+00:00")
+            self.assertEqual(graceful.request(self.paths, cancel=True)["status"], "cancelled")
+
+    def test_any_needs_all_standby_pools_even_on_manual_retry(self):
+        self.configure()
+        manager.update_quota_policy(self.paths, pools=["Gemini Models", "Argon"], match="any")
+        active = {"Gemini Models": 80, "Argon": 8}
+        self.set_pools(active, {"Gemini Models": 90})
+        with self.assertRaises(TurnBlocked):
+            self.send("held")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(graceful.request(self.paths)["status"], "blocked")
+        self.set_pools(active, {"Gemini Models": 90, "Argon": 50})
+        self.assertEqual(graceful.request(self.paths)["status"], "switched")
+        self.send("fresh")
+        self.assertEqual(self.calls, [("b", "fresh")])
+        self.refresh.assert_not_called()
+
+    def test_all_waits_for_both_pools_and_accepts_one_usable_standby_pool(self):
+        self.configure()
+        manager.update_quota_policy(self.paths, pools=["Gemini Models", "Argon"], match="all")
+        standby = {"Gemini Models": 5, "Argon": 80}
+        self.set_pools({"Gemini Models": 9, "Argon": 80}, standby)
+        self.send("one low")
+        self.assertIsNone(self.router.switch_notice(None))
+        self.set_pools({"Gemini Models": 9, "Argon": 8}, standby)
+        self.send("both low")
+        self.assertEqual(self.calls, [("a", "one low"), ("b", "both low")])
+        self.assertEqual(len(self.state()["switch_history"]), 1)
+        self.refresh.assert_not_called()
+
+    def test_missing_or_stale_selected_pool_never_falls_back_to_low_gemini(self):
+        self.configure()
+        manager.update_features(self.paths, {"auto-refresh": False})
+        manager.update_quota_policy(self.paths, pools=["Argon"])
+        standby = {"Gemini Models": 90, "Argon": 70}
+        self.set_pools({"Gemini Models": 9}, standby)
+        self.send("missing")
+        self.set_pools({"Gemini Models": 9, "Argon": 1}, standby)
+        state = self.state()
+        state["accounts"]["a"]["quota_pools_refreshed_at"] = (manager.utc_now() - timedelta(days=1)).isoformat()
+        manager.save_state(self.paths, state)
+        self.send("stale")
+        self.assertEqual(self.calls, [("a", "missing"), ("a", "stale")])
+        self.assertEqual(self.state()["switch_history"], [])
+        self.refresh.assert_not_called()
+
+    def test_disabled_pool_policy_leaves_switch_to_user(self):
+        self.configure()
+        manager.update_quota_policy(self.paths, pools=["Argon"], enabled=False)
+        self.set_pools({"Gemini Models": 9, "Argon": 1}, {"Gemini Models": 90, "Argon": 1})
+        self.send("manual")
+        self.assertEqual(self.calls, [("a", "manual")])
+        self.assertIsNone(self.router.switch_notice(None))
+        self.assertEqual(graceful.request(self.paths)["status"], "switched")
+        self.refresh.assert_not_called()
+
+    def test_changing_any_to_all_while_busy_cancels_automatic_wait(self):
+        manager.update_quota_policy(self.paths, pools=["Gemini Models", "Argon"], match="any")
+        self.set_pools({"Gemini Models": 9, "Argon": 80}, {"Gemini Models": 90, "Argon": 70})
+        running = self.busy()
+        self.configure("idle")
+        self.send("other")
+        self.assertIn(graceful.PENDING, self.state())
+        with coordination.admission(self.paths):
+            state = self.state()
+            state["quota_policy"]["match"] = "all"
+            manager.save_state(self.paths, state)
+        self.release.set()
+        self.assertEqual(running.result(timeout=3), "ok")
+        self.assertNotIn(graceful.PENDING, self.state())
+        self.assertEqual(self.state()["active"], "a")
+        self.assertEqual(self.state()["switch_history"], [])
+        self.refresh.assert_not_called()
 
     def test_corrupt_pending_request_cannot_switch_or_block_new_prompts(self):
         state = self.state()

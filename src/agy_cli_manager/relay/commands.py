@@ -94,9 +94,24 @@ def cached_usage(state):
                 lines.append(f"Gemini {name} · {value:g}% remaining · reset {window.get('reset_at') or 'unknown'}")
     if len(lines) == 1:
         lines.append("No cached quota available.")
+    if policy := rules.decision(state, rules.get_rule(state)).policy:
+        lines.append("Switch policy: " + rules.policy_summary(policy))
     lines.append("Last check " + str(meta.get("quota_pools_refreshed_at") or meta.get("last_live_check_at") or "unknown"))
     lines.append("Run agy-cli-manager refresh-usage for a live check.")
     return "\n".join(lines)
+
+
+def _quota_notice(readings, policy):
+    windows = {"weekly": " weekly", "5h": " five-hour"}
+    lines = []
+    if policy and len(policy["pools"]) > 1:
+        lines.append(f"{policy['match'].upper()} rule matched ({policy['threshold_percent']:g}% threshold).")
+    for name, low in list(readings.items())[:3]:
+        label = rules.pool_label(name) + windows.get(low["window"], "")
+        lines.append(f"{label} quota remaining: {low['remaining_percent']:g}%.")
+    if len(readings) > 3:
+        lines.append(f"{len(readings) - 3} more pools are low.")
+    return " ".join(lines)
 
 
 @dataclass
@@ -118,19 +133,19 @@ class Commands:
         """Show one local warning per frontend while the same condition holds."""
         state = manager.load_state(self.paths)
         rule = rules.get_rule(state)
-        reading = rules.low_reading(state, rule)
-        if reading is None:
+        decision = rules.decision(state, rule)
+        readings = decision.low_readings
+        if not readings:
             self.warned = None
             return message
-        key = (state.get("active"), rule, message)
+        policy = decision.policy
+        key = (state.get("active"), rule, policy, tuple(readings), message)
         if key == self.warned:
             return None
         self.warned = key
         if message:
             return message
-        label = "Gemini" if rule["family"] == "gemini" else "Claude/GPT"
-        window = "weekly" if reading[0] == "weekly" else "five-hour"
-        return (f"{label} {window} quota remaining: {reading[1]:g}%. "
+        return (_quota_notice(readings, policy) + " "
                 "Use /relay switch when ready or /relay usage for details.")
 
     def observe(self, sid, effort):
@@ -184,7 +199,16 @@ class Commands:
             return cached_usage(state)
         if name == "switch":
             if args == ["status"]:
-                return graceful.status(state)["message"]
+                message = graceful.status(state)["message"]
+                decision = rules.decision(state, rules.get_rule(state))
+                if policy := decision.policy:
+                    message += "\nSwitch policy: " + rules.policy_summary(policy)
+                    readings = decision.low_readings
+                    if readings:
+                        message += "\n" + _quota_notice(readings, policy)
+                    elif policy["enabled"]:
+                        message += "\nNo matching fresh quota reading."
+                return message
             if args in ([], ["cancel"]):
                 return graceful.request(self.paths, cancel=bool(args))["message"]
             return "Use /relay switch, /relay switch status or /relay switch cancel."

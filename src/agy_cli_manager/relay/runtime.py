@@ -160,7 +160,7 @@ def cancel(state, request):
 
 
 def status(paths, workspace):
-    from . import graceful, shared
+    from . import graceful, rules, shared
 
     state = load_state(paths)
     active = state.get("active")
@@ -174,6 +174,7 @@ def status(paths, workspace):
     switch = state.get("switch_runtime") or {}
     history = state.get("switch_history") or []
     waiting = graceful.status(state)
+    decision = rules.decision(state, rules.get_rule(state))
     return {
         "frontends": len(running),
         "stopped_frontends": sum(bool(item.get("stopped")) for item in running),
@@ -187,6 +188,9 @@ def status(paths, workspace):
         "switch_pending": bool(state.get("pending_relay_switch")) or switch.get("status") == "switching",
         "graceful_switch": waiting["status"],
         "graceful_wait": waiting.get("wait"),
+        "graceful_quota_source": decision.source,
+        "graceful_matches": bool(decision.low_readings),
+        "graceful_action": decision.action,
         "switch_blocked_reason": waiting.get("reason"),
         "switch_blocked_family": waiting.get("family"),
         "switch_blocked_trigger": waiting.get("trigger"),

@@ -20,12 +20,6 @@ def _result(status, message, **fields):
     return {"status": status, "message": message, **fields}
 
 
-def _automatic(state, rule):
-    policy = manager._quota_policy(state.get("quota_policy"))
-    return (rule["mode"] == "auto" and manager.get_switch_mode(state) == "auto"
-            and policy["enabled"] and bool(state.get("shared_conversations")))
-
-
 def _refresh_due(paths, state, binary):
     """Only explicitly enabled automatic rules can query usage at turn boundaries."""
     active = state["active"]
@@ -51,14 +45,19 @@ def _refresh_due(paths, state, binary):
     return manager.load_state(paths)
 
 
-def _observation(state, rule):
+def _observation(state, rule, policy):
     active = state["active"]
-    return dict(source=active, rule=rule, reading=state["accounts"][active].get("quota_pools_refreshed_at"))
+    observation = dict(source=active, rule=rule, reading=state["accounts"][active].get("quota_pools_refreshed_at"))
+    if policy:
+        observation["quota_policy"] = policy
+    return observation
 
 
 def _valid_request(pending):
     """A partial or damaged record cannot authorize a profile change."""
     if not isinstance(pending, dict) or type(pending.get("automatic")) is not bool:
+        return False
+    if pending.get("quota_family") not in (None, *manager.USAGE_FAMILY_NAMES):
         return False
     try:
         UUID(str(pending.get("request_id")))
@@ -93,12 +92,16 @@ def _advance(paths, group, state, *, manual=False, binary=None):
         manager.save_state(paths, state)
         return _result("cancelled", "Invalid graceful switch request discarded. No account change was made.")
     rule = rules.get_rule(state)
-    if paused and paused["family"] in manager.USAGE_FAMILY_NAMES:
-        # Explicit retry after a model-specific quota failure uses that family.
-        rule = dict(rule, family=paused["family"])
-    automatic = _automatic(state, rule)
+    decision = rules.decision(state, rule)
+    policy = decision.policy
+    # Only a verified exhaustion pins a model family across explicit retries.
+    # An ordinary request can be retried after changing the selected pools.
+    quota_family = pending.get("quota_family") if pending else None
+    if paused and paused.get("trigger") == "quota" and paused.get("family") in manager.USAGE_FAMILY_NAMES:
+        quota_family = paused["family"]
+    automatic = decision.automatic
     auto_refresh = manager._feature_flags(state)["auto-refresh"]
-    if pending and (pending["source"] != active or
+    if pending and (pending["source"] != active or pending.get("quota_policy") != policy or
                     (pending["automatic"] and (not automatic or pending["rule"] != rule))):
         state.pop(PENDING)
         manager.save_state(paths, state)
@@ -107,9 +110,14 @@ def _advance(paths, group, state, *, manual=False, binary=None):
         return None
     if state.get("pending_relay_switch"):
         return _result("blocked", manager.SWITCH_RECOVERY_MESSAGE)
+    if pending:
+        rule = pending["rule"]
+        decision = rules.decision(state, rule)
+    family = quota_family or decision.required_family
+    manual_trigger = "quota" if quota_family else "manual"
     if manual and (not active or active not in state["accounts"]
                    or not manager._eligible_switch_candidates(state, exclude=active)):
-        return switch_pause.block(paths, state, trigger="manual", family=rule["family"])
+        return switch_pause.block(paths, state, trigger=manual_trigger, family=family)
     if not active or active not in state["accounts"] or not state.get("shared_conversations"):
         return _result("blocked", "A selected account and shared history are required for a graceful switch.")
     history_home(paths, state, manager.account_dir(paths, active))
@@ -117,13 +125,13 @@ def _advance(paths, group, state, *, manual=False, binary=None):
     if pending and busy:
         return _waiting(pending)
     if pending:
-        rule = pending["rule"]
         manual = not pending["automatic"]
     probe = None
     if not manual:
         if binary and auto_refresh:
             state = _refresh_due(paths, state, binary)
-        if not rules.matches(state, rule) or _observation(state, rule) == state.get(SUPPRESSED):
+        if (rules.decision(state, rule).action != "switch"
+                or _observation(state, rule, policy) == state.get(SUPPRESSED)):
             if pending:
                 state.pop(PENDING, None)
                 manager.save_state(paths, state)
@@ -131,8 +139,7 @@ def _advance(paths, group, state, *, manual=False, binary=None):
             return None
         if not pending and auto_refresh and binary:
             probe = _standby_probe(paths, state, binary)
-    family = rule["family"]
-    minimum = 0 if manual else rule["threshold_percent"]
+    minimum = 0 if manual or family is None else rule["threshold_percent"]
     state, target, candidates = quota.standby_locked(paths, state, family=family, binary=probe,
                                                      minimum=minimum)
     # Keep the previous hold on disk until the replacement decision is
@@ -143,16 +150,17 @@ def _advance(paths, group, state, *, manual=False, binary=None):
         if pending:
             manager.save_state(paths, state)
         return _result("cancelled", "Account selection changed. The previous switch was cancelled.")
-    if not manual and not rules.matches(state, rule):
+    if not manual and rules.decision(state, rule).action != "switch":
         if pending:
             manager.save_state(paths, state)
         return _result("cancelled", "The quota rule no longer matches. Switch cancelled.")
     if not target:
-        return switch_pause.block(paths, state, trigger="manual" if manual else "threshold",
+        return switch_pause.block(paths, state, trigger=manual_trigger if manual else "threshold",
                                   family=family, candidates=candidates, minimum=minimum)
     if not pending:
         pending = dict(source=active, target=target, request_id=str(uuid4()), automatic=not manual,
-                       rule=rule, started_at=manager.utc_now().isoformat())
+                       rule=rule, quota_policy=policy, quota_family=quota_family,
+                       started_at=manager.utc_now().isoformat())
     if busy:
         state.pop(switch_pause.PAUSE, None)
         state[PENDING] = pending
@@ -160,7 +168,8 @@ def _advance(paths, group, state, *, manual=False, binary=None):
         return _waiting(pending)
     try:
         quota.activate_locked(paths, state, target, pending["request_id"], family=family,
-                              reason="manual" if manual else "threshold", trigger="relay-graceful")
+                              reason="manual" if manual else "threshold", trigger="relay-graceful",
+                              pause_trigger=manual_trigger if manual else "threshold")
     except quota.ActivationError as exc:
         return switch_pause.status(manager.load_state(paths)) or _result("blocked", str(exc))
     return _result("switched", "Graceful switch complete. Chats resume on the next prompt.")
@@ -195,7 +204,7 @@ def request(paths, *, cancel=False):
         rule = rules.get_rule(state)
         if (rule["mode"] == "auto" and state.get("active") in state["accounts"]
                 and (paused or (_valid_request(pending) and pending["source"] == state.get("active")))):
-            state[SUPPRESSED] = _observation(state, rule)
+            state[SUPPRESSED] = _observation(state, rule, rules.decision(state, rule).policy)
         manager.save_state(paths, state)
         if paused:
             return _result("cancelled", "Switch cancelled. Send a new prompt when the current account is usable.")

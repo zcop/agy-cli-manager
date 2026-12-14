@@ -403,5 +403,5 @@ server.backend(Path(sys.argv[1]), "private", None, root=Path(sys.argv[2]), turn=
             with self.assertRaises(quota.WorkerFailure) as exc:
                 response([{"event": "error", "error": {"message": error}}], None)
             self.assertEqual(str(exc.exception), kind)
-            quota.failure_message(self.paths, self.home, self.bin, {}, {}, kind)
+            quota.failure_message(self.paths, self.home, self.bin, {}, kind)
         self.assertFalse(self.calls.exists())

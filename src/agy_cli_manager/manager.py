@@ -24,7 +24,9 @@ else:
     import fcntl
 
 from agy_cli_manager.watch import get_log_watch_snapshot
-from agy_cli_manager.quota_policy import normalize_policy as _quota_policy, evaluate as evaluate_quota_policy
+from agy_cli_manager.quota_policy import (
+    normalize_policy as _quota_policy, evaluate as evaluate_quota_policy, timestamp as _quota_timestamp,
+)
 
 
 MANAGED_PROFILE_FILES = (
@@ -113,6 +115,22 @@ class EnsureActiveResult:
     reason: str | None
     cooldown_minutes: int
     required_family: str | None = None
+
+
+@dataclass(frozen=True)
+class QuotaDecision:
+    """Cached manager decision before checking standby availability or stopping workers."""
+    source: str
+    policy: dict | None
+    low_readings: dict
+    required_family: str | None
+    automatic: bool
+
+    @property
+    def action(self) -> str:
+        if not self.low_readings:
+            return "stay"
+        return "switch" if self.automatic else "warn"
 
 
 @dataclass
@@ -2388,6 +2406,75 @@ def get_quota_policy(paths: ManagerPaths) -> dict:
     return _quota_policy(load_state(paths).get("quota_policy"))
 
 
+def decide_quota_failover(
+    state: dict, *, family: str = "gemini", window: str = "either",
+    threshold_percent: float = DEFAULT_SHORT_SWITCH_THRESHOLD_PERCENT,
+    allow_automatic: bool = True, exhaustion: bool = False, now: datetime | None = None,
+) -> QuotaDecision:
+    """Evaluate cached evidence without changing accounts, making requests or taking locks.
+
+    Manager Manual mode always requires approval. Callers can also opt out
+    of automatic switching.
+    Exhaustion additionally requires zero quota for the model in use and
+    requires that same family on the replacement.
+    """
+    family = _normalize_usage_family(family)
+    if window not in ("either", *USAGE_WINDOW_NAMES):
+        raise ValueError("Invalid quota window.")
+    if type(threshold_percent) not in (int, float) or not 0 <= threshold_percent <= 100:
+        raise ValueError("Invalid quota threshold.")
+    policy = _quota_policy(state.get("quota_policy"))
+    if not policy["enabled"]:
+        return QuotaDecision("disabled", policy, {}, family, False)
+    pools = policy["configured"]
+    source = "pools" if pools else "family"
+    automatic = (allow_automatic is True and get_switch_mode(state) == "auto"
+                 and (not pools or bool(policy["pools"])))
+    readings = {}
+    active, accounts = state.get("active"), state.get("accounts")
+    meta = accounts.get(active) if isinstance(active, str) and active and isinstance(accounts, dict) else None
+    now = now or utc_now()
+    if isinstance(meta, dict) and now.tzinfo and _quota_current(meta, policy, now):
+        if pools:
+            result = evaluate_quota_policy(meta, policy, now)
+            if result["triggered"]:
+                readings = result["limiting"]
+        elif not exhaustion:
+            readings = _family_quota_readings(meta, family, window, threshold_percent, now)
+        if exhaustion:
+            if not _is_family_quota_exhausted(meta, now, threshold_percent=0, family=family):
+                readings = {}
+            elif not pools:
+                # A verified zero still blocks the model even without a reported reset.
+                label = "Gemini" if family == "gemini" else "Claude/GPT"
+                readings = {label: {"window": None, "remaining_percent": 0}}
+    return QuotaDecision(source, policy if pools else None, readings,
+                         family if exhaustion or not pools else None, automatic)
+
+
+def _quota_current(meta, policy, now):
+    checked = _quota_timestamp(meta.get("quota_pools_refreshed_at"))
+    return checked is not None and 0 <= (now - checked).total_seconds() <= policy["max_age_seconds"]
+
+
+def _family_quota_readings(meta, family, window, threshold, now):
+    lowest = None
+    for name, reading in _usage_windows_for_family(meta, family).items():
+        if window not in ("either", name):
+            continue
+        value = reading["value"]
+        reset = _quota_timestamp(reading["reset_at"])
+        if (reading["status"] == "known" and type(value) in (int, float)
+                and 0 <= value <= threshold and reset and reset > now):
+            if lowest is None or value < lowest[1]:
+                lowest = name, value
+    if lowest is None:
+        return {}
+    label = "Gemini" if family == "gemini" else "Claude/GPT"
+    return {label: {"window": "weekly" if lowest[0] == "weekly" else "5h",
+                    "remaining_percent": lowest[1]}}
+
+
 def update_quota_policy(paths: ManagerPaths, **changes) -> dict:
     allowed = {"enabled", "pools", "match", "threshold_percent", "max_age_seconds"}
     if set(changes) - allowed:
@@ -2409,25 +2496,126 @@ def update_quota_policy(paths: ManagerPaths, **changes) -> dict:
     return policy
 
 
+def _family_standby_ready(meta, family, threshold, now):
+    for window in _usage_windows_for_family(meta, family).values():
+        reset = _quota_timestamp(window.get("reset_at"))
+        value = _coerce_usage_value(window.get("value"))
+        if (window.get("status") != "known" or value is None or not threshold < value <= 100
+                or not reset or reset <= now):
+            return False
+    return True
+
+
+def _select_quota_standby(paths, state, *, required_family=None, minimum=0, can_resume=None):
+    """Choose a verified replacement and, if needed, a single standby to refresh.
+
+    A session owner may veto a profile that cannot resume its history. Account
+    eligibility, quota checks and ranking always belong to the manager.
+    """
+    policy = _quota_policy(state.get("quota_policy"))
+    family = required_family
+    threshold = max(minimum, _state_switch_policy(state)["family_thresholds"][family]) if family else 0
+    now = utc_now()
+    candidates, verified = [], []
+    stale = None
+    for name in _eligible_switch_candidates(state, exclude=state.get("active")):
+        meta = state["accounts"][name]
+        if family and _family_cooldown_active(meta, family, now):
+            continue
+        if can_resume is not None:
+            check = verify_account(paths, name, meta)
+            if (not check["has_access_token"] or check["problem_status"] in {"disabled", "cooldown", "logged_out"}
+                    or not can_resume(name)):
+                continue
+        elif _derive_health_status(paths, name, meta) in {"auth_missing", "auth_expired", "disabled", "cooldown"}:
+            continue
+        candidates.append(name)
+        if not _quota_current(meta, policy, now):
+            if stale is None:
+                stale = name
+            continue
+        if policy["enabled"] and policy["configured"]:
+            if not evaluate_quota_policy(meta, policy, now)["replacement_usable"]:
+                continue
+        elif family is None:
+            continue
+        if family is None or _family_standby_ready(meta, family, threshold, now):
+            verified.append(name)
+    ranked = dict(state, accounts={name: state["accounts"][name] for name in verified})
+    selected = _best_switch_candidate(paths, ranked, required_family=family) if verified else None
+    return selected, candidates, None if selected else stale
+
+
+def _pool_shortfall(state, candidates):
+    policy = _quota_policy(state.get("quota_policy"))
+    # ANY needs every pool to recover. ALL needs just one available pool.
+    any_low = policy["match"] == "any"
+    zero_blocks = any if any_low else all
+    ready_at = max if any_low else min
+    now = utc_now()
+    resets = []
+    exhausted = True
+    for name in candidates:
+        result = evaluate_quota_policy(state["accounts"][name], policy, now)
+        if not result["triggered"]:
+            return "unverified", None
+        limits = result["limiting"].values()
+        exhausted = exhausted and zero_blocks(row["remaining_percent"] == 0 for row in limits)
+        resets.append(ready_at(_quota_timestamp(row["last_reset_at"]) for row in limits))
+    return ("no_quota" if exhausted else "low_quota"), min(resets).isoformat()
+
+
+def _standby_shortfall(state, candidates, family, minimum):
+    """Explain a rejected selection without treating unknown usage as exhaustion."""
+    if not state["accounts"]:
+        return "no_account", None
+    if state.get("active") not in state["accounts"]:
+        return "no_selection", None
+    if not candidates:
+        return "no_standby", None
+    if family is None:
+        return _pool_shortfall(state, candidates)
+    threshold = max(minimum, _state_switch_policy(state)["family_thresholds"][family])
+    policy = _quota_policy(state.get("quota_policy"))
+    now = utc_now()
+    resets = []
+    exhausted = True
+    for name in candidates:
+        meta = state["accounts"][name]
+        if not _quota_current(meta, policy, now):
+            return "unverified", None
+        limits = []
+        for window in _usage_windows_for_family(meta, family).values():
+            value = window.get("value")
+            reset = _quota_timestamp(window.get("reset_at"))
+            if (window.get("status") == "known" and type(value) in (int, float)
+                    and 0 <= value <= threshold and reset and reset > now):
+                limits.append((value, reset))
+        if not limits:
+            return "unverified", None
+        exhausted = exhausted and any(value == 0 for value, _ in limits)
+        # Each standby needs all of its limiting windows to reset.
+        resets.append(max(reset for _, reset in limits))
+    return ("no_quota" if exhausted else "low_quota"), min(resets).isoformat()
+
+
 def _apply_pool_quota_locked(paths, state, *, force=False, trigger="quota-policy") -> RotationResult:
     """Caller holds manager lock. Keep the active profile if no proven replacement exists."""
-    policy = _quota_policy(state.get("quota_policy"))
     previous = state.get("active")
     result = RotationResult(previous, previous, None, False, "pool_quota_exhausted", 0, "not_triggered")
-    if (not policy["enabled"] or (get_switch_mode(state) != "auto" and not force) or not previous):
-        return result
     now = utc_now()
-    if not evaluate_quota_policy(state["accounts"].get(previous, {}), policy, now)["triggered"]:
+    decision = decide_quota_failover(state, now=now)
+    if decision.source != "pools" or not decision.low_readings or (not force and decision.action != "switch"):
         return result
-    candidates = []
-    for name in _eligible_switch_candidates(state, exclude=previous):
-        meta = state["accounts"][name]
-        if _derive_health_status(paths, name, meta) in {"auth_missing", "auth_expired", "disabled", "cooldown"}:
-            continue
-        if evaluate_quota_policy(meta, policy, now)["replacement_usable"]:
-            candidates.append(name)
-    # Retain the existing health/usage ranking among policy-compliant accounts.
-    selected = _best_switch_candidate(paths, state, exclude=previous) if candidates else None
+    # A refresh or log event must not bypass the relay's manual warning,
+    # graceful wait or pause. Stale workspaces have no live registration lock.
+    relay_root = paths.root / "relay"
+    if not force and sys.platform.startswith("linux") and _feature_flags(state)["relay"] and relay_root.is_dir():
+        from agy_cli_manager.relay.runtime import registrations
+
+        if any(registrations(run.parent) for run in relay_root.glob("*/running")):
+            return RotationResult(previous, previous, None, False, "awaiting_relay", 0, "awaiting_relay")
+    selected, _, _ = _select_quota_standby(paths, state, required_family=decision.required_family)
     if selected:
         state = _activate_account_locked(paths, state, selected)
     outcome = "switched" if selected else "no_candidate"
