@@ -455,10 +455,10 @@ leaves the saved reading and its timestamp intact.
 | In chat | Effect |
 |---|---|
 | `/model` | Choose a [model and effort](#choose-a-model) for the next prompt. |
-| `/relay usage` | Show cached quota, the selected pool policy and the time of the last check. |
+| `/relay usage` | Show saved quota left by pool and time to reset. `due` means the reset time has passed. `?` means unknown. |
 | `/relay usage refresh` | Check the active account online without sending a chat prompt. |
 | `/relay switch` | Request a graceful account switch or retry a paused switch. |
-| `/relay switch status` | Show the switch state, pause reason and whether the selected pools match. |
+| `/relay switch status` | Show the switch state, pause reason, quota policy and whether the selected pools match. |
 | `/relay switch cancel` | Withdraw a request or lift a recoverable switch pause. Account checks still apply. |
 | `/relay current` | Show the selected backend ID and cancel a failed selection. |
 | `/relay resume` or `/relay resume ID` | List up to ten recent mapped chats or select one by ID or unique prefix. |

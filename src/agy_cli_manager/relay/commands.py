@@ -5,7 +5,7 @@ import hashlib
 import re
 from uuid import uuid4
 
-from agy_cli_manager import manager
+from agy_cli_manager import manager, quota_policy
 from . import graceful, rules
 from .history import Chat
 from .sessions import TurnBlocked
@@ -94,30 +94,63 @@ def frontend_args(args, *, model_ids=()):
     return args
 
 
+def _duration(delta):
+    minutes = int(delta.total_seconds() // 60)
+    hours, minutes = divmod(minutes, 60)
+    days, hours = divmod(hours, 24)
+    if days:
+        return f"{days}d" + (f" {hours}h" if hours else "")
+    if hours:
+        return f"{hours}h" + (f" {minutes}m" if minutes else "")
+    return f"{minutes}m" if minutes else "<1m"
+
+
+def _usage_row(pool, limits, now):
+    parts = []
+    order = {"5h": 0, "weekly": 1}
+    for limit in sorted(limits, key=lambda item: order.get(item.get("window"), 2)):
+        value = limit.get("remaining_percent")
+        if type(value) not in (int, float) or not 0 <= value <= 100:
+            continue
+        window = limit.get("window")
+        label = {"5h": "5h", "weekly": "Weekly"}.get(window) or limit.get("label") or window or ""
+        reset = quota_policy.timestamp(limit.get("reset_at"))
+        countdown = "?"
+        if reset:
+            countdown = "due" if reset <= now else _duration(reset - now)
+        percent = "<0.01%" if 0 < value < 0.01 else f"{round(value, 2):g}%"
+        parts.append(f"{rules.pool_label(label)} {percent} ({countdown})".lstrip())
+    if parts:
+        return " · ".join([rules.pool_label(pool), *parts])
+
+
 def usage_text(state, *, refreshed=False):
     meta = state["accounts"].get(state.get("active"))
     if not meta:
         return "No account selected. Run agy-cli-manager switch NAME."
-    lines = ["Live usage for the active account" if refreshed else "Cached usage for the active account"]
-    for pool, limits in (meta.get("quota_pools") or {}).items():
-        for limit in limits:
-            value = limit.get("remaining_percent")
-            if isinstance(value, (int, float)):
-                reset = limit.get("reset_at") or "unknown"
-                lines.append(f"{pool} · {limit.get('label', '')} · {value:g}% remaining · reset {reset}")
-    if len(lines) == 1:
-        for name, window in manager._usage_windows_for_family(meta, "gemini").items():
-            value = window.get("value")
-            if window.get("status") == "known" and isinstance(value, (int, float)):
-                lines.append(f"Gemini {name} · {value:g}% remaining · reset {window.get('reset_at') or 'unknown'}")
-    if len(lines) == 1:
-        lines.append("No cached quota available.")
-    if policy := rules.decision(state, rules.get_rule(state)).policy:
-        lines.append("Switch policy: " + rules.policy_summary(policy))
-    lines.append("Last check " + str(meta.get("quota_pools_refreshed_at") or meta.get("last_live_check_at") or "unknown"))
-    if not refreshed:
-        lines.append("Use /relay usage refresh for a live check.")
-    return "\n".join(lines)
+    now = manager.utc_now()
+    names = {"Gemini Models": "Gemini", "Claude and GPT models": "Claude/GPT"}
+    pools = meta.get("quota_pools") or {}
+    rows = []
+    for name in dict.fromkeys([*names, *pools]):
+        if row := _usage_row(names.get(name, name), pools.get(name, []), now):
+            rows.append(row)
+    if not rows:
+        # Older profiles store only family windows.
+        for family, name in (("gemini", "Gemini"), ("other", "Claude/GPT")):
+            limits = [{"window": "5h" if key == "short" else key, "remaining_percent": item.get("value"),
+                       "reset_at": item.get("reset_at")}
+                      for key, item in manager._usage_windows_for_family(meta, family).items()
+                      if item.get("status") == "known"]
+            if row := _usage_row(name, limits, now):
+                rows.append(row)
+    if not rows:
+        return "No cached quota available. Use /relay usage refresh."
+    source = "Live" if refreshed else "Cached"
+    checked = quota_policy.timestamp(meta.get("quota_pools_refreshed_at") or meta.get("last_live_check_at"))
+    if not refreshed and checked and checked <= now:
+        source += " " + _duration(now - checked) + " ago"
+    return "\n".join([f"Quota left (time to reset) · {source}", *rows])
 
 
 def _quota_notice(readings, policy):

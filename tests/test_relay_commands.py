@@ -1,4 +1,5 @@
 from contextlib import redirect_stderr
+from datetime import datetime, timezone
 import io
 import json
 import subprocess
@@ -79,7 +80,7 @@ class SlashCommandTests(unittest.TestCase):
                 run.side_effect = [Mock(returncode=0, stdout="1.5.31"),
                                    Mock(returncode=0, stdout=json.dumps({"command": {"data": {"groups": groups}}}))]
                 reply = self.send("/relay usage refresh")
-                self.assertIn("Live usage", reply)
+                self.assertIn("· Live", reply)
                 self.assertIn(display, reply)
                 self.assertNotIn(name, reply)
                 self.assertEqual(run.call_args.args[0], ["/fake/agy", "usage", "--json"])
@@ -89,23 +90,56 @@ class SlashCommandTests(unittest.TestCase):
             run.side_effect = subprocess.TimeoutExpired("private", 15)
             reply = self.send("/relay usage refresh")
             self.assertIn("Live quota check failed", reply)
-            self.assertIn("Cached usage", reply)
+            self.assertIn("· Cached", reply)
             self.assertIn("0.12%", reply)
             self.assertNotIn("private", reply)
             self.assertEqual(run.call_count, 5)
             self.assertEqual(manager.load_state(self.paths)["active"], "second")
             self.assertFalse(relay.opened)
 
-    def test_usage_keeps_fallback_readings_and_empty_cache_with_a_pool_policy(self):
+    def test_usage_groups_windows_and_shows_cache_age_in_the_header(self):
+        now = datetime(2026, 12, 15, 10, tzinfo=timezone.utc)
+        pools = {
+            "Gemini Models": [
+                dict(window="weekly", label="Weekly Limit Remaining", remaining_percent=0.12,
+                     reset_at="2026-12-17T14:00:00Z"),
+                dict(window="5h", label="Five Hour Limit Remaining", remaining_percent=82.8962,
+                     reset_at="2026-12-15T11:20:00Z")],
+            "Claude and GPT models": [
+                dict(window="weekly", remaining_percent=96, reset_at="2026-12-15T10:35:00Z")],
+        }
+        meta = dict(quota_pools=pools, quota_pools_refreshed_at="2026-12-15T09:57:00Z")
+        state = dict(active="test", accounts={"test": meta})
+        manager.save_state(self.paths, state)
+        with patch.object(manager, "utc_now", return_value=now):
+            cached = self.send("/relay usage")
+            live = commands.usage_text(state, refreshed=True)
+        self.assertEqual(cached.splitlines(), [
+            "Quota left (time to reset) · Cached 3m ago",
+            "Gemini · 5h 82.9% (1h 20m) · Weekly 0.12% (2d 4h)",
+            "Claude/GPT · Weekly 96% (35m)",
+        ])
+        self.assertEqual(live, cached.replace("Cached 3m ago", "Live"))
+
+    def test_usage_distinguishes_due_unknown_and_nearly_empty(self):
+        pools = {"Argon": [
+            dict(window="5h", remaining_percent=0, reset_at="2000-01-01T00:00:00Z"),
+            dict(label="Daily", remaining_percent=.001, reset_at="invalid"),
+        ]}
+        manager.save_state(self.paths, dict(active="a", accounts={"a": dict(quota_pools=pools)}))
+        self.assertIn("Argon · 5h 0% (due) · Daily <0.01% (?)", self.send("/relay usage"))
+
+    def test_usage_keeps_fallback_readings_and_leaves_policy_to_switch_status(self):
         state = dict(active="a", accounts={"a": {"enabled": True}},
                      quota_policy=dict(configured=True, pools=["Argon"]))
         manager.save_state(self.paths, state)
-        self.assertIn("No cached quota available", self.send("/relay usage"))
+        self.assertIn("Use /relay usage refresh", self.send("/relay usage"))
         state["accounts"]["a"].update(usage_status="known", usage_value=28)
         manager.save_state(self.paths, state)
         reply = self.send("/relay usage")
-        self.assertIn("28%", reply)
-        self.assertIn("Argon", reply)
+        self.assertIn("Gemini · 5h 28% (?)", reply)
+        self.assertNotIn("Argon", reply)
+        self.assertIn("Argon", self.send("/relay switch status"))
 
     def test_command_scoping_and_duplicate_clear(self):
         self.assertIsNone(self.send("/home/user/file needs review"))

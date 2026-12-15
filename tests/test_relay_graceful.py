@@ -276,7 +276,7 @@ class GracefulTests(unittest.TestCase):
         self.assertEqual(report["graceful_switch"], "blocked")
         self.assertEqual(report["switch_blocked_reason"], "no_standby")
         self.assertFalse(report["switch_pending"])
-        self.assertIn("Cached usage", self.router.handle(str(uuid4()), "/relay usage", str(uuid4())))
+        self.assertIn("· Cached", self.router.handle(str(uuid4()), "/relay usage", str(uuid4())))
         self.router.handle(str(uuid4()), "/relay restart", str(uuid4()))
         for prompt in ("private", "/compact"):
             with self.assertRaisesRegex(TurnBlocked, "stayed local"):
