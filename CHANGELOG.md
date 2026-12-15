@@ -2,7 +2,15 @@
 
 [Project overview](README.md) · [User guide](GUIDE.md)
 
-## v0.3.0 - 2026-12-14
+## v0.3.0 Beta 2 - 2026-12-15
+
+- Preview failover with `agy-cli-manager setup`. Choose Manual, Balanced, Aggressive or Custom. The manager makes switching decisions even when the relay is disabled.
+- Browse account actions and quota pools in the updated dashboard. On Unix, use Ctrl+D to keep scheduled checks running after closing the terminal.
+- Treat a displayed 0% as a threshold reading. The relay checks for a quota error and verifies remaining quota before exhaustion failover.
+- Keep the Linux chat open if the relay crashes. Restore chat selection and settings automatically, or enter `/relay restart` if the relay stays offline.
+- Wait for your next prompt after a crash. Review any pending request and tool effects before continuing. Crash recovery never sends `continue` or replays approvals.
+
+## v0.3.0 Beta 1 - 2026-12-14
 
 - Add an optional [Linux relay](docs/RELAY.md) that keeps the native AGY frontend open while backend workers change accounts. The standalone manager continues to work without the relay.
 - Coordinate manual and automatic graceful switches across workspaces. On verified exhaustion, optional failover can resume eligible conversations with one `continue`.

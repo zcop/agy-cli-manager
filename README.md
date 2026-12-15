@@ -9,21 +9,21 @@ library. The optional Linux relay can keep a chat open across account changes.
 Installing the manager leaves the original `agy` command unchanged and starts
 no background service.
 
-## Quick install
+## Install 0.3.0 Beta 2
 
-Requires Python 3.10+ and a working `agy` command. Choose one installer for the latest published release.
+Requires Python 3.10+ and a working `agy` command. Choose one installer for this beta.
 
 **pipx**
 
 ```bash
-pipx install https://github.com/zcop/agy-cli-manager/releases/latest/download/agy-cli-manager.tar.gz
+pipx install https://github.com/zcop/agy-cli-manager/releases/download/v0.3.0-beta.2/agy-cli-manager.tar.gz
 pipx ensurepath
 ```
 
 **uv**
 
 ```bash
-uv tool install --python 3.12 https://github.com/zcop/agy-cli-manager/releases/latest/download/agy-cli-manager.tar.gz
+uv tool install --python 3.12 https://github.com/zcop/agy-cli-manager/releases/download/v0.3.0-beta.2/agy-cli-manager.tar.gz
 uv tool update-shell
 ```
 

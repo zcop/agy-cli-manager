@@ -32,21 +32,21 @@ agy --version
 **Upgrading from v0.2.0?** Upgrade before login or switching. That version
 can delete files under `~/.gemini`, `~/.local`, `~/.cache` and `~/.config`.
 
-### Latest published release
+### Install 0.3.0 Beta 2
 
 Use **either pipx or uv**. If you have neither, [install from source](#from-a-checkout-or-wheel).
 
 **pipx**
 
 ```bash
-pipx install https://github.com/zcop/agy-cli-manager/releases/latest/download/agy-cli-manager.tar.gz
+pipx install https://github.com/zcop/agy-cli-manager/releases/download/v0.3.0-beta.2/agy-cli-manager.tar.gz
 pipx ensurepath
 ```
 
 **uv**
 
 ```bash
-uv tool install --python 3.12 https://github.com/zcop/agy-cli-manager/releases/latest/download/agy-cli-manager.tar.gz
+uv tool install --python 3.12 https://github.com/zcop/agy-cli-manager/releases/download/v0.3.0-beta.2/agy-cli-manager.tar.gz
 uv tool update-shell
 ```
 
@@ -54,9 +54,7 @@ Open a **new terminal** and run `agy-cli-manager --help`. Installation
 leaves `agy` unchanged and starts no background service.
 
 - See the command list? [Save your first account](#save-your-first-account).
-- Want the menus and presets shown here? Check `agy-cli-manager setup --help`.
-  If your build lacks `setup` or `quota-pools`, [install from source](#from-a-checkout-or-wheel).
-  For example, `v0.3.0-beta.1` predates the setup menu.
+- Run `agy-cli-manager setup --help` to check that the new setup command is available.
 - To upgrade, repeat your install command with `pipx install --force` or
   `uv tool install --force --refresh`.
 
@@ -185,7 +183,6 @@ Run `agy-cli-manager` to restore your view. Press **Q** to stop and quit.
 | Check | `agy-cli-manager monitor status` |
 | Stop | `agy-cli-manager monitor stop` |
 
-Missing `monitor`? [Install from source](#from-a-checkout-or-wheel).
 An open dashboard can resume checks.
 The monitor follows your [feature settings](#optional-features) and switch policy.
 No relay or `sudo` needed. It stops on reboot and may stop at logout.
