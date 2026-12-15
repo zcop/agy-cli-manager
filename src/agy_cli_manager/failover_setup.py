@@ -1,5 +1,6 @@
 """Preview and apply a complete failover configuration without changing profiles."""
 import sys
+import textwrap
 
 from . import manager
 from .account_readiness import AccountBlock, active_account
@@ -216,39 +217,77 @@ def configure(paths, preset, *, apply=False, expected=None, **changes):
     return result
 
 
-def summary(result):
-    """The same short review is shown in the terminal and before dashboard apply."""
+def _review_rows(result):
+    """Keep each setting and its notes together, independent of terminal width."""
+    for issue in result["blockers"]:
+        yield "Required", (issue,), "bad"
+    for warning in result["warnings"]:
+        yield "Warning", (warning,), "warn"
+
     values = result["settings"]
+    mode = "Automatic" if result["switch_mode"] == "auto" else "Manual"
+    yield "Manager switching", (f"{mode}, including outside the relay.",), "info"
     if result["quota_source"] == "pools":
-        count = result["pool_count"]
-        scope = "one selected pool" if count == 1 else f"{result['match'].upper()} of {count} selected pools"
+        pools = result["current"]["quota_policy"]["pools"]
+        # Pool labels may come from AGY. Keep the table free of control characters.
+        names = ", ".join("".join(c if c.isprintable() else " " for c in name) for name in pools)
+        scope = names
+        if len(pools) > 1:
+            scope = ("any of " if result["match"] == "any" else "all of ") + names
     else:
         scope = "Gemini" if result["family"] == "gemini" else "Claude/GPT"
         scope += {"either": " (either window)", "short": " (five hours)", "weekly": " (weekly)",
                   None: ""}[result.get("window")]
-    mode = "Automatic" if result["switch_mode"] == "auto" else "Manual"
-    lines = [f"Manager switching     {mode} (also applies outside relay)",
-             f"Quota rule            {values['threshold_percent']:g}% remaining or less, {scope}"]
+    rule = f"{values['threshold_percent']:g}% remaining or less in {scope}." if scope else "No pools selected."
+    yield "Quota rule", (rule,), "info"
     if result["relay"]:
-        lines.append(f"Relay at threshold    {TIMING[values['at_threshold']]}")
+        yield "Relay at threshold", (
+            TIMING[values["at_threshold"]],
+            "This includes 0% if AGY still accepts prompts.",
+        ), "info"
         switch = values["on_exhaustion"] == "switch"
-        lines.append("Verified quota error  " + ("Switch immediately" if switch else "Notify me"))
-        lines.append("A 0% reading alone follows the threshold rule. AGY may still accept prompts.")
+        action = "Switch immediately." if switch else "Notify me."
         if switch and result["quota_source"] == "pools":
-            lines.append("The selected pool rule must also match when a model runs out of quota.")
-        resume = "Manual resume"
+            action = "Switch immediately if the pool rule also matches."
+        yield "Verified quota error", (action,), "info"
         if values["resume"] == "automatic":
-            resume = "Automatic resume" + (" including tool work" if values["include_tool_work"]
-                                            else " unless tools were used")
-        lines.append("Interrupted chats     " + resume)
-        if values["resume"] == "automatic":
-            lines.append("Eligible chats get one 'continue'. Review partial replies and approvals.")
-        lines.append("Idle chats wait for your next message.")
-        lines.append("The threshold applies to open chats. Restart the relay for other changes.")
+            limit = ("Includes tool use. Review partial replies and approvals." if values["include_tool_work"]
+                     else "Only before AGY replies, uses tools or asks permission.")
+            notes = ("Automatic resume after a switch sends 'continue' once.", limit)
+        else:
+            notes = ("Manual resume. You decide when to continue.",)
+        yield "Interrupted chats", notes, "info"
+        yield "Idle chats", ("Wait for your next message.",), "info"
+        yield "When changes apply", (
+            "Open chats use the new threshold after saving.",
+            "Relaunch the relay for failover and resume changes.",
+        ), "info"
     if result["current"]["auto_refresh"]:
-        lines.append("Auto-refresh is enabled. Usage checks can contact Google.")
+        yield "Auto-refresh", ("On. Usage checks can contact Google.",), "info"
     elif not result["auto_refresh"]:
-        lines.append("Auto-refresh stays off. Refresh usage manually to check the threshold.")
-    lines.extend("Warning  " + note for note in result["warnings"])
-    lines.extend("Required  " + issue for issue in result["blockers"])
-    return lines
+        yield "Auto-refresh", ("Off. Refresh usage manually to check the threshold.",), "info"
+
+
+def review_lines(result, width):
+    """Yield heading, wrapped text and style for both the dashboard and CLI."""
+    rows = list(_review_rows(result))
+    width = max(1, min(width, 110))
+    label_width = max(len(label) for label, _, _ in rows)
+    stacked = width < label_width + 3 + 32  # Leave at least 32 columns for explanations.
+    indent = min(2, width - 1) if stacked else label_width + 3
+    divider = "-" * width if stacked else "-" * label_width + "-+-" + "-" * (width - indent)
+    for index, (label, notes, style) in enumerate(rows):
+        if index:
+            yield "", divider, "muted"
+        if stacked:
+            for part in textwrap.wrap(label, width):
+                yield part, "", style
+        for note in notes:
+            for part in textwrap.wrap(note, width - indent, break_on_hyphens=False):
+                prefix = " " * indent if stacked else f"{label:<{label_width}} | "
+                yield prefix, part, style
+                label = ""
+
+
+def summary(result, width=80):
+    return [prefix + text for prefix, text, _ in review_lines(result, width)]

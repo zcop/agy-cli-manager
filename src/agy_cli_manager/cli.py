@@ -5,6 +5,7 @@ import curses
 import json
 import os
 import shlex
+import shutil
 import sys
 import textwrap
 import threading
@@ -1783,7 +1784,7 @@ def _setup_command(paths, args):
             print("Use agy-cli-manager setup --preset NAME to save a choice.\n")
         status = "Applied" if result["applied"] else "Cannot apply" if apply else "Preview"
         print(f"{status} | {result['preset'].title()}")
-        print("\n".join(setup.summary(result)))
+        print("\n".join(setup.summary(result, shutil.get_terminal_size().columns)))
         if not result["applied"]:
             print("No changes saved.")
     return 1 if apply and not result["applied"] else 0
@@ -1835,27 +1836,38 @@ def _setup_dashboard(stdscr, paths, *, standalone=False):
                 lines.append((TOOL_WARNING, "warn"))
         else:
             title += " | Review " + preset.title()
-            footer = "Up/Down scroll | Esc back"
-            if not result["blockers"]:
-                footer = "S apply | " + footer
-            for line in setup.summary(result):
-                style = "bad" if line.startswith("Required ") else "warn" if line.startswith("Warning ") else "info"
-                lines.append((line, style))
+            footer = "Esc back"
             if result["blockers"]:
                 title = "Setup incomplete | " + preset.title()
+            else:
+                footer = "S save settings | " + footer
 
-        body = [(part, style) for line, style in lines
-                for part in textwrap.wrap(line, max(1, width - 1), break_on_hyphens=False) or [""]]
         capacity = max(1, height - 3)
-        if page != "review":
-            cursor = next(i for i, (_, style) in enumerate(body) if style == "selected")
+        if page == "review":
+            body = list(setup.review_lines(result, width - 1))
+            if len(body) > capacity:
+                footer += " | Up/Down scroll"
+        else:
+            body = [("", part, style) for line, style in lines
+                    for part in textwrap.wrap(line, max(1, width - 1), break_on_hyphens=False) or [""]]
+            cursor = next(i for i, (_, _, style) in enumerate(body) if style == "selected")
             offset = max(0, min(cursor, max(offset, cursor + 1 - capacity)))
         offset = max(0, min(offset, len(body) - capacity))
         if len(body) > capacity:
             title += f" | {offset + 1}-{offset + capacity}/{len(body)}"
         _safe_addstr(stdscr, 0, 0, title, _color_attr(COLOR_SECTION, curses.A_BOLD))
-        for y, (line, style) in enumerate(body[offset:offset + capacity], 2):
-            _safe_addstr(stdscr, y, 0, line, _severity_attr(style))
+        for y, (prefix, line, style) in enumerate(body[offset:offset + capacity], 2):
+            if prefix:
+                heading = style if style in ("bad", "warn") else "label"
+                attr = _severity_attr(heading, bold=True)
+                if y == 2 and offset and not prefix.strip(" |"):
+                    # Keep the heading visible above a note that starts offscreen.
+                    for previous, _, _ in reversed(body[:offset]):
+                        if previous.strip(" |"):
+                            _safe_addstr(stdscr, 1, 0, previous.strip(" |"), attr)
+                            break
+                _safe_addstr(stdscr, y, 0, prefix, attr)
+            _safe_addstr(stdscr, y, len(prefix), line, _severity_attr(style))
         _safe_addstr(stdscr, height - 1, 0, footer, _color_attr(COLOR_ACTIONS, curses.A_BOLD))
         stdscr.refresh()
         key = stdscr.getch()

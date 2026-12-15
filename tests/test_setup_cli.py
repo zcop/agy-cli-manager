@@ -88,7 +88,43 @@ class SetupCommandTests(unittest.TestCase):
         self.assertIn("Balanced (recommended)", text)
         self.assertIn("Setup incomplete", text)
         self.assertIn("share-history", text)
-        self.assertNotIn("S apply", text)
+        self.assertNotIn("S save settings", text)
+        self.assertFalse(self.paths.root.exists())
+
+    def test_review_draws_separate_columns_and_keeps_cli_json_plain(self):
+        screen = Mock()
+        screen.getmaxyx.return_value = (24, 80)
+        screen.getch.side_effect = [ord("k"), 10, 27, 27]
+        with patch.object(cli, "_color_attr", return_value=0):
+            cli._setup_dashboard(screen, self.paths)
+        cells = [call.args[:3] for call in screen.addstr.call_args_list]
+        y, x, heading = next(cell for cell in cells if cell[2].startswith("Interrupted chats"))
+        self.assertEqual(x, 0)
+        self.assertTrue(heading.endswith(" | "))
+        self.assertTrue(any(row == y and col == len(heading) and text.startswith("Manual resume")
+                            for row, col, text in cells))
+        self.assertTrue(any(row == y + 1 and "-+-" in text for row, _, text in cells))
+        self.assertTrue(any(text.startswith("S save settings") for _, _, text in cells))
+        with patch.object(cli.shutil, "get_terminal_size", return_value=Mock(columns=80)):
+            self.assertIn("-+-", self.invoke("--preset", "manual", "--preview"))
+        with patch.object(cli.shutil, "get_terminal_size", return_value=Mock(columns=42)):
+            narrow = self.invoke("--preset", "manual", "--preview")
+            self.assertNotIn("-+-", narrow)
+            self.assertIn("Manager switching\n  Manual,", narrow)
+        data = self.invoke("--preset", "manual", "--preview", "--json")
+        self.assertEqual(data["settings"]["resume"], "manual")
+        self.assertFalse(self.paths.root.exists())
+
+    def test_scrolling_into_a_note_keeps_its_heading_visible(self):
+        for width in (42, 57):
+            with self.subTest(width=width):
+                screen = Mock()
+                screen.getmaxyx.return_value = (9, width)
+                screen.getch.side_effect = [ord("k"), 10, ord("j"), ord("q")]
+                with patch.object(cli, "_color_attr", return_value=0):
+                    cli._setup_dashboard(screen, self.paths)
+                cells = [call.args[:3] for call in screen.addstr.call_args_list]
+                self.assertIn((1, 0, "Manager switching"), cells)
         self.assertFalse(self.paths.root.exists())
 
     def test_dashboard_shortcut_works_before_login_and_requires_explicit_save(self):

@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from agy_cli_manager import manager, profile_history
-from agy_cli_manager.failover_setup import configure
+from agy_cli_manager.failover_setup import configure, summary
 
 
 class FailoverSetupTests(unittest.TestCase):
@@ -187,6 +187,53 @@ class FailoverSetupTests(unittest.TestCase):
         self.assertTrue(result["applied"])
         self.assertIn("verification", " ".join(result["warnings"]))
         self.assertEqual(manager.load_state(self.paths)["accounts"], state["accounts"])
+
+    def test_review_keeps_explanations_with_their_settings_at_80_columns(self):
+        state = self.profiles()
+        state["quota_policy"] = dict(configured=True, pools=["Gemini Models"])
+        state["accounts"]["b"]["quota_pools"]["Gemini Models"][1]["remaining_percent"] = .84
+        manager.save_state(self.paths, state)
+        review = configure(self.paths, "balanced")
+        lines = summary(review, width=79)  # curses reserves the final column
+        self.assertLessEqual(len(lines), 21)  # 24 rows less the title, spacing and footer
+        column = lines[0].index("|")
+        groups = {}
+        label = None
+        for line in lines:
+            self.assertLessEqual(len(line), 79)
+            if line[column] == "+":
+                self.assertEqual(len(line), 79)
+                self.assertIsNotNone(label)
+                label = None
+                continue
+            self.assertEqual(line[column], "|")
+            heading, text = line.split("|", 1)
+            if heading.strip():
+                self.assertIsNone(label)
+                label = heading.strip()
+            self.assertIsNotNone(label)
+            groups[label] = groups.get(label, "") + text
+        self.assertIn("No standby", groups["Warning"])
+        self.assertIn("Gemini Models", groups["Quota rule"])
+        self.assertIn("0%", groups["Relay at threshold"])
+        self.assertIn("pool rule", groups["Verified quota error"])
+        self.assertIn("uses tools", groups["Interrupted chats"])
+        self.assertIn("next message", groups["Idle chats"])
+        self.assertIn("Relaunch", groups["When changes apply"])
+        self.assertIn("Google", groups["Auto-refresh"])
+
+    def test_review_stacks_headings_over_wrapped_text_on_narrow_screens(self):
+        review = configure(self.paths, "manual")
+        lines = summary(review, width=36)
+        self.assertTrue(all(len(line) <= 36 for line in lines))
+        self.assertEqual(lines[0], "Manager switching")
+        self.assertIn("-" * 36, lines)
+        for group in "\n".join(lines).split("\n" + "-" * 36 + "\n"):
+            heading, *notes = group.splitlines()
+            self.assertFalse(heading.startswith(" "))
+            self.assertTrue(notes)
+            self.assertTrue(all(note.startswith("  ") for note in notes))
+        self.assertIn("  Manual resume.", lines[lines.index("Interrupted chats") + 1])
 
     def test_manual_preset_cancels_only_automatic_requests(self):
         state = self.profiles()
