@@ -176,29 +176,49 @@ the feature, press Space to uncheck it and save with `S`.
 
 ### Keep monitoring in the background
 
-Press **Ctrl+D** on the main screen and wait for the detached message
-before closing the terminal. The manager finishes any current usage check
-and keeps running under your user account. Run **`agy-cli-manager`** again
-to reopen the dashboard with your selection, sort order, details page and
-redraw interval. Press **Q** there to stop monitoring and quit.
+Press **Ctrl+D**. Wait for “Detached” before closing the terminal.
+Run `agy-cli-manager` to restore your view. Press **Q** to stop and quit.
 
-You can also start and check the monitor without opening the dashboard.
+| Without the dashboard | Command |
+| --- | --- |
+| Start | `agy-cli-manager monitor start` |
+| Check | `agy-cli-manager monitor status` |
+| Stop | `agy-cli-manager monitor stop` |
+
+Missing `monitor`? [Install from source](#from-a-checkout-or-wheel).
+An open dashboard can resume checks.
+The monitor follows your [feature settings](#optional-features) and switch policy.
+No relay or `sudo` needed. It stops on reboot and may stop at logout.
+
+<details>
+<summary>Start at login with systemd (Linux, optional)</summary>
+
+Quit the dashboard. Stop any running monitor.
+Create this [user service](https://www.freedesktop.org/software/systemd/man/262/systemd.service.html) once.
+For a custom folder, add `--root PATH` before each `monitor` below.
 
 ```bash
-agy-cli-manager monitor start
+mkdir -p ~/.config/systemd/user
+cat > ~/.config/systemd/user/agy-cli-manager.service <<EOF
+[Service]
+Type=forking
+Environment="AGY_BINARY=$(command -v agy)"
+ExecStart="$(command -v agy-cli-manager)" monitor start
+ExecStop="$(command -v agy-cli-manager)" monitor stop
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+EOF
+systemctl --user daemon-reload
+systemctl --user enable --now agy-cli-manager.service
 agy-cli-manager monitor status
 ```
 
-To stop it from the terminal, run `agy-cli-manager monitor stop`.
-An open dashboard can take over the checks, so close it with `Q` if you
-want all scheduled checks to stop. Use the same `--root` each time if you
-chose a custom manager directory.
+To stop and disable it, run
+`systemctl --user disable --now agy-cli-manager.service`.
 
-The monitor follows your [feature settings](#optional-features) for
-`auto-refresh` and `log-watch` and your existing Manual or Auto policy.
-It works with the relay disabled. It needs no `sudo`, systemd setup or
-network listener. It stops at reboot, and some systems end user processes
-at logout. Run `agy-cli-manager monitor status` after signing back in to check.
+</details>
 
 ## Add a second account
 
