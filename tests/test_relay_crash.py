@@ -1,5 +1,6 @@
 """Exercise the real relay and Bubblewrap with an offline, disposable frontend."""
 from contextlib import closing
+import json
 import os
 from pathlib import Path
 import select
@@ -22,10 +23,10 @@ from pathlib import Path
 from agy_cli_manager.relay import server
 
 run = server._run_frontend
-def record_socket(cmd, relay_process):
+def record_socket(cmd, hosts):
     path = cmd[cmd.index("/app/relay.sock") - 1]
     Path(f"socket-{os.getpid()}").write_text(str(path))
-    return run(cmd, relay_process)
+    return run(cmd, hosts)
 
 server._run_frontend = record_socket
 raise SystemExit(server.main([], root=Path.cwd() / "manager"))
@@ -49,32 +50,39 @@ from uuid import uuid4
 if "GOOGLE_GEMINI_BASE_URL" not in os.environ:
     # Disposable host worker. The parent test interrupts it mid-turn.
     import time
-    assert "hello" in sys.stdin.readline()
+    prompt = sys.stdin.readline()
     print(json.dumps({"event": "init", "conversation_id": str(uuid4())}), flush=True)
     with open("received", "a") as marker:
-        marker.write("once")
+        marker.write("once" if "hello" in prompt else "unexpected")
     time.sleep(15)
     sys.exit(1)
 
 url = urlsplit(os.environ["GOOGLE_GEMINI_BASE_URL"])
 assert url.hostname == "127.0.0.1"
+conversation = str(uuid4())
+history = []
 print("ready", flush=True)
-if sys.stdin.readline() != "prompt\n":
-    sys.exit(1)
-body = {"systemInstruction": {"parts": [{"text": f"Conversation ID: {uuid4()}"}]},
-        "contents": [{"role": "user", "parts": [{"text": "<USER_REQUEST>\nhello\n</USER_REQUEST>"}]}]}
-client = HTTPConnection(url.hostname, url.port, timeout=3)
-client.request("POST", "/model:streamGenerateContent", json.dumps(body),
-               {"X-Goog-Api-Key": os.environ["GEMINI_API_KEY"]})
-response = client.getresponse()
-assert response.status == 200 and response.getheader("Content-Type").startswith("text/event-stream")
-event = response.read().decode().strip()
-assert event.startswith("data: ")
-reply = json.loads(event.removeprefix("data: "))["candidates"][0]
-assert reply["finishReason"] == "STOP"
-print(json.dumps(reply["content"]["parts"][0]["text"]), flush=True)
-client.close()
-sys.exit(0 if sys.stdin.readline() == "/quit\n" else 1)
+for line in sys.stdin:
+    if line == "/quit\n":
+        sys.exit(0)
+    history.append({"role": "user", "parts": [{"text": f"<USER_REQUEST>\n{line}</USER_REQUEST>"}]})
+    body = {"systemInstruction": {"parts": [{"text": f"Conversation ID: {conversation}"}]}, "contents": history}
+    client = HTTPConnection(url.hostname, url.port, timeout=4)
+    client.request("POST", "/model:streamGenerateContent", json.dumps(body),
+                   {"X-Goog-Api-Key": os.environ["GEMINI_API_KEY"]})
+    response = client.getresponse()
+    assert response.status == 200 and response.getheader("Content-Type").startswith("text/event-stream")
+    events = response.read().decode().strip().split("\n\n")
+    frames = []
+    for index, event in enumerate(events):
+        assert event.startswith("data: ")
+        reply = json.loads(event.removeprefix("data: "))["candidates"][0]
+        assert reply.get("finishReason") == ("STOP" if index == len(events) - 1 else None)
+        frames.append(reply["content"]["parts"][0]["text"])
+    client.close()
+    history.append({"role": "model", "parts": [{"text": "".join(frames)}]})
+    print(json.dumps(frames), flush=True)
+sys.exit(1)
 """
 
 
@@ -208,33 +216,73 @@ class RelayCrashTests(unittest.TestCase):
         self.assertTrue((channel.parent / "frontend").is_dir())
         return launcher, channel
 
-    def test_relay_death_keeps_frontend_open_for_local_notice_and_quit(self):
+    def wait_for_relay(self, tmp, launcher, channel, previous=None):
+        running, = (Path(tmp) / "manager/relay").glob("*/running")
+        info = channel.stat()
+        deadline = time.monotonic() + 5
+        while True:
+            for item in runtime.registrations(running.parent):
+                pid = item["relay_pid"]
+                if pid != previous and item["frontend_socket"] == [info.st_dev, info.st_ino]:
+                    self.assertIn(f"PPid:\t{launcher.pid}", Path(f"/proc/{pid}/status").read_text().splitlines())
+                    return pid
+            self.assertLess(time.monotonic(), deadline, "No live relay on the frontend socket")
+            time.sleep(.01)
+
+    def reply(self, launcher, prompt=None):
+        if prompt is not None:
+            launcher.stdin.write((prompt + "\n").encode())
+            launcher.stdin.flush()
+        self.assertTrue(select.select([launcher.stdout], [], [], 5)[0], "No frontend reply")
+        line = launcher.stdout.readline()
+        self.assertTrue(line, "Frontend exited before replying")
+        return json.loads(line)
+
+    def test_idle_relay_restarts_on_same_socket_and_preserves_choices(self):
         for sig in (signal.SIGKILL, signal.SIGTERM):
             with self.subTest(signal=sig), tempfile.TemporaryDirectory(dir="/tmp") as tmp:
                 launcher, channel = self.launch(tmp, CHAT)
-                running, = (Path(tmp) / "manager/relay").glob("*/running")
-                registration, = runtime.registrations(running.parent)
-                info = channel.stat()
-                self.assertEqual(registration["frontend_socket"], [info.st_dev, info.st_ino])
-                pid = registration["relay_pid"]
-                self.assertIn(f"PPid:\t{launcher.pid}", Path(f"/proc/{pid}/status").read_text().splitlines())
+                pid = self.wait_for_relay(tmp, launcher, channel)
+                self.assertIn("high", self.reply(launcher, "/relay effort high")[0])
+                socket = channel.stat()
                 os.kill(pid, sig)
-                deadline = time.monotonic() + 5
-                while runtime.registrations(running.parent):
-                    self.assertLess(time.monotonic(), deadline, "Relay did not stop")
-                    time.sleep(.01)
+                self.wait_for_relay(tmp, launcher, channel, previous=pid)
+                self.assertTrue(os.path.samestat(socket, channel.stat()))
 
-                launcher.stdin.write(b"prompt\n")
-                launcher.stdin.flush()
-                self.assertTrue(select.select([launcher.stdout], [], [], 5)[0], "No local reply")
-                reply = launcher.stdout.readline()
-                self.assertIn(b"Relay is not running", reply)
-                self.assertIn(b"stayed local", reply)
+                notice, setup = self.reply(launcher, "hello")
+                self.assertIn("Relay restarted", notice)
+                self.assertIn("has no saved accounts", setup)
+                choice, = self.reply(launcher, "/relay effort")
+                self.assertIn("high", choice)
                 self.assertIsNone(launcher.poll())
                 self.assertTrue((channel.parent / "frontend").is_dir())
                 _, stderr = launcher.communicate(input=b"/quit\n", timeout=5)
                 self.assertEqual(launcher.returncode, 0, stderr)
                 self.assertFalse(channel.parent.exists())
+
+    def test_second_crash_within_30_seconds_leaves_frontend_offline(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            launcher, channel = self.launch(tmp, CHAT)
+            first = self.wait_for_relay(tmp, launcher, channel)
+            os.kill(first, signal.SIGKILL)
+            second = self.wait_for_relay(tmp, launcher, channel, previous=first)
+            # Exercise the restart limit, not a failed replacement startup.
+            notice, _ = self.reply(launcher, "/relay usage")
+            self.assertIn("Relay restarted", notice)
+            os.kill(second, signal.SIGKILL)
+            # Wait for the launcher to reap the failed replacement. Until then
+            # a connection could still queue on the inherited listener.
+            deadline = time.monotonic() + 5
+            while Path(f"/proc/{second}").exists():
+                self.assertLess(time.monotonic(), deadline, "Failed replacement was not reaped")
+                time.sleep(.01)
+            offline, = self.reply(launcher, "hello")
+            self.assertIn("Relay is not running", offline)
+            self.assertIn("stayed local", offline)
+            self.assertIsNone(launcher.poll())
+            _, stderr = launcher.communicate(input=b"/quit\n", timeout=5)
+            self.assertEqual(launcher.returncode, 0, stderr)
+            self.assertFalse(channel.parent.exists())
 
     def test_relay_death_during_generation_preserves_pending_request(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
@@ -245,26 +293,33 @@ class RelayCrashTests(unittest.TestCase):
             profile.mkdir(parents=True)
             (profile / "antigravity-oauth-token").write_text('{"token":{"access_token":"synthetic"}}')
             manager.save_state(paths, dict(active="test", accounts={"test": {"enabled": True}}, live_dir=None))
-            launcher, _ = self.launch(tmp, CHAT)
-            launcher.stdin.write(b"prompt\n")
+            launcher, channel = self.launch(tmp, CHAT)
+            launcher.stdin.write(b"hello\n")
             launcher.stdin.flush()
             deadline = time.monotonic() + 5
-            while not (root / "received").exists():
+            marker = root / "received"
+            while not marker.exists() or not marker.stat().st_size:
                 self.assertLess(time.monotonic(), deadline, "Backend did not receive prompt")
                 time.sleep(.01)
             running, = (paths.root / "relay").glob("*/running")
             registration, = runtime.registrations(running.parent)
             request = registration["worker"]["request"]
             os.kill(registration["relay_pid"], signal.SIGKILL)
-            self.assertTrue(select.select([launcher.stdout], [], [], 5)[0])
-            reply = launcher.stdout.readline()
-            self.assertIn(b"Relay is not running", reply)
-            self.assertIn(b"may be incomplete", reply)
-            self.assertNotIn(b"stayed local", reply)
+            reply = "".join(self.reply(launcher))
+            self.assertIn("Relay connection lost", reply)
+            self.assertIn("may be incomplete", reply)
+            self.assertNotIn("stayed local", reply)
+            self.wait_for_relay(tmp, launcher, channel, previous=registration["relay_pid"])
+            # Same text, new turn with the prior frontend history. The pending
+            # request must block it even though the request ID has changed.
+            notice, blocked = self.reply(launcher, "hello")
+            self.assertIn("Relay restarted", notice)
+            self.assertIn("previous turn has an uncertain outcome", blocked)
+            self.assertIn(request, blocked)
             self.assertIsNone(launcher.poll())
             _, stderr = launcher.communicate(input=b"/quit\n", timeout=5)
             self.assertEqual(launcher.returncode, 0, stderr)
-            self.assertEqual((root / "received").read_text(), "once")
+            self.assertEqual(marker.read_text(), "once")
             row, = sessions.list_sessions(running.parent / "sessions.sqlite")
             self.assertEqual(row["pending_request"], request)
             self.assertEqual(row["completed_turns"], 0)

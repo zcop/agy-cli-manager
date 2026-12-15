@@ -48,8 +48,11 @@ class Frontend(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    @staticmethod
-    def offline_notice(detail):
+    def offline_notice(self, detail, *, interrupted=False):
+        if interrupted and getattr(self.server, "interactive", False):
+            return ("Relay connection lost. " + detail + " Nothing will be resent. "
+                    "Check agy-cli-manager relay sessions and any tool effects. "
+                    "Use /relay current to check the connection.")
         return ("Relay is not running. " + detail + " Exit with /quit. "
                 "Check agy-cli-manager relay sessions before retrying. "
                 "Reopen with agy-cli-manager relay run.")
@@ -63,13 +66,13 @@ class Frontend(BaseHTTPRequestHandler):
             with channel.makefile("rb") as reader:
                 line = reader.readline(4096)
             if not line:
-                return self.offline_notice(expired)
+                return self.offline_notice(expired, interrupted=True)
             event = json.loads(line)
             if (isinstance(event, dict) and event.get("backend_exit") is True
                     and isinstance(event.get("final"), str)):
                 return "No answer sent. " + event["final"].lstrip()
         except ConnectionError:
-            return self.offline_notice(expired)
+            return self.offline_notice(expired, interrupted=True)
         except (ValueError, OSError, RecursionError):
             pass
         return expired + " Check agy-cli-manager relay sessions."
@@ -163,7 +166,7 @@ class Frontend(BaseHTTPRequestHandler):
             offline = isinstance(exc, (ConnectionError, FileNotFoundError))
             if offline:
                 detail = "The last request may be incomplete." if connected else "This message stayed local."
-                notice = self.offline_notice(detail)
+                notice = self.offline_notice(detail, interrupted=connected)
             else:
                 notice = "Relay interrupted. Check agy-cli-manager relay sessions before retrying."
             with suppress(OSError):

@@ -4,6 +4,7 @@ import json
 import os
 import select
 import signal
+import socket
 import socketserver
 import sqlite3
 import subprocess
@@ -12,6 +13,7 @@ import tempfile
 import threading
 from contextlib import closing, contextmanager, suppress, nullcontext
 from pathlib import Path
+from time import monotonic
 from uuid import UUID, uuid4
 from dataclasses import dataclass
 
@@ -23,7 +25,7 @@ from agy_cli_manager.manager import (
 from agy_cli_manager.profile_history import MIGRATION, RESUME, history_home
 from .isolation import sandbox_command
 from .lifetime import RECOVERY, guard_frontend, start_worker
-from . import commands, continuation, coordination, graceful, quota, settings, switch_pause, titles
+from . import commands, continuation, coordination, graceful, quota, recovery, settings, switch_pause, titles
 from .quota import worker_environment
 from .sessions import Turn, TurnBlocked
 from .runtime import Registration
@@ -312,6 +314,16 @@ def execute_worker(command, prompt, previous, env, *, timeout=300, turn=None, em
 
 
 class Request(socketserver.StreamRequestHandler):
+    def _save_routes(self, *, first_turn=None):
+        path = getattr(self.server, "snapshot", None)
+        if path is not None:
+            try:
+                recovery.save(path, self.server.commands, self.server.opened, first_turn=first_turn)
+            except (OSError, ValueError):
+                # Never restart with obsolete routing after a failed update.
+                path.unlink(missing_ok=True)
+                raise
+
     def _idle_notice(self):
         worker = self.server.worker
         if (getattr(self.server, "show_notices", False) and isinstance(worker, ManagedWorker)
@@ -375,10 +387,17 @@ class Request(socketserver.StreamRequestHandler):
             opened = getattr(self.server, "opened", set())
             worker = self.server.worker
             if streaming:
+                if getattr(self.server, "restarted", False):
+                    self.wfile.write(b'{"delta":"Relay restarted. No requests were replayed.\\n\\n"}\n')
+                    self.server.restarted = False
                 self._idle_notice()
             if router:
                 router.observe(sid, effort)
-                local = router.handle(sid, prompt, request, aliases=self.server.aliases, opened=opened)
+                try:
+                    local = router.handle(sid, prompt, request, aliases=self.server.aliases, opened=opened)
+                finally:
+                    # A failed selection or /relay stop can still block further prompts.
+                    self._save_routes()
                 if local is not None:
                     self.wfile.write(json.dumps({"final": local} if streaming else local).encode() + b"\n")
                     return
@@ -395,6 +414,8 @@ class Request(socketserver.StreamRequestHandler):
                     expected = sid
                 turn = Turn(db, front, request, resumed=resumed, expected=expected)
                 if isinstance(worker, ManagedWorker):
+                    if not resumed:
+                        self._save_routes(first_turn=(front, request))
                     back, reply = worker(prompt, None, turn=turn, images=images, emit=emit if streaming else None,
                                          peer=getattr(self, "connection", None),
                                          registration=getattr(self.server, "registration", None),
@@ -406,8 +427,9 @@ class Request(socketserver.StreamRequestHandler):
                     turn.begin(None, shared=True)
                     back, reply = worker(prompt, turn.previous)
                     turn.complete(back)
-                if hasattr(self.server, "opened"):
+                if hasattr(self.server, "opened") and front not in self.server.opened:
                     self.server.opened.add(front)
+                    self._save_routes()
                 if streamed:
                     prefix = "".join(streamed)
                     if reply.startswith(prefix):
@@ -464,7 +486,8 @@ def list_history(paths):
 
 
 @contextmanager
-def _request_server(path, root, worker, aliases, choices, show_notices, initial_titles):
+def _request_server(path, root, worker, aliases, choices, show_notices, initial_titles, *,
+                    listener_fd=None, restarting=False):
     state = workspace_dir(root)
     database = state / "sessions.sqlite"
     if isinstance(worker, ManagedWorker):
@@ -472,7 +495,10 @@ def _request_server(path, root, worker, aliases, choices, show_notices, initial_
         registration = Registration(state, failover=worker.failover, continuation_mode=mode)
     else:
         registration = Registration(state)
-    with socketserver.UnixStreamServer(path, Request) as relay, registration.active():
+    with socketserver.UnixStreamServer(path, Request, bind_and_activate=listener_fd is None) as relay, registration.active():
+        if listener_fd is not None:
+            relay.socket.close()
+            relay.socket = socket.socket(fileno=listener_fd)
         registration.bind_frontend(path)
         if isinstance(worker, ManagedWorker) and worker.decisions:
             worker.persistent = ACPWorker(root, registration, idle_seconds=worker.idle_seconds)
@@ -497,6 +523,16 @@ def _request_server(path, root, worker, aliases, choices, show_notices, initial_
         relay.commands = commands.Commands(paths, lambda prefix: workspace_chats(paths, prefix),
                                             choices=choices, set_stopped=set_stopped)
         relay.opened = set()
+        if listener_fd is not None:
+            relay.snapshot = Path(path).with_name("routes.json")
+            if restarting:
+                require_feature(load_state(paths), "relay")
+                recovery.restore(relay.snapshot, relay.commands, relay.opened, database=database)
+                registration.stopped = relay.commands.stopped
+                registration.publish()
+                relay.restarted = True
+            else:
+                recovery.save(relay.snapshot, relay.commands, relay.opened)
         try:
             yield relay
         finally:
@@ -532,7 +568,7 @@ def _relay_process(root, worker, **config):
         return
 
     # The launcher owns both children. A dead relay closes only its own
-    # backend workers. The sandbox keeps its original, disconnected socket.
+    # backend workers. A replacement receives the listener, never active IPC.
     config.update(root=str(root), binary=str(worker.binary), options=dict(
         failover=worker.failover, idle_seconds=worker.idle_seconds, decisions=worker.decisions,
         continuation_mode=worker.continuation_mode))
@@ -540,7 +576,8 @@ def _relay_process(root, worker, **config):
                "import sys; sys.path.insert(0, sys.argv[1]); "
                "from agy_cli_manager.relay.server import _serve_child; _serve_child()",
                str(Path(__file__).resolve().parents[2])]
-    with start_worker(command, os.environ, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+    fds = (config["listener_fd"],) if "listener_fd" in config else ()
+    with start_worker(command, os.environ, stdin=subprocess.PIPE, stdout=subprocess.PIPE, pass_fds=fds) as proc:
         try:
             try:
                 proc.stdin.write(json.dumps(config).encode() + b"\n")
@@ -560,15 +597,42 @@ def _relay_process(root, worker, **config):
                 proc.wait()
 
 
-def _run_frontend(cmd, relay_process):
+def _relay_hosts(root, worker, **config):
+    """Keep the private socket bound only for the life of this interactive launch."""
+    if not config["show_notices"] or not isinstance(worker, ManagedWorker):
+        with _relay_process(root, worker, **config) as proc:
+            yield proc
+        return
+
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(config["path"])
+        listener.listen(5)
+        restart_after = 0
+        while True:
+            try:
+                with _relay_process(root, worker, **config, listener_fd=listener.fileno(),
+                                    restarting=bool(restart_after)) as proc:
+                    yield proc
+            except (OSError, ValueError, subprocess.SubprocessError):
+                if not restart_after:
+                    raise
+                return  # Recovery failed. Close the listener so the frontend can answer locally.
+            if monotonic() < restart_after:
+                return  # A repeatedly crashing relay must not leave queued prompts hanging.
+            restart_after = monotonic() + 30
+
+
+def _run_frontend(cmd, hosts):
+    relay_process = next(hosts)
     with subprocess.Popen(cmd, env={"PATH": "/usr/bin:/bin"}) as frontend:
         try:
             # Reap an unexpectedly stopped relay without writing over the TUI.
-            while relay_process is not None and relay_process.poll() is None:
+            while relay_process is not None:
                 try:
                     return frontend.wait(timeout=.5)
                 except subprocess.TimeoutExpired:
-                    pass
+                    if relay_process.poll() is not None:
+                        relay_process = next(hosts, None)
             return frontend.wait()
         finally:
             if frontend.poll() is None:
@@ -620,8 +684,8 @@ def run(binary, root, args, worker, *, keep_titles=False):
         # Preserve exact replies for print mode and structured integrations.
         show_notices = not any(name in ("p", "print", "prompt", "input-format", "output-format")
                                for name, _ in commands.launch_options(args))
-        with _relay_process(root, worker, path=path, aliases=aliases, choices=choices,
-                            show_notices=show_notices, initial_titles=initial_titles) as process:
+        with closing(_relay_hosts(root, worker, path=path, aliases=aliases, choices=choices,
+                                  show_notices=show_notices, initial_titles=initial_titles)) as hosts:
             args = commands.frontend_args(args)
             cmd = sandbox_command(binary, ("frontend.py", "translator.py", "isolation.py",
                                            "frontend_log.py", "picker.py", "titles.py"))
@@ -634,7 +698,7 @@ def run(binary, root, args, worker, *, keep_titles=False):
                         "--setenv", "HOME", "/home/frontend", "--setenv", "TERM", os.getenv("TERM", "xterm"),
                         "--dir", "/work", "--chdir", "/work", "--", "/usr/bin/python3", "-B",
                         "/app/frontend.py", *args])
-            code = _run_frontend(cmd, process)
+            code = _run_frontend(cmd, hosts)
             if show_notices and code not in (0, 130, -signal.SIGINT):
                 print("\nThe AGY chat window closed unexpectedly.", RECOVERY, file=sys.stderr)
             return code

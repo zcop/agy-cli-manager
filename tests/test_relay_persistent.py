@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -215,25 +216,86 @@ for line in sys.stdin:
         self.assertFalse(self.worker.take_idle_exit())
         self.assertEqual(calls.read_bytes(), b"...")
 
-    def test_relay_reports_idle_and_busy_exits_and_keeps_serving(self):
+    def relay_setup(self):
         profile = manager.account_dir(self.paths, "test") / ".gemini/antigravity-cli"
-        profile.mkdir(parents=True)
+        profile.mkdir(parents=True, exist_ok=True)
         (profile / "antigravity-oauth-token").write_text('{"token":{"access_token":"synthetic"}}')
         manager.save_state(self.paths, dict(active="test", accounts={"test": {"enabled": True}}, live_dir=None))
         state = server.workspace_dir(self.root)
         path = str(self.root.parent / "relay.sock")
         worker = server.ManagedWorker(self.binary, self.root, idle_seconds=60)
 
-        def ask(prompt, request=None):
+        def ask(prompt, request=None, *, sid=None):
             with socket.socket(socket.AF_UNIX) as client:
                 client.settimeout(5)
                 client.connect(path)
-                client.sendall(json.dumps([str(uuid4()), prompt, request or str(uuid4())]).encode() + b"\n")
+                client.sendall(json.dumps([sid or str(uuid4()), prompt, request or str(uuid4())]).encode() + b"\n")
                 with client.makefile("rb") as stream:
                     return [json.loads(line) for line in stream]
 
-        with server._relay_process(self.root, worker, path=path, aliases={}, choices={},
-                                   show_notices=True, initial_titles=None) as proc:
+        config = dict(path=path, aliases={}, choices={}, show_notices=True, initial_titles=None)
+        return profile, state, worker, config, ask
+
+    def test_replacement_resumes_selected_chat_only_after_new_input(self):
+        profile, state, worker, config, ask = self.relay_setup()
+        sid = str(uuid4())
+        database = state / "sessions.sqlite"
+        with closing(server._relay_hosts(self.root, worker, **config)) as hosts:
+            first = next(hosts)
+            ask("/relay new", sid=sid)
+            self.assertTrue(ask("first", sid=sid)[0]["final"].endswith(" first"))
+            row, = sessions.list_sessions(database)
+            back = row["conversation_id"]
+            self.assertNotEqual(row["frontend_id"], sid)
+            # Simulate the conversation saved by the real worker.
+            (profile / "conversations").mkdir(exist_ok=True)
+            (profile / "conversations" / (back + ".db")).touch()
+            first.kill()
+            first.wait(timeout=3)
+            second = next(hosts)
+            self.assertNotEqual(first.pid, second.pid)
+            self.assertEqual(runtime.workers(state), [])
+            self.assertEqual(sessions.list_sessions(database), [row])
+            notice, final = ask("second", sid=sid)
+            self.assertIn("Relay restarted", notice["delta"])
+            self.assertTrue(final["final"].endswith(" second"), final)
+            resumed, = sessions.list_sessions(database)
+            self.assertEqual(resumed["conversation_id"], back)
+            self.assertEqual(resumed["completed_turns"], 2)
+
+    def test_replacement_preserves_intentional_stop(self):
+        _, state, worker, config, ask = self.relay_setup()
+        with closing(server._relay_hosts(self.root, worker, **config)) as hosts:
+            first = next(hosts)
+            ask("/relay stop")
+            first.kill()
+            first.wait(timeout=3)
+            next(hosts)
+            self.assertTrue(runtime.registrations(state)[0]["stopped"])
+            self.assertIn("stayed local", ask("discarded")[-1]["final"])
+            self.assertEqual(runtime.workers(state), [])
+            ask("/relay restart")
+            self.assertTrue(ask("fresh")[0]["final"].endswith(" fresh"))
+
+    def test_relay_does_not_restart_from_invalid_routes_or_when_disabled(self):
+        for disabled in (False, True):
+            with self.subTest(disabled=disabled):
+                _, state, worker, config, _ = self.relay_setup()
+                with closing(server._relay_hosts(self.root, worker, **config)) as hosts:
+                    first = next(hosts)
+                    first.kill()
+                    first.wait(timeout=3)
+                    if disabled:
+                        manager.update_features(self.paths, {"relay": False})
+                    else:
+                        Path(config["path"]).with_name("routes.json").write_text("{}")
+                    self.assertIsNone(next(hosts, None))
+                    self.assertEqual(runtime.registrations(state), [])
+                Path(config["path"]).unlink()
+
+    def test_relay_reports_idle_and_busy_exits_and_keeps_serving(self):
+        _, state, worker, config, ask = self.relay_setup()
+        with server._relay_process(self.root, worker, **config) as proc:
             self.assertTrue(ask("first")[0]["final"].endswith(" first"))
             idle, = runtime.workers(state)
             self.assertEqual(idle["state"], "idle")

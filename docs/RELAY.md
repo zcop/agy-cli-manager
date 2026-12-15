@@ -430,12 +430,17 @@ review the pending request and any tool effects before continuing.
 If the worker was idle, the next interaction shows a notice. A new
 worker starts when needed.
 
-**Relay crashed.** The chat stays open offline. The frontend shows
-“Relay is not running” during a reply or on your next prompt or picker
-answer. It cannot reconnect or resend your prompt. Exit with `/quit`.
-Check `agy-cli-manager relay sessions` before
-[resuming the chat](#resume-a-chat). The backend process group stops.
+**Relay crashed.** The interactive chat stays open. Its launcher restarts
+the relay automatically. Your chat selection, model, effort and `/relay stop`
+setting survive. The next interaction shows “Relay restarted”.
+
+An interrupted request or approval is never resent. Check
+`agy-cli-manager relay sessions` and any tool effects before continuing.
 A tool that started a separate session may still be running.
+
+**Relay is not running.** If recovery fails or the relay crashes again
+within 30 seconds, the chat stays offline. Exit with `/quit`, then
+[resume the chat](#resume-a-chat).
 
 **Launcher crashed.** If the foreground `agy-cli-manager relay run`
 process dies, the sandbox closes and its temporary files are removed.
