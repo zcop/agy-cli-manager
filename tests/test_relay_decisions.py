@@ -148,6 +148,8 @@ for line in sys.stdin:
         for owner, name in [(str(uuid4()), "wrong-chat"), (sid, "demo-command")]:
             send(method="session/update", params=dict(sessionId=owner,
                  update=dict(sessionUpdate="available_commands_update", availableCommands=[dict(name=name)])))
+        send(method="session/update", params=dict(sessionId=sid,
+             update=dict(sessionUpdate="agent_thought_chunk", content=dict(type="text", text="earlier thought"))))
     if request["method"] != "session/prompt":
         send(id=request["id"], result=dict(sessionId=sid))
         continue
@@ -157,7 +159,7 @@ for line in sys.stdin:
         update("usage_update", used=31, size=100)
         update("agent_thought_chunk", messageId="step-1", content=dict(type="text", text="Test "))
         update("agent_thought_chunk", messageId="step-1", content=dict(type="text", text="marker"))
-        update("tool_call", toolCallId="test", name="read_file", title="private", rawInput=dict(path="private"),
+        update("tool_call", toolCallId="test", name="read_file", title="private", rawInput=dict(path="/private/demo.txt"),
                status="in_progress")
         update("tool_call_update", toolCallId="test", status="in_progress")
         update("tool_call_update", toolCallId="test", status="completed", rawOutput="private")
@@ -194,6 +196,17 @@ for line in sys.stdin:
                                timeout=3, emit=frames.append, on_activity=frames.append)
         self.assertEqual(frames, ["File read", "Rea", "dy."])
         self.assertEqual(result, "Ready.")
+
+    def test_chat_only_shows_live_thinking_file_name_and_reply(self):
+        worker = ACPWorker(self.root, idle_seconds=0)
+        self.addCleanup(worker.close)
+        frames = []
+        chat = ChatStream(frames.append)
+        _, reply = worker.run([self.fake_acp()], "demo", None, {"HOME": str(self.root), "PHASE": "activity"},
+                              timeout=3, emit=chat.emit, chat=chat)
+        self.assertEqual(reply, "Ready.")
+        self.assertEqual(chat.finish(reply), "")
+        self.assertEqual("".join(frames), "Thinking\nTest marker\n\n· Reading demo.txt\n\nReady.")
 
     def test_full_stream_includes_all_acp_updates_only_for_the_selected_session(self):
         worker = ACPWorker(self.root, idle_seconds=0)

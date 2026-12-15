@@ -235,7 +235,7 @@ def _validate_choices(choices):
 
 def backend(binary, prompt, previous, *, root=None, turn=None, emit=None, peer=None, failover=False, registration=None,
             choices=None, persistent=None, images=None, continuation_mode=None, check_model=None,
-            task_timeout_seconds=0, on_quiet=None, on_activity=None, on_update=None):
+            task_timeout_seconds=0, on_quiet=None, on_activity=None, on_update=None, chat=None):
     _validate_choices(choices)
     mode = continuation.effective_mode(failover, continuation_mode, decisions=isinstance(persistent, ACPWorker))
     content = prompt
@@ -291,7 +291,7 @@ def backend(binary, prompt, previous, *, root=None, turn=None, emit=None, peer=N
                 timer = TurnTimer(task_timeout_seconds, on_quiet=on_quiet)
                 options = dict(turn=turn, emit=emit, peer=peer, registration=registration,
                                choices=choices, persistent=persistent, timeout=timer, on_activity=on_activity,
-                               on_update=on_update)
+                               on_update=on_update, chat=chat)
                 try:
                     with group.running(turn) if turn else nullcontext():
                         back, reply = worker_turn(binary, content, previous, env, **options)
@@ -388,7 +388,7 @@ def worker_turn(binary, prompt, previous, env, *, choices=None, persistent=None,
 
 
 def execute_worker(command, prompt, previous, env, *, timeout=None, turn=None, emit=None, peer=None, registration=None,
-                   on_activity=None, on_update=None):
+                   on_activity=None, on_update=None, chat=None):
     cmd = [*command, "--output-format", "stream-json"]
     if previous:
         cmd.extend(["--conversation", previous])
@@ -398,7 +398,7 @@ def execute_worker(command, prompt, previous, env, *, timeout=None, turn=None, e
             lifetime = registration.worker(proc.pid, turn.request) if registration and turn else nullcontext()
             with lifetime:
                 records = events(proc, timeout, peer, stop=getattr(turn, "stop", None))
-                result = response(records, previous, turn, emit, on_activity=on_activity, on_update=on_update)
+                result = response(records, previous, turn, emit, on_activity=on_activity, on_update=on_update, chat=chat)
         except BaseException:
             # Tool subprocesses can outlive AGY and retain the pipe after timeout.
             with suppress(ProcessLookupError):
@@ -516,11 +516,12 @@ class Request(socketserver.StreamRequestHandler):
                     if not resumed:
                         self._save_routes(first_turn=(front, request))
                     notices = streaming and getattr(self.server, "show_notices", False)
-                    full = notices and worker.stream == "full"
+                    view = worker.stream if notices else None
                     back, reply = worker(prompt, None, turn=turn, images=images, emit=chat.emit if streaming else None,
                                          on_quiet=self._quiet_notice if notices else None,
-                                         on_activity=chat.activity if notices and not full else None,
-                                         on_update=chat.update if full else None,
+                                         on_activity=chat.activity if view == "compact" else None,
+                                         chat=chat if view == "chat" else None,
+                                         on_update=chat.update if view == "full" else None,
                                          peer=getattr(self, "connection", None),
                                          registration=getattr(self.server, "registration", None),
                                          choices=router.effective_choices(sid) if router else None)

@@ -24,9 +24,9 @@ class ACPWorker(PersistentWorker):
         if len(data) > 4096 or write_input(self.proc, data) != len(data):
             raise ValueError("Could not deliver ACP answer")
 
-    def _exchange(self, prompt, previous, timeout, turn, emit, peer, on_activity, on_update):
+    def _exchange(self, prompt, previous, timeout, turn, emit, peer, on_activity, on_update, chat):
         timer = TurnTimer.for_worker(timeout)
-        activity = ToolActivity(on_activity)
+        activity = ToolActivity(on_activity, chat)
         stop = getattr(turn, "stop", None)
         sid = previous
         text = []
@@ -138,7 +138,11 @@ class ACPWorker(PersistentWorker):
                         finished = status in ("completed", "failed", "cancelled")
                         self._progress("generating" if finished else "tool")
                         if isinstance(key, str) and key in calls and status in ("in_progress", "completed", "failed"):
-                            activity.report(key, calls[key][0], failed=status == "failed")
+                            activity.report(key, *calls[key], failed=status == "failed")
+                    elif chat and kind == "agent_thought_chunk":
+                        content = update.get("content")
+                        if isinstance(content, dict) and content.get("type") == "text":
+                            chat.thinking(content.get("text"))
                     elif kind == "agent_message_chunk" and update["content"]["type"] == "text":
                         if not questions:
                             chunk = update["content"]["text"]

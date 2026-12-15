@@ -280,9 +280,10 @@ With no settings saved, the command returns
 {"failover": false, "continuation": "text"}
 ```
 
-Use `relay settings --stream full` or `--stream compact` to choose the
-[interactive chat stream](RELAY.md#chat-stream). Use `relay run --stream full`
-or `--stream compact` for one launch. JSON omits `stream` for Compact, the default.
+Set the [interactive chat stream](RELAY.md#chat-stream) with
+`relay settings --stream chat`. Choose `compact` for short labels, `chat`
+for file names or `full` for diagnostics. Use `relay run --stream full`
+for one diagnostic launch. JSON omits `stream` for Compact, the default.
 
 Use `relay settings --task-timeout-seconds N` to save a
 [task time limit](RELAY.md#task-time-limit) or `relay run --task-timeout-seconds N`

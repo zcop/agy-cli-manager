@@ -99,9 +99,9 @@ class RelaySettingsTests(unittest.TestCase):
             self.assertIn("Automatic resume", output)
             self.assertIn("--include-tool-work", output)
             self.assertIn("--task-timeout-seconds N", output)
-            self.assertIn("--stream {compact,full}", output)
-            self.assertIn(cli.STREAM_WARNING, " ".join(output.split()))
-            self.assertIn(cli.STREAM_THINKING, " ".join(output.split()))
+            self.assertIn("--stream {compact,chat,full}", output)
+            for tip in (*cli.STREAM_DESCRIPTIONS.values(), *cli.STREAM_WARNINGS.values(), cli.STREAM_THINKING):
+                self.assertIn(tip, " ".join(output.split()))
             self.assertIn("Idle and finished chats wait", output)
             self.assertIn("AGY may repeat an action", output)
 
@@ -138,10 +138,15 @@ class RelaySettingsTests(unittest.TestCase):
     def test_chat_stream_is_opt_in_and_preserves_other_settings(self):
         saved = self.settings("--task-timeout-seconds", "75", "--failover", "on")
         self.assertIn("Compact", self.invoke("settings"))
-        self.assertEqual(self.settings("--stream", "full"), dict(saved, stream="full"))
-        text = self.invoke("settings")
-        self.assertIn(cli.STREAM_WARNING, text)
-        self.assertIn(cli.STREAM_THINKING, text)
+        for stream in ("chat", "full"):
+            with self.subTest(stream=stream):
+                self.assertEqual(self.settings("--stream", stream), dict(saved, stream=stream))
+                text = self.invoke("settings")
+                self.assertIn(cli.STREAM_DESCRIPTIONS[stream], text)
+                self.assertIn(cli.STREAM_WARNINGS[stream], text)
+                self.assertIn(cli.STREAM_THINKING, text)
+                self.assertEqual(manager.load_state(self.paths)["relay_options"],
+                                 dict(stream=stream, task_timeout_seconds=75))
         self.reject("settings", "--stream", "unknown")
         self.reject("settings", "--reset", "--stream", "compact")
         self.assertEqual(self.settings(), dict(saved, stream="full"))
@@ -169,9 +174,11 @@ class RelaySettingsTests(unittest.TestCase):
         self.assertFalse(worker.decisions)
         self.assertEqual(self.launch(), (True, "text"))
         self.assertEqual(self.launch_worker("--stream", "compact").stream, "compact")
-        worker = self.launch_worker("--decisions", "--stream", "full")
-        self.assertTrue(worker.decisions)
-        self.assertEqual(worker.stream, "full")
+        self.assertEqual(self.launch_worker("--stream", "chat").stream, "chat")
+        for stream in ("chat", "full"):
+            worker = self.launch_worker("--decisions", "--stream", stream)
+            self.assertTrue(worker.decisions)
+            self.assertEqual(worker.stream, stream)
         self.reject("run", "--stream", "unknown")
         self.assertEqual(self.settings(), saved)
 
@@ -314,20 +321,40 @@ class RelaySettingsTests(unittest.TestCase):
     def test_dashboard_chat_stream_save_cancel_and_defaults(self):
         manager.update_features(self.paths, {"log-watch": False, "auto-refresh": False})
         select = [ord("l")] + [ord("j")] * 4
-        text = self.dashboard(*select, cli.curses.KEY_RIGHT, 27, ord("q"))
-        self.assertIn("Chat stream     Compact", text)
-        self.assertIn("Chat stream     Full", text)
-        self.assertIn(cli.STREAM_WARNING, text)
-        self.assertIn(cli.STREAM_THINKING, text)
-        narrow = self.dashboard(*select, cli.curses.KEY_LEFT, 27, ord("q"), size=(14, 42))
-        self.assertIn(cli.STREAM_THINKING, " ".join(narrow.split()))
-        self.assertNotIn("Chat stream     Full", narrow)
-        self.assertEqual(self.settings(), self.defaults)
-        self.dashboard(*select, ord(" "), ord("s"), ord("q"))
+        for key, stream in ((cli.curses.KEY_RIGHT, "chat"), (cli.curses.KEY_LEFT, "full")):
+            with self.subTest(stream=stream):
+                narrow = self.dashboard(*select, key, 27, ord("q"), size=(14, 42))
+                self.assertIn("Chat stream [Compact] Chat Full", " ".join(narrow.split()))
+                self.assertIn(f"[{stream.capitalize()}]", narrow)
+                for tip in (cli.STREAM_DESCRIPTIONS[stream], cli.STREAM_WARNINGS[stream], cli.STREAM_THINKING):
+                    self.assertIn(tip, " ".join(narrow.split()))
+                self.assertEqual(self.settings(), self.defaults)
+        self.dashboard(*select, ord(" "), ord(" "), ord("s"), ord("q"))
         self.assertEqual(self.settings(), dict(self.defaults, stream="full"))
         self.settings("--continuation", "manual", "--task-timeout-seconds", "75")
+        self.dashboard(*select[:-1], cli.curses.KEY_LEFT, ord("s"), ord("q"))
+        self.assertEqual(self.settings(), dict(failover=False, continuation="off", stream="chat",
+                                               task_timeout_seconds=75))
         self.dashboard(*select[:-1], cli.curses.KEY_LEFT, ord("s"), ord("q"))
         self.assertEqual(self.settings(), dict(failover=False, continuation="off", task_timeout_seconds=75))
         self.settings("--stream", "full")
         self.dashboard(ord("l"), ord("d"), ord("s"), ord("q"))
         self.assertEqual(self.settings(), self.defaults)
+
+    def test_dashboard_mouse_selects_and_saves_chat_stream(self):
+        manager.update_features(self.paths, {"log-watch": False, "auto-refresh": False})
+        for x, stream in ((37, "full"), (29, "chat"), (20, "compact")):
+            with (self.subTest(stream=stream),
+                  patch.object(cli.dashboard_dialog, "click", side_effect=[(x, 6), (16, 13)])):
+                self.dashboard(ord("l"), cli.curses.KEY_MOUSE, cli.curses.KEY_MOUSE, ord("q"), size=(14, 42))
+                self.assertEqual(self.settings().get("stream", "compact"), stream)
+
+    def test_dashboard_launch_reviews_the_saved_stream_warning(self):
+        manager.update_features(self.paths, {"log-watch": False, "auto-refresh": False})
+        for stream in ("chat", "full", "compact"):
+            with self.subTest(stream=stream):
+                self.settings("--stream", stream)
+                text = self.dashboard(ord("2"), 27, ord("q"))
+                self.assertIn("Chat stream      " + stream.capitalize(), text)
+                for option, warning in cli.STREAM_WARNINGS.items():
+                    self.assertEqual(warning in text, option == stream)

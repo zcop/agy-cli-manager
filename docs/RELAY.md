@@ -370,22 +370,24 @@ failover off and restore the defaults. See the
 
 In **Relay settings → Chat stream**, choose what appears in interactive chats.
 
-- **Compact** (default) shows replies and short labels like `· Web search`.
-- **Full** adds the backend's updates as text. These include tool arguments,
-  results, command lists, chat titles, usage and any thinking text AGY emits.
-  Tool output can reveal secrets and file contents to anyone viewing the chat.
+- **Compact** (default) shows replies and short labels like `· File read`.
+- **Chat** shows one line per action, such as `· Reading AGENTS.md`.
+  It flags failures and hides tool output, command lists and usage reports.
+  File names and any thinking text AGY sends can be visible.
+- **Full** shows all updates for troubleshooting. Tool arguments and results
+  can reveal secrets and file contents to anyone viewing the chat.
 
-Save Full for new chats, or override it for a single launch.
+Save Chat for new sessions.
 
 ```bash
-agy-cli-manager relay settings --stream full
-agy-cli-manager relay run --stream compact
+agy-cli-manager relay settings --stream chat
 ```
 
-Full keeps your backend and failover choices. AGY 1.5.31's standard backend
-can summarize a file read as a line count and size. In offline tests, only
-the ACP backend sent thinking text. To use ACP for one chat, run
-`agy-cli-manager relay run --decisions --stream full`. This enables
+Use `agy-cli-manager relay run --stream full` for one diagnostic session.
+All three views keep your backend and failover choices. In offline tests
+with AGY 1.5.31, only the ACP backend sent thinking text. Chat and Full
+show it. To use ACP for one chat, run
+`agy-cli-manager relay run --decisions --stream chat`. This enables
 [decision forwarding](#tool-approvals) and requires manual resume after a switch.
 
 Displaying an update cannot run or approve a tool. Print and JSON output

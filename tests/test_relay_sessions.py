@@ -107,6 +107,66 @@ class SessionTests(unittest.TestCase):
 
 
 class StreamingTests(unittest.TestCase):
+    def test_chat_shows_a_single_file_read_and_the_reply(self):
+        sid = str(uuid4())
+        events = [dict(event="init", conversation_id=sid,
+                       init=dict(tools=["read_file", "run_command"], cwd="/demo"))]
+
+        def step(kind, index, state, **fields):
+            update = dict(step_type=kind, step_index=index, state=state, conversation_id=sid, **fields)
+            events.append(dict(event="step_update", step_update=update))
+
+        step("user_input", 0, "DONE")
+        step("agent_response", 1, "DONE", duration_seconds=5, usage=dict(input_tokens=150))
+        params = dict(Path="/demo/project/AGENTS.md")
+        step("tool", 2, "ACTIVE", tool_name="read_file", tool_info=dict(parameters=params))
+        step("tool", 2, "DONE", tool_name="read_file", tool_info=dict(parameters=params, output="private"))
+        step("agent_response", 3, "ACTIVE", text_delta="Summary.")
+        step("agent_response", 3, "DONE", text_delta="Summary.", usage=dict(total_tokens=210))
+        events.append(dict(event="result", result=dict(status="SUCCESS", conversation_id=sid,
+                           response="Summary.", duration_seconds=10, num_turns=1)))
+        frames = []
+        chat = ChatStream(frames.append)
+        _, reply = response(events, None, emit=chat.emit, chat=chat)
+        self.assertEqual(frames, ["· Reading AGENTS.md\n", "\nSummary."])
+        self.assertEqual(reply, "Summary.")
+        self.assertEqual(chat.finish(reply), "")
+
+    def test_backend_paragraph_break_does_not_add_blank_lines_after_a_tool(self):
+        for chunks in (["\n", "\nDone."], ["\n\nDone."], []):
+            with self.subTest(chunks=chunks):
+                frames = []
+                chat = ChatStream(frames.append)
+                chat.activity("Reading demo.txt")
+                for chunk in chunks:
+                    chat.emit(chunk)
+                self.assertEqual("".join(frames) + chat.finish("\n\nDone."), "· Reading demo.txt\n\nDone.")
+
+    def test_chat_hides_untrusted_arguments_and_reports_failures_once(self):
+        sid = str(uuid4())
+
+        def tool(index, name, params, state="ACTIVE", owner=sid):
+            return dict(event="step_update", step_update=dict(
+                step_index=index, step_type="tool", state=state, conversation_id=owner,
+                tool_name=name, tool_info=dict(parameters=params, output="private")))
+
+        events = [tool(0, "read_file", dict(Path="unrelated"), owner=str(uuid4())),
+                  tool(1, "write_to_file", dict(TargetFile=r"C:\demo\notes.txt")),
+                  tool(1, "write_to_file", None, "ERROR"), tool(1, "write_to_file", None, "ERROR"),
+                  tool(2, "run_command", dict(Path="private", CommandLine="private")),
+                  tool(3, "private", dict(Path="private")),
+                  tool(4, "ask_question", dict(Path="private")),
+                  tool(5, "read_file", dict(path="/demo/title\n\x1b[2J")),
+                  tool(6, "read_file", dict(path="x" * 100)),
+                  tool(7, "read_file", ["private"]),
+                  dict(event="result", result=dict(status="SUCCESS", conversation_id=sid, response="Done."))]
+        frames = []
+        chat = ChatStream(frames.append)
+        _, reply = response(events, sid, chat=chat)
+        self.assertEqual("".join(frames) + chat.finish(reply),
+                         "· Writing notes.txt\n· Writing notes.txt failed\n· Shell command\n· Backend tool\n"
+                         "· File read\n· File read\n· File read\n\nDone.")
+
     def test_full_stream_shows_unknown_updates_and_large_results_as_inert_text(self):
         sid = str(uuid4())
         payload = "demo-" * 2500

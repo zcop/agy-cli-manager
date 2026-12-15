@@ -1,5 +1,30 @@
 """Format a single live turn as text, separate from the saved backend reply."""
 import json
+import re
+
+
+_FILE_ACTIONS = {
+    "read_file": "Reading",
+    "view_file": "Reading",
+    "write_file": "Writing",
+    "write_to_file": "Writing",
+    "edit_file": "Editing",
+    "replace_file_content": "Editing",
+    "multi_replace_file_content": "Editing",
+    "list_dir": "Listing",
+}
+
+
+def _filename(parameters):
+    """Only display a short, plain filename from a known file operation."""
+    if isinstance(parameters, dict):
+        for key in ("Path", "path", "AbsolutePath", "TargetFile", "DirectoryPath", "file_path"):
+            path = parameters.get(key)
+            if isinstance(path, str):
+                name = path.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+                if name not in (".", "..") and name.strip() == name and re.fullmatch(r"[\w. ()+-]{1,64}", name):
+                    return name
+    return None
 
 
 def _plain(value):
@@ -34,17 +59,31 @@ class ChatStream:
 
     def emit(self, text):
         self.streamed.append(text)
-        self._send("answer", text)
+        # ACP sometimes sends a paragraph break after a tool in a separate
+        # chunk. The section transition already provides that space.
+        if self.section in ("activity", "thinking"):
+            text = text.lstrip("\n")
+        if text:
+            self._send("answer", text)
 
     def activity(self, label):
         self._send("activity", f"· {label}\n")
 
+    @staticmethod
+    def tool_label(name, parameters, fallback):
+        if name in _FILE_ACTIONS and (filename := _filename(parameters)):
+            return f"{_FILE_ACTIONS[name]} {filename}"
+        return fallback
+
+    def thinking(self, text):
+        if isinstance(text, str) and text:
+            heading = "" if self.section == "thinking" else "Thinking\n"
+            self._send("thinking", heading + _plain(text))
+
     def update(self, kind, data):
         """Full view. Never encode backend operations as frontend function calls."""
         if kind == "thinking" and isinstance(data, str):
-            if data:
-                heading = "" if self.section == "thinking" else "Thinking\n"
-                self._send("thinking", heading + _plain(data))
+            self.thinking(data)
             return
         fields = dict(data) if isinstance(data, dict) else {"text": data}
         title = kind
@@ -70,5 +109,5 @@ class ChatStream:
             else:
                 reply = "\n" + reply
         if self.section in ("activity", "thinking") and reply:
-            reply = self.gap + reply
+            reply = self.gap + reply.lstrip("\n")
         return reply

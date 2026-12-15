@@ -20,8 +20,8 @@ def validate_task_timeout(seconds):
 
 
 def validate_stream(stream):
-    if stream not in ("compact", "full"):
-        raise ValueError("Choose compact or full for the chat stream.")
+    if stream not in ("compact", "chat", "full"):
+        raise ValueError("Choose compact, chat or full for the chat stream.")
     return stream
 
 

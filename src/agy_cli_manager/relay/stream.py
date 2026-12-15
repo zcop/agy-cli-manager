@@ -13,12 +13,19 @@ from .quota import WorkerFailure, classify
 
 QUIET_SECONDS = 300
 
-# Activity labels omit raw names and arguments, which can contain private
+# Compact labels omit raw names and arguments, which can contain private
 # data. A tool request alone does not mean it was approved.
 TOOL_LABELS = {
     "read_file": "File read",
+    "view_file": "File read",
     "write_file": "File write",
+    "write_to_file": "File write",
     "edit_file": "File edit",
+    "replace_file_content": "File edit",
+    "multi_replace_file_content": "File edit",
+    "list_dir": "Directory listing",
+    "find_by_name": "File search",
+    "grep_search": "Text search",
     "run_command": "Shell command",
     "search_web": "Web search",
     "manage_task": "Task update",
@@ -37,18 +44,29 @@ TOOL_LABELS = {
 class ToolActivity:
     """Report each backend action once, even when it has several updates."""
 
-    def __init__(self, notify):
-        self.notify = notify
+    def __init__(self, notify, chat=None):
+        self.notify = chat.activity if chat else notify
+        self.chat = chat
         self.seen = {}
 
-    def report(self, key, name, *, failed=False):
-        if not self.notify or not isinstance(name, str) or name in ("ask_question", "request_permission"):
+    def report(self, key, name, parameters=None, *, failed=False):
+        if not self.notify:
             return
-        # A failure can follow an earlier start, even after several updates.
-        if key in self.seen and (self.seen[key] or not failed):
-            return
-        self.seen[key] = failed
-        self.notify(TOOL_LABELS.get(name, "Backend tool") + (" failed" if failed else ""))
+        # A failure can arrive without parameters. Retain only the display
+        # label, never the arguments. None marks an already reported failure.
+        if key in self.seen:
+            label = self.seen[key]
+            if not failed or label is None:
+                return
+        else:
+            if not isinstance(name, str) or name in ("ask_question", "request_permission", "ask_permission",
+                                                      "ask_custom_permission"):
+                return
+            label = TOOL_LABELS.get(name, "Backend tool")
+            if self.chat:
+                label = self.chat.tool_label(name, parameters, label)
+        self.seen[key] = None if failed else label
+        self.notify(label + (" failed" if failed else ""))
 
 
 class TurnTimer:
@@ -173,11 +191,11 @@ def events(proc, timeout, peer=None, *, input_data=None, rpc_id=None, stop=None)
                         yield event
 
 
-def response(events, previous, turn=None, emit=None, *, on_activity=None, on_update=None):
+def response(events, previous, turn=None, emit=None, *, on_activity=None, on_update=None, chat=None):
     sid = previous
     result = None
     failure = "unknown"
-    activity = ToolActivity(on_activity)
+    activity = ToolActivity(on_activity, chat)
     active_text = []
     checkpoint = getattr(turn, "checkpoint", None)
     for event in events:
@@ -204,11 +222,13 @@ def response(events, previous, turn=None, emit=None, *, on_activity=None, on_upd
                 turn.initialized(sid)
             if on_update:
                 on_update("Session", {k: v for k, v in event.items() if k != "event"})
-        elif (emit or on_activity or on_update) and event.get("event") == "step_update":
+        elif (emit or on_activity or on_update or chat) and event.get("event") == "step_update":
             step = event["step_update"]
             kind, state = step.get("step_type"), step.get("state")
             current = sid and step.get("conversation_id") == sid and result is None
             answer = kind == "agent_response" and state in ("ACTIVE", "DONE")
+            if current and chat and kind == "thinking":
+                chat.thinking(step.get("text_delta"))
             if current and on_update and not answer:
                 if kind == "thinking" and isinstance(step.get("text_delta"), str):
                     on_update("thinking", step["text_delta"])
@@ -218,7 +238,9 @@ def response(events, previous, turn=None, emit=None, *, on_activity=None, on_upd
             if kind == "tool":
                 key = step.get("step_index")
                 if current and type(key) is int and key >= 0 and state in ("ACTIVE", "DONE", "ERROR"):
-                    activity.report(key, step.get("tool_name"), failed=state == "ERROR")
+                    info = step.get("tool_info")
+                    params = info.get("parameters") if isinstance(info, dict) else None
+                    activity.report(key, step.get("tool_name"), params, failed=state == "ERROR")
                 continue
             if not answer:
                 continue

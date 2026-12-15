@@ -59,7 +59,7 @@ for line in sys.stdin:
             update = dict(step_type=kind, step_index=index, state=state, conversation_id=sid, **kw)
             print(json.dumps(dict(event="step_update", step_update=update)), flush=True)
         step("agent_response", 1, "DONE", text_delta="Checking.\\n")
-        step("tool", 2, "ACTIVE", tool_name="read_file", tool_info=dict(parameters=dict(Path="private")))
+        step("tool", 2, "ACTIVE", tool_name="read_file", tool_info=dict(parameters=dict(Path="/private/demo.txt")))
         while not (Path(__file__).parent / "proceed").exists():
             time.sleep(.01)
         step("tool", 2, "DONE", tool_name="read_file", tool_info=dict(output="private"))
@@ -310,15 +310,29 @@ for line in sys.stdin:
         row, = sessions.list_sessions(state / "sessions.sqlite")
         self.assertEqual(row["completed_turns"], 1)
 
-    def test_structured_client_receives_only_backend_text(self):
+    def test_chat_shows_a_short_action_line_between_reply_chunks(self):
         _, _, worker, config, ask = self.relay_setup()
-        worker.stream = "full"
-        config["show_notices"] = False
+        worker.stream = "chat"
         (self.root / "proceed").touch()
         with closing(server._relay_hosts(self.root, worker, **config)) as hosts:
             next(hosts)
             frames = ask("progress")
-        self.assertEqual(frames, [{"delta": "Checking.\n"}, {"delta": "Ready."}, {"delta": "\n"}, {"final": ""}])
+        self.assertEqual(frames, [{"delta": "Checking.\n"}, {"delta": "\n· Reading demo.txt\n"},
+                                  {"delta": "\nReady."}, {"delta": "\n"}, {"final": ""}])
+
+    def test_structured_client_receives_only_backend_text(self):
+        (self.root / "proceed").touch()
+        for view in ("chat", "full"):
+            with self.subTest(stream=view):
+                _, _, worker, config, ask = self.relay_setup()
+                worker.stream = view
+                config["show_notices"] = False
+                with closing(server._relay_hosts(self.root, worker, **config)) as hosts:
+                    next(hosts)
+                    frames = ask("progress")
+                Path(config["path"]).unlink()
+                self.assertEqual(frames, [{"delta": "Checking.\n"}, {"delta": "Ready."},
+                                          {"delta": "\n"}, {"final": ""}])
 
     def test_full_stream_stays_enabled_after_relay_restart(self):
         _, _, worker, config, ask = self.relay_setup()
@@ -335,7 +349,7 @@ for line in sys.stdin:
         self.assertIn("Relay restarted", output)
         self.assertIn("read_file · ACTIVE", output)
         self.assertIn("read_file · DONE", output)
-        self.assertIn('"Path": "private"', output)
+        self.assertIn('"Path": "/private/demo.txt"', output)
         self.assertIn('"output": "private"', output)
         self.assertEqual(output.count("Ready."), 1)
         self.assertNotIn("· File read", output)
