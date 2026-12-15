@@ -28,7 +28,8 @@ def _recent(value, now, interval=CHECK_INTERVAL):
     return last is not None and 0 <= (now - last).total_seconds() < interval
 
 
-def _refresh(paths, name, binary, environment):
+def refresh_locked(paths, name, binary, environment):
+    """Refresh one saved profile under the caller's lock. Never trigger a switch."""
     try:
         manager._refresh_native_locked(paths, name, str(binary), CHECK_TIMEOUT, environment=environment)
     except (OSError, ValueError):
@@ -54,7 +55,7 @@ def refresh_due_locked(paths, state, binary, *, environment_for=None):
     env = environment_for(account.home, account.proxy) if environment_for else None
     meta["relay_graceful_check_at"] = now.isoformat()
     manager.save_state(paths, state)
-    _refresh(paths, active, binary, env)
+    refresh_locked(paths, active, binary, env)
     return manager.load_state(paths)
 
 
@@ -84,7 +85,7 @@ def select_standby_locked(paths, state, *, family, minimum=0, binary=None, exhau
     if not exhaustion:
         state["relay_graceful_standby_at"] = now.isoformat()
         manager.save_state(paths, state)
-    if not _refresh(paths, stale, binary, env):
+    if not refresh_locked(paths, stale, binary, env):
         return state, None, candidates
     state = manager.load_state(paths)
     if state.get("active") != active:
@@ -105,7 +106,7 @@ def verify_active_locked(paths, state, name, binary, *, family, environment=None
         return Verification(state, "throttled")
     meta["relay_quota_check_at"] = now.isoformat()
     manager.save_state(paths, state)
-    if not _refresh(paths, name, binary, environment):
+    if not refresh_locked(paths, name, binary, environment):
         return Verification(state, "failed")
     state = manager.load_state(paths)
     if state.get("active") != name:

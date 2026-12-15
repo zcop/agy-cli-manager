@@ -227,6 +227,7 @@ print(json.dumps([os.getcwd(), os.getenv("AGY_CLI_HIDE_ACCOUNT_INFO")]))
                 expected = str(project) if not flags and name.isprintable() else "/work"
                 self.assertEqual(json.loads(result.stdout), [expected, None if flags else "1"])
                 self.assertEqual("agy-cli-manager · Local relay" in result.stderr, not flags)
+                self.assertEqual("/relay usage" in result.stderr, not flags)
                 self.assertEqual(list(project.iterdir()), [project / "host-only"])
                 if not name.isprintable():
                     self.assertIn(repr(str(project)), result.stderr)

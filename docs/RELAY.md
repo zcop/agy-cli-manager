@@ -447,10 +447,16 @@ Use the `/relay` prefix to address the relay. Native AGY may handle other
 slash commands locally. Changes in a frontend menu do not necessarily reach
 the backend.
 
+If AGY's `/usage` panel keeps loading, press **Esc**. The isolated frontend
+has no Google login. Use `/relay usage` for an instant reading or
+`/relay usage refresh` to ask the manager to check Google. A failed check
+leaves the saved reading and its timestamp intact.
+
 | In chat | Effect |
 |---|---|
 | `/model` | Choose a [model and effort](#choose-a-model) for the next prompt. |
 | `/relay usage` | Show cached quota, the selected pool policy and the time of the last check. |
+| `/relay usage refresh` | Check the active account online without sending a chat prompt. |
 | `/relay switch` | Request a graceful account switch or retry a paused switch. |
 | `/relay switch status` | Show the switch state, pause reason and whether the selected pools match. |
 | `/relay switch cancel` | Withdraw a request or lift a recoverable switch pause. Account checks still apply. |

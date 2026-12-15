@@ -17,7 +17,7 @@ from time import monotonic
 from uuid import UUID, uuid4
 from dataclasses import dataclass
 
-from agy_cli_manager import model_catalog
+from agy_cli_manager import model_catalog, quota_checks
 from agy_cli_manager.account_readiness import AccountBlock, active_account, cached_quota_block
 from agy_cli_manager.manager import (
     account_dir, build_paths, default_root, load_state, manager_lock, get_features, SWITCH_RECOVERY_MESSAGE,
@@ -129,6 +129,15 @@ def active_profile(paths, *, for_turn=False, for_history=False, check_quota=True
         if for_history:
             return storage, account.proxy
     return home, account.proxy
+
+
+def _refresh_usage(paths, binary):
+    """Check the current saved profile without admitting a chat turn or switching."""
+    with coordination.admission(paths):
+        home, proxy = active_profile(paths)
+        refreshed = quota_checks.refresh_locked(paths, home.name, binary, worker_environment(home, proxy))
+        report = commands.usage_text(load_state(paths), refreshed=refreshed)
+        return report if refreshed else "Live quota check failed.\n" + report
 
 
 def _preferred_model(models, *folders):
@@ -598,6 +607,8 @@ def _request_server(path, root, worker, aliases, choices, show_notices, initial_
         relay.commands = commands.Commands(paths, lambda prefix: workspace_chats(paths, prefix),
                                             choices=choices, set_stopped=set_stopped,
                                             model_ids=tuple(worker.model_ids) if isinstance(worker, ManagedWorker) else ())
+        if isinstance(worker, ManagedWorker):
+            relay.commands.refresh_usage = lambda: _refresh_usage(paths, worker.binary)
         relay.opened = set()
         if listener_fd is not None:
             relay.snapshot = Path(path).with_name("routes.json")

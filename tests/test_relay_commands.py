@@ -1,5 +1,8 @@
 from contextlib import redirect_stderr
 import io
+import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -42,6 +45,56 @@ class SlashCommandTests(unittest.TestCase):
         self.assertIn("No pending", self.send("/relay cancel"))
         self.assertIn("Unsupported", self.send("/relay cancel other"))
         self.assertFalse(self.router.stopped)
+
+    def test_only_explicit_relay_usage_refresh_requests_a_live_check(self):
+        check = self.router.refresh_usage = Mock(return_value="checked")
+        for prompt in ("/usage", "/relay usage", "/usage refresh", "/relay usage refresh extra"):
+            self.assertIsNotNone(self.send(prompt))
+        check.assert_not_called()
+        self.assertEqual(self.router.handle(self.sid, "/relay usage refresh", "once"), "checked")
+        with self.assertRaises(TurnBlocked):
+            self.router.handle(self.sid, "/relay usage refresh", "once")
+        check.assert_called_once_with()
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux relay")
+    def test_live_usage_follows_switch_and_preserves_cached_readings_on_timeout(self):
+        for name in ("first", "second"):
+            folder = manager.account_dir(self.paths, name) / ".gemini/antigravity-cli"
+            folder.mkdir(parents=True)
+            (folder / "antigravity-oauth-token").write_text('{"token":{"access_token":"synthetic"}}')
+        manager.save_state(self.paths, dict(active="first", live_dir=None, accounts={
+            "first": {"enabled": True}, "second": {"enabled": True}}))
+        worker = server.ManagedWorker(Path("/fake/agy"), self.paths.root)
+        path = str(self.paths.root / "relay.sock")
+        with (server._request_server(path, self.paths.root, worker, {}, {}, False, None) as relay,
+              patch.object(server, "worker_turn", side_effect=AssertionError),
+              patch.object(manager, "ensure_active_account", side_effect=AssertionError),
+              patch.object(subprocess, "run") as run):
+            self.router = relay.commands
+            for name, fraction, display in (("first", .37, "37%"), ("second", .0012, "0.12%")):
+                state = manager.load_state(self.paths)
+                state["active"] = name
+                manager.save_state(self.paths, state)
+                groups = [{"name": "Gemini Models", "buckets": [{"window": "5h", "remaining_fraction": fraction}]}]
+                run.side_effect = [Mock(returncode=0, stdout="1.5.31"),
+                                   Mock(returncode=0, stdout=json.dumps({"command": {"data": {"groups": groups}}}))]
+                reply = self.send("/relay usage refresh")
+                self.assertIn("Live usage", reply)
+                self.assertIn(display, reply)
+                self.assertNotIn(name, reply)
+                self.assertEqual(run.call_args.args[0], ["/fake/agy", "usage", "--json"])
+                self.assertEqual(run.call_args.kwargs["env"]["HOME"], str(manager.account_dir(self.paths, name)))
+                self.assertNotIn("AGY_LLM_GATEWAY_URL", run.call_args.kwargs["env"])
+                self.assertIn(display, self.send("/relay usage"))
+            run.side_effect = subprocess.TimeoutExpired("private", 15)
+            reply = self.send("/relay usage refresh")
+            self.assertIn("Live quota check failed", reply)
+            self.assertIn("Cached usage", reply)
+            self.assertIn("0.12%", reply)
+            self.assertNotIn("private", reply)
+            self.assertEqual(run.call_count, 5)
+            self.assertEqual(manager.load_state(self.paths)["active"], "second")
+            self.assertFalse(relay.opened)
 
     def test_usage_keeps_fallback_readings_and_empty_cache_with_a_pool_policy(self):
         state = dict(active="a", accounts={"a": {"enabled": True}},

@@ -260,7 +260,7 @@ def main():
             # AGY owns its header. Identify the relay before handing over the
             # terminal, without rewriting AGY's output or touching its version.
             env["AGY_CLI_HIDE_ACCOUNT_INFO"] = "1"
-            print("agy-cli-manager · Local relay", file=sys.stderr, flush=True)
+            print("agy-cli-manager · Local relay · Quota  /relay usage", file=sys.stderr, flush=True)
             if backend := env.pop("RELAY_BACKEND_DIR", None):
                 print(f"Backend project  {backend}", file=sys.stderr, flush=True)
         with frontend_logs(sys.argv[1:]) as (args, _):

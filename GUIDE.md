@@ -404,8 +404,9 @@ agy-cli-manager relay run
 
 To check before sending a prompt, open another terminal in the same folder.
 Run `agy-cli-manager relay status`. With one relay chat, expect `frontends 1`.
-Inside a relay chat, use `/relay help` for commands and `/relay usage`
-to check quota or `/relay switch` to request a switch.
+In chat, use `/relay usage` for saved quota or `/relay usage refresh` for
+a live check. Use `/relay switch` to request a switch and `/relay help`
+to list commands.
 See [tool approvals](docs/RELAY.md#tool-approvals) if you need to review
 tool requests inside AGY.
 

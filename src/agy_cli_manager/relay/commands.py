@@ -15,6 +15,7 @@ HELP = """Relay commands
 /relay stop — stop this frontend's backend and discard further prompts locally
 /relay restart — reconnect if offline and wait for your next prompt
 /relay usage — cached quota for the active account
+/relay usage refresh — check the active account with Google now
 /relay switch [status|cancel] — request or manage a graceful account switch
 /relay new or /relay clear — start a new backend chat on your next prompt
 /relay resume [ID] — list workspace chats or select a backend chat
@@ -93,11 +94,11 @@ def frontend_args(args, *, model_ids=()):
     return args
 
 
-def cached_usage(state):
+def usage_text(state, *, refreshed=False):
     meta = state["accounts"].get(state.get("active"))
     if not meta:
         return "No account selected. Run agy-cli-manager switch NAME."
-    lines = ["Cached usage for the active account"]
+    lines = ["Live usage for the active account" if refreshed else "Cached usage for the active account"]
     for pool, limits in (meta.get("quota_pools") or {}).items():
         for limit in limits:
             value = limit.get("remaining_percent")
@@ -114,7 +115,8 @@ def cached_usage(state):
     if policy := rules.decision(state, rules.get_rule(state)).policy:
         lines.append("Switch policy: " + rules.policy_summary(policy))
     lines.append("Last check " + str(meta.get("quota_pools_refreshed_at") or meta.get("last_live_check_at") or "unknown"))
-    lines.append("Run agy-cli-manager refresh-usage for a live check.")
+    if not refreshed:
+        lines.append("Use /relay usage refresh for a live check.")
     return "\n".join(lines)
 
 
@@ -147,6 +149,7 @@ class Commands:
     warned: tuple | None = None
     model_ids: tuple[str, ...] = ()
     native_model: str | None = None
+    refresh_usage: Callable[[], str] | None = None
 
     def switch_notice(self, message):
         """Show one local warning per frontend while the same condition holds."""
@@ -242,8 +245,14 @@ class Commands:
             return GUIDANCE[name]
         if name == "help":
             return HELP
-        if name == "usage" and not args:
-            return cached_usage(state)
+        if name == "usage":
+            if not args:
+                return usage_text(state)
+            if args == ["refresh"] and prompt.split()[0] == "/relay":
+                if self.refresh_usage:
+                    return self.refresh_usage()
+                return "Live check unavailable.\n" + usage_text(state)
+            return "Use /relay usage for saved quota or /relay usage refresh for a live check."
         if name == "switch":
             if args == ["status"]:
                 message = graceful.status(state)["message"]
