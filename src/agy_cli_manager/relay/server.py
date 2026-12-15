@@ -26,7 +26,7 @@ from agy_cli_manager.manager import (
 from agy_cli_manager.profile_history import MIGRATION, RESUME, history_home
 from .isolation import sandbox_command, workspace_args
 from .lifetime import RECOVERY, guard_frontend, start_worker
-from . import commands, continuation, coordination, graceful, quota, recovery, settings, switch_pause, titles
+from . import appearance, commands, continuation, coordination, graceful, quota, recovery, settings, switch_pause, titles
 from .quota import worker_environment
 from .sessions import Turn, TurnBlocked
 from .runtime import Registration
@@ -743,12 +743,14 @@ def _offline_request(listener, hosts):
     return active
 
 
-def _run_frontend(cmd, hosts):
+def _run_frontend(cmd, hosts, *, first_setup=None):
     host = next(hosts)
     with subprocess.Popen(cmd, env={"PATH": "/usr/bin:/bin"}) as frontend:
         try:
             # Reap an unexpectedly stopped relay without writing over the TUI.
             while host is not None:
+                if first_setup and first_setup():
+                    first_setup = None
                 if isinstance(host, socket.socket):
                     if frontend.poll() is not None:
                         return frontend.returncode
@@ -839,7 +841,11 @@ def run(binary, root, args, worker, *, keep_titles=False):
                         "--setenv", "HOME", "/home/frontend", "--setenv", "TERM", os.getenv("TERM", "xterm"),
                         *workspace_args(Path.cwd() if snapshot else None), "--", "/usr/bin/python3", "-B",
                         "/app/frontend.py", *args])
-            code = _run_frontend(cmd, hosts)
+            if snapshot:
+                with appearance.track(root, (profile / CONVERSATIONS).parent) as first_setup:
+                    code = _run_frontend(cmd, hosts, first_setup=first_setup)
+            else:
+                code = _run_frontend(cmd, hosts)
             if show_notices and code not in (0, 130, -signal.SIGINT):
                 print("\nThe AGY chat window closed unexpectedly.", RECOVERY, file=sys.stderr)
             return code

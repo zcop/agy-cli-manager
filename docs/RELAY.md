@@ -101,6 +101,12 @@ The frontend shows your project path using an empty directory inside the
 sandbox. Only the backend works in the real project. For paths reserved by
 the sandbox, the launcher prints **Backend project** and AGY shows `/work`.
 
+Choose a color scheme once. New relay chats share the choice across
+projects and accounts. Use `/theme` to change it and `/quit` to save.
+The relay keeps only the color preferences and AGY's completed setup flag
+in `relay/appearance.json` under the manager root. Each chat still gets a
+fresh home with its own permissions and project trust settings.
+
 If you see your Google sign-in without the local relay notice, exit
 with `/quit`. Standalone AGY can treat `/relay help`
 as a model prompt and run tools. Launch with `agy-cli-manager relay run`
