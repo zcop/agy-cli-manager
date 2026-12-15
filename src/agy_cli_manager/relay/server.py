@@ -24,7 +24,7 @@ from agy_cli_manager.manager import (
     get_live_dir, resolve_agy_binary, require_feature, _model_quota_family, _quota_policy,
 )
 from agy_cli_manager.profile_history import MIGRATION, RESUME, history_home
-from .isolation import sandbox_command
+from .isolation import sandbox_command, workspace_args
 from .lifetime import RECOVERY, guard_frontend, start_worker
 from . import commands, continuation, coordination, graceful, quota, recovery, settings, switch_pause, titles
 from .quota import worker_environment
@@ -837,7 +837,7 @@ def run(binary, root, args, worker, *, keep_titles=False):
             cmd.extend(["--ro-bind", path, "/app/relay.sock", "--bind", str(profile), "/home/frontend",
                         "--ro-bind", str(profile / CONVERSATIONS), str(Path("/home/frontend") / CONVERSATIONS),
                         "--setenv", "HOME", "/home/frontend", "--setenv", "TERM", os.getenv("TERM", "xterm"),
-                        "--dir", "/work", "--chdir", "/work", "--", "/usr/bin/python3", "-B",
+                        *workspace_args(Path.cwd() if snapshot else None), "--", "/usr/bin/python3", "-B",
                         "/app/frontend.py", *args])
             code = _run_frontend(cmd, hosts)
             if show_notices and code not in (0, 130, -signal.SIGINT):

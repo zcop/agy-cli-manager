@@ -91,13 +91,18 @@ Check the [saved configuration](REFERENCE.md#automatic-relay-startup) with
    in each existing Bash terminal where you want to use the relay.
    Run `type -t agy`. Expect `function`. If you see `file`, this shell
    still launches the executable directly.
-3. Go to a trusted project folder and type `agy`. To verify routing without
-   sending a prompt, run `agy-cli-manager relay status` in another terminal
+3. Go to a trusted project folder and type `agy`. Look for **agy-cli-manager ·
+   Local relay** above the AGY banner. To verify routing without sending
+   a prompt, run `agy-cli-manager relay status` in another terminal
    in the same folder. Opening the chat should increase `frontends` by one.
    A backend worker can stay idle until the first prompt.
 
-If you see your Google sign-in and your actual project path in AGY's
-startup banner, exit with `/quit`. Standalone AGY can treat `/relay help`
+The frontend shows your project path using an empty directory inside the
+sandbox. Only the backend works in the real project. For paths reserved by
+the sandbox, the launcher prints **Backend project** and AGY shows `/work`.
+
+If you see your Google sign-in without the local relay notice, exit
+with `/quit`. Standalone AGY can treat `/relay help`
 as a model prompt and run tools. Launch with `agy-cli-manager relay run`
 to use the relay from a terminal opened before setup.
 

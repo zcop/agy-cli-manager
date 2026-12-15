@@ -23,7 +23,24 @@ def sandbox_command(agy, scripts):
     return cmd
 
 
-def verify_offline():
+def workspace_args(project: Path | None) -> list[str]:
+    """Mirror the backend directory name inside Bubblewrap, never its contents."""
+    if project is None:
+        return ["--dir", "/work", "--chdir", "/work"]
+
+    # Keep clear of existing mounts, symlinks, the private home and their
+    # parents. In particular, /usr is a read-only view of the host.
+    reserved = ("/app", "/bin", "/dev", "/etc", "/lib", "/lib64", "/proc", "/usr", "/home/frontend")
+    name = str(project)
+    if (not project.is_absolute() or ".." in project.parts or not name.isprintable()
+            or name in ("/", "/home", "/tmp")
+            or any(project.is_relative_to(path) for path in reserved)):
+        display = name if name.isprintable() else repr(name)
+        return ["--setenv", "RELAY_BACKEND_DIR", display, "--dir", "/work", "--chdir", "/work"]
+    return ["--dir", name, "--chdir", name]
+
+
+def verify_offline(*, report=True):
     parent = os.environ.get("PARENT_NET")
     if not parent or parent == os.readlink("/proc/self/ns/net"):
         raise RuntimeError("Missing private network namespace")
@@ -39,4 +56,5 @@ def verify_offline():
                 continue
             raise
         raise RuntimeError("Unexpected external network route")
-    print("PASS: separate loopback-only namespace, no external IPv4 or IPv6 route", flush=True, file=sys.stderr)
+    if report:
+        print("PASS: separate loopback-only namespace, no external IPv4 or IPv6 route", flush=True, file=sys.stderr)

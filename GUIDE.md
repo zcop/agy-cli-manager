@@ -185,6 +185,7 @@ On Linux, set this up once to open relay chats by typing `agy`.
 2. Close the dialog. Press **Ctrl+D** to leave the manager running.
 3. Open a new Bash terminal or run `source ~/.bashrc` in your current one.
    Check that `type -t agy` prints `function`. Run `agy` in a trusted project.
+   Look for **agy-cli-manager · Local relay** above the AGY banner.
 
 **If it prints `file`**, use `agy-cli-manager relay run` in that terminal.
 Detaching leaves the current shell unchanged. Standalone AGY can send

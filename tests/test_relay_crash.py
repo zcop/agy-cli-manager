@@ -197,6 +197,41 @@ class RelayCrashTests(unittest.TestCase):
                 raise unittest.SkipTest(f"Bubblewrap namespaces unavailable: {reason}")
             raise RuntimeError(f"Bubblewrap probe failed: {reason}")
 
+    def test_banner_uses_an_empty_project_directory_and_leaves_print_mode_alone(self):
+        script = """
+import sys
+from pathlib import Path
+from agy_cli_manager.relay import server
+if not sys.argv[1:]:
+    server._frontend_models = lambda *a: ("demo", {"test-model": "Test"}, "test-model")
+raise SystemExit(server.main(sys.argv[1:], root=Path.home() / "manager"))
+"""
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            fake = Path(tmp) / "fake-agy"
+            fake.write_text("""#!/usr/bin/python3
+import json, os
+from pathlib import Path
+assert not os.listdir(".")
+Path("sandbox-only").write_text("test")
+print(json.dumps([os.getcwd(), os.getenv("AGY_CLI_HIDE_ACCOUNT_INFO")]))
+""")
+            fake.chmod(0o700)
+            env = dict(HOME=tmp, PATH="/usr/bin:/bin", AGY_BINARY=str(fake), PYTHONPATH=SRC)
+            for name, flags in (("Test project", []), ("unsafe\nfolder", []), ("Print", ["-p", "test"])):
+                project = Path(tmp) / name
+                project.mkdir()
+                (project / "host-only").write_text("private")
+                result = subprocess.run([sys.executable, "-B", "-c", script, *flags], cwd=project, env=env,
+                                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                expected = str(project) if not flags and name.isprintable() else "/work"
+                self.assertEqual(json.loads(result.stdout), [expected, None if flags else "1"])
+                self.assertEqual("agy-cli-manager · Local relay" in result.stderr, not flags)
+                self.assertEqual(list(project.iterdir()), [project / "host-only"])
+                if not name.isprintable():
+                    self.assertIn(repr(str(project)), result.stderr)
+                    self.assertNotIn(name, result.stderr)
+
     def launch(self, tmp, script):
         fake = Path(tmp) / "fake-agy"
         if not fake.exists():

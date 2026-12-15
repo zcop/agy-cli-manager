@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -6,6 +7,17 @@ from agy_cli_manager.relay import isolation
 
 
 class IsolationTests(unittest.TestCase):
+    def test_mirrored_path_never_overlaps_sandbox_mounts_or_home(self):
+        for project in ("/", "/app/agy", "/dev/shm", "/home", "/home/frontend/.gemini", "/tmp",
+                        "/etc/antigravity", "/usr/bin", "/bin", "/lib", "/lib64", "/proc/self",
+                        "/home/demo/../frontend", "/home/demo/\x1b[2J"):
+            with self.subTest(project=project):
+                args = isolation.workspace_args(Path(project))
+                self.assertEqual(args[-4:], ["--dir", "/work", "--chdir", "/work"])
+                self.assertTrue(args[2].isprintable())
+        project = "/home/demo/Projects/日本語 example"
+        self.assertEqual(isolation.workspace_args(Path(project)), ["--dir", project, "--chdir", project])
+
     def test_missing_namespace_fails_closed(self):
         with patch.dict(os.environ, {}, clear=True):
             with self.assertRaisesRegex(RuntimeError, "namespace"):

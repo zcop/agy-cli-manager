@@ -232,13 +232,15 @@ class Frontend(BaseHTTPRequestHandler):
 
 
 def main():
-    verify_offline()
+    admin = Path("/etc/antigravity/admin_settings.json")
+    interactive = os.getenv("RELAY_INTERACTIVE") == "1"
+    show_banner = interactive and admin.is_file()
+    verify_offline(report=not show_banner)
     folder = Path.home() / ".gemini/antigravity-cli"
     folder.mkdir(parents=True, exist_ok=True)
     if not os.statvfs(folder / "conversations").f_flag & os.ST_RDONLY:
         raise RuntimeError("Frontend conversation history must be read-only")
     settings = folder / "settings.json"
-    admin = Path("/etc/antigravity/admin_settings.json")
     models = (frozenset(item["modelId"] for item in json.loads(admin.read_text())["models"]["list"])
               if admin.is_file() else None)
     if not settings.exists():
@@ -246,7 +248,7 @@ def main():
     with HTTPServer(("127.0.0.1", 0), Frontend) as server:
         server.key = secrets.token_hex(32)
         server.model_ids = models
-        server.interactive = os.getenv("RELAY_INTERACTIVE") == "1"
+        server.interactive = interactive
         threading.Thread(target=server.serve_forever, daemon=True).start()
         url = f"http://127.0.0.1:{server.server_port}"
         env = dict(os.environ, DBUS_SESSION_BUS_ADDRESS="disabled:")
@@ -254,6 +256,13 @@ def main():
             env.update(AGY_LLM_GATEWAY_API_KEY=server.key, AGY_LLM_GATEWAY_URL=url)
         else:
             env.update(GEMINI_API_KEY=server.key, GOOGLE_GEMINI_BASE_URL=url)
+        if show_banner:
+            # AGY owns its header. Identify the relay before handing over the
+            # terminal, without rewriting AGY's output or touching its version.
+            env["AGY_CLI_HIDE_ACCOUNT_INFO"] = "1"
+            print("agy-cli-manager · Local relay", file=sys.stderr, flush=True)
+            if backend := env.pop("RELAY_BACKEND_DIR", None):
+                print(f"Backend project  {backend}", file=sys.stderr, flush=True)
         with frontend_logs(sys.argv[1:]) as (args, _):
             code = subprocess.call(["/app/agy", *args], env=env)
         if code == 0 and os.getenv("RELAY_TITLES") == "1":
