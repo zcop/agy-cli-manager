@@ -397,7 +397,9 @@ def poll_quota_logs(
     force_switch: bool = False,
     cooldown_minutes: int = DEFAULT_WATCH_COOLDOWN_MINUTES,
     on_rotate: str | None = None,
+    blocking: bool = True,
 ) -> WatchPollResult:
+    """With blocking=False, a busy manager raises BlockingIOError before advancing cursors."""
     from agy_cli_manager.manager import (
         apply_quota_event_locked,
         require_feature,
@@ -409,7 +411,7 @@ def poll_quota_logs(
     )
 
     on_rotate_cmd = None
-    with manager_lock(paths):
+    with manager_lock(paths, blocking=blocking):
         state = load_state(paths)
         require_feature(state, "log-watch")
         live_dir = get_live_dir(state)

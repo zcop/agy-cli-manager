@@ -512,10 +512,10 @@ class Request(socketserver.StreamRequestHandler):
                 if expected is None and sid in self.server.aliases and front == self.server.aliases[sid]:
                     expected = sid
                 turn = Turn(db, front, request, resumed=resumed, expected=expected)
+                notices = streaming and getattr(self.server, "show_notices", False) and isinstance(worker, ManagedWorker)
                 if isinstance(worker, ManagedWorker):
                     if not resumed:
                         self._save_routes(first_turn=(front, request))
-                    notices = streaming and getattr(self.server, "show_notices", False)
                     view = worker.stream if notices else None
                     back, reply = worker(prompt, None, turn=turn, images=images, emit=chat.emit if streaming else None,
                                          on_quiet=self._quiet_notice if notices else None,
@@ -535,7 +535,8 @@ class Request(socketserver.StreamRequestHandler):
                 if hasattr(self.server, "opened") and front not in self.server.opened:
                     self.server.opened.add(front)
                     self._save_routes()
-                reply = self._with_notice(chat.finish(reply), turn)
+                reply = chat.finish(reply, interactive_turn=turn if notices else None)
+                reply = self._with_notice(reply, turn)
         except (AccountError, TurnBlocked) as exc:
             reply = ("\n" if chat.started else "") + str(exc)
             exited = isinstance(exc, BackendExited)

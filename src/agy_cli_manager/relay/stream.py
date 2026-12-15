@@ -238,6 +238,10 @@ def response(events, previous, turn=None, emit=None, *, on_activity=None, on_upd
             if kind == "tool":
                 key = step.get("step_index")
                 if current and type(key) is int and key >= 0 and state in ("ACTIVE", "DONE", "ERROR"):
+                    if turn is not None:
+                        turn.saw_tool = True
+                        if state == "ERROR":
+                            turn.tool_error = True
                     info = step.get("tool_info")
                     params = info.get("parameters") if isinstance(info, dict) else None
                     activity.report(key, step.get("tool_name"), params, failed=state == "ERROR")

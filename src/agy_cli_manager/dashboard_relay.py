@@ -27,6 +27,7 @@ _PHASES = {
     "tool": ("Running a tool", "active"),
     "permission": ("Awaiting approval", "warn"),
     "confirmation": ("Awaiting confirmation", "warn"),
+    "review": ("Under review", "warn"),
     "question": ("Awaiting an answer", "warn"),
 }
 

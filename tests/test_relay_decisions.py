@@ -1,5 +1,6 @@
 """Local decision protocol checks. No live accounts or real operations."""
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import socket
@@ -297,6 +298,106 @@ for line in sys.stdin:
         self.assertIn("relay confirm", json.loads(self.reader.readline())["delta"])
         self.assertEqual(future.result(), "cancelled")
         self.assertFalse(list((self.root / "relay/confirm").iterdir()))
+
+    def test_review_claims_one_live_registration_without_publishing_tool_details(self):
+        with runtime.Registration(self.root).active() as reg:
+            worker = ACPWorker(self.root, reg, idle_seconds=0)
+            self.addCleanup(worker.close)
+            turn = Mock(request=str(uuid4()), stop=None)
+            pending = self.pool.submit(worker.run, [self.fake_acp()], "Green", None,
+                                       {"HOME": str(self.root), "PHASE": "review"}, peer=self.peer, turn=turn)
+            picker = json.loads(self.reader.readline())
+            before, = runtime.workers(self.root)
+            self.assertEqual(before["phase"], "permission")
+            self.assertNotIn("confirmation_id", before)
+            self.assertFalse(list((self.root / "relay/confirm").glob("*")))
+            decisions._send(self.front, {"picker": picker["id"], "answer": "A1: Allow once"})
+            notice = json.loads(self.reader.readline())["delta"]
+            self.assertIn("Relay > Approvals", notice)
+            waiting, = runtime.workers(self.root)
+            key = waiting["confirmation_id"]
+            self.assertEqual(waiting["phase"], "confirmation")
+            self.assertEqual(key, notice.split()[-1])
+            self.assertNotIn(key, (picker["id"], turn.request))
+            self.assertEqual(datetime.fromisoformat(waiting["confirmation_at"]).tzinfo, timezone.utc)
+            for private in ("demo", "preview", "Green"):
+                self.assertNotIn(private, reg.info.read_text())
+
+            def choose(operation):
+                self.assertEqual(json.loads(operation), {"tool": CALL["name"], "arguments": CALL["rawInput"]})
+                claimed, = runtime.workers(self.root)
+                self.assertEqual(claimed["phase"], "review")
+                self.assertNotIn("confirmation_id", claimed)
+                self.assertNotIn("confirmation_at", claimed)
+                with self.assertRaisesRegex(ValueError, "No matching"):
+                    decisions.review(self.root, key, lambda _: self.fail("Second reviewer claimed the request"))
+                return True
+
+            self.assertTrue(decisions.review(self.root, key, choose))
+            self.assertEqual(pending.result(timeout=3)[1], "Turn complete.")
+            self.assertEqual(runtime.workers(self.root), [])
+            with self.assertRaisesRegex(ValueError, "No matching"):
+                decisions.review(self.root, key, choose)
+
+    def test_only_explicit_true_allows_an_operation(self):
+        for value in (False, None, 1, "ALLOW"):
+            with self.subTest(value=value):
+                pending = self.pool.submit(decisions.permission, self.peer, self.root, CALL, monotonic() + 3)
+                self.send("A1: Allow once")
+                key = json.loads(self.reader.readline())["delta"].split()[-1]
+                self.assertFalse(decisions.review(self.root, key, lambda _: value))
+                self.assertEqual(pending.result(timeout=2), "cancelled")
+
+    def test_review_rejects_mismatched_or_unprintable_requests_before_display(self):
+        # Exercise the client with a synthetic listener, no backend worker.
+        key = str(uuid4())
+        directory = self.root / "relay/confirm"
+        directory.mkdir(parents=True)
+
+        def serve(listener, message):
+            client, _ = listener.accept()
+            with client:
+                client.settimeout(2)
+                decisions._send(client, message)
+                return client.recv(100)
+
+        choose = Mock(return_value=True)
+        with socket.socket(socket.AF_UNIX) as listener:
+            with decisions._address(directory, key) as address:
+                listener.bind(address)
+            listener.settimeout(2)
+            listener.listen(1)
+            for request in ({"id": str(uuid4()), "operation": "wrong request"},
+                            {"id": key, "operation": "preview\x1b[2J"},
+                            {"id": key, "operation": "a" * 3501},
+                            {"id": key, "operation": ""}):
+                pending = self.pool.submit(serve, listener, request)
+                with self.assertRaisesRegex(ValueError, "Unexpected permission"):
+                    decisions.review(self.root, key, choose)
+                self.assertEqual(pending.result(timeout=3), b"")
+        choose.assert_not_called()
+
+    def test_noninteractive_cli_cannot_claim_a_pending_review(self):
+        with patch.object(sys.stdin, "isatty", return_value=False), patch.object(decisions, "review") as review:
+            with self.assertRaisesRegex(ValueError, "human terminal"):
+                decisions.confirm(self.root, str(uuid4()))
+            review.assert_not_called()
+
+    def test_switch_during_review_invalidates_even_an_explicit_allow(self):
+        stop, trigger = socket.socketpair()
+        with stop, trigger:
+            pending = self.pool.submit(decisions.permission, self.peer, self.root, CALL, None, stop=stop)
+            self.send("A1: Allow once")
+            key = json.loads(self.reader.readline())["delta"].split()[-1]
+
+            def choose(operation):
+                trigger.sendall(b"switch")
+                with self.assertRaises(coordination.SwitchInterrupted):
+                    pending.result(timeout=2)
+                return True
+
+            with self.assertRaisesRegex(ValueError, "No matching"):
+                decisions.review(self.root, key, choose)
 
     def test_host_confirmation_is_single_use(self):
         future = self.permission()

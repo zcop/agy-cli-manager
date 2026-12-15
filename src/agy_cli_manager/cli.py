@@ -1102,7 +1102,7 @@ def _draw_dropdown(stdscr, y, anchor, menu, snapshot, overview_top):
     if account is None:
         unavailable.update(dict.fromkeys("AREMCDVUW", "Sign in or import an account first."))
     if not snapshot["features"]["relay"]:
-        unavailable.update(dict.fromkeys("2L3", "Relay is disabled. Choose Enable relay below."))
+        unavailable.update(dict.fromkeys("2L37", "Relay is disabled. Choose Enable relay below."))
     for i in range(first, first + capacity):
         key, label, _ = menu.items[i]
         selected = menu.row == i
@@ -2151,6 +2151,10 @@ def _dashboard_relay_action(stdscr, paths, key) -> str:
     state = load_state(paths)
     if key != ord("4"):
         require_feature(state, "relay")
+    if key == ord("7"):
+        from agy_cli_manager import dashboard_approvals
+
+        return dashboard_approvals.show(stdscr, paths, _severity_attr)
     if key in (ord("3"), ord("4")):
         if key == ord("3"):
             title, view = "Active relay sessions", dashboard_relay.sessions
@@ -2839,7 +2843,12 @@ def _dashboard(stdscr, paths, session=None):
                     paths,
                     started_at=log_watch_started_at,
                     rotate=True,
+                    blocking=False,
                 )
+            except BlockingIOError:
+                # A relay can hold the shared profile lock until this dashboard
+                # answers a tool request. Leave the log cursor for the next poll.
+                pass
             except (OSError, ValueError) as exc:
                 message = f"Log-watch error: {exc}"
             else:
@@ -2962,7 +2971,7 @@ def _dashboard(stdscr, paths, session=None):
             except (OSError, ValueError) as exc:
                 message = f"Setup failed. {exc}"
             continue
-        if key in map(ord, "23456lL"):
+        if key in map(ord, "234567lL"):
             if not features["relay"] and key not in (ord("4"), ord("5"), ord("6")):
                 message = "Relay is disabled. Open Relay and choose Enable relay."
                 continue

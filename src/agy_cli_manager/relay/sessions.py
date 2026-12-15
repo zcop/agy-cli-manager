@@ -29,6 +29,9 @@ class Turn:
         self.previous = None
         self.started = False
         self.notice = None
+        # Transient observations only. A tool event does not prove execution.
+        self.saw_tool = False
+        self.tool_error = False
         self.stop = None
         self.checkpoint = None
         initialize(db)

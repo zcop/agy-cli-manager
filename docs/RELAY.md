@@ -557,8 +557,9 @@ sensitive. A crash or redirect can prevent a rename from being saved.
 `--settings`, `--agent` and permission overrides such as
 `--dangerously-skip-permissions` before launch. The active saved profile
 controls backend permissions. Already allowed operations can run without
-a picker. A headless tool request can be denied even when AGY returns an
-empty success response. Check the result.
+a picker. If AGY finishes without a reply, the relay shows a local notice.
+An empty answer alone cannot tell you whether a tool ran. Check what
+changed before retrying. The relay does not repeat the request.
 
 Use `agy-cli-manager relay run --decisions` for experimental approval and
 question forwarding. The frontend can display sensitive tool arguments.
@@ -568,9 +569,16 @@ a disconnect, worker failure or an immediate switch invalidates the request.
 An old approval cannot authorize a replacement worker.
 
 - **Deny** rejects once. Skipping a permission cancels it.
-- **Allow once** displays an `agy-cli-manager relay confirm REQUEST_ID`
-  command. Run it as the same user in a second terminal. Review the exact
-  operation and type `ALLOW` to approve once, or press Enter to cancel.
+- **Allow once** in chat requests a second confirmation. Open **Relay →
+  Approvals** (`7`) in the dashboard. Match the short ID to the chat, then
+  press Enter to review the operation. Scroll to the end and select
+  **Allow once** to approve. **Cancel** is selected by default.
+- Press `R` to refresh the list. Esc leaves the list without claiming a
+  request. Once you open a request, Esc cancels it. Only one reviewer
+  can open each request.
+- You can also run the displayed `agy-cli-manager relay confirm REQUEST_ID`
+  command in another terminal as the same user. Type `ALLOW` to approve
+  once or press Enter to cancel.
 - **Questions** support one selection from 2–20 options. Press Esc to skip.
   Unsupported or skipped questions pause the turn for review. Free-form
   answers, multiple selections, persistent grants and effort overrides are unavailable.

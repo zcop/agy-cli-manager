@@ -167,7 +167,7 @@ These keys also work with the menu closed.
 | `F3` Quota | `V` View saved limits · `U` Refresh usage · `F` Edit [quota policy](#quota-policy) · `B` Toggle policy |
 | `F4` Failover | `1` [Set up failover](#set-up-failover) · `?` Preview next switch · `W` Toggle Manual/Auto · `H` Shared chat history |
 | `F5` Settings | `G` [Manage features](#optional-features) · `S` Change sort order · `T` Change redraw interval · `Y` Acknowledge AGY restart |
-| `F6` Relay | `2` Start AGY with relay · `L` [Relay settings](docs/RELAY.md#save-relay-settings) · `3` Active sessions · `4` Check requirements · `5` Enable or disable relay · `6` [Automatic startup](#automatic-startup-in-bash) |
+| `F6` Relay | `2` Start AGY with relay · `L` [Relay settings](docs/RELAY.md#save-relay-settings) · `3` Active sessions · `7` [Approvals](docs/RELAY.md#tool-approvals) · `4` Check requirements · `5` Enable or disable relay · `6` [Automatic startup](#automatic-startup-in-bash) |
 
 </details>
 
@@ -410,8 +410,8 @@ to list commands.
 Press `L` in the dashboard to choose a [chat stream](docs/RELAY.md#chat-stream)
 or set a [task time limit](docs/RELAY.md#task-time-limit).
 Tasks and approvals can wait indefinitely by default.
-See [tool approvals](docs/RELAY.md#tool-approvals) if you need to review
-tool requests inside AGY.
+In a [decision chat](docs/RELAY.md#tool-approvals), choose **Allow once**,
+then press `7` in the dashboard to review the request.
 
 The relay checks the threshold when a prompt arrives or a task finishes.
 An immediate switch can interrupt work in other projects. After a successful

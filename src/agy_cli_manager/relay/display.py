@@ -98,7 +98,18 @@ class ChatStream:
             lines.append(f"{_plain(key)}  {_plain(value)}")
         self._send("activity", "\n".join(lines) + "\n")
 
-    def finish(self, reply):
+    def finish(self, reply, *, interactive_turn=None):
+        # Check before deduplication. A blank final frame is normal when the
+        # answer already streamed. Activity and diagnostic lines aren't answers.
+        if interactive_turn is not None and not reply.strip() and not any(s.strip() for s in self.streamed):
+            notice = "AGY finished without a reply."
+            if interactive_turn.tool_error:
+                notice += " A tool reported an error."
+            elif interactive_turn.saw_tool:
+                notice += " A tool may have needed approval."
+            if interactive_turn.saw_tool:
+                notice += " Check what changed before retrying."
+            return self.gap + notice
         # Extra display text must never count towards answer deduplication.
         if self.streamed:
             prefix = "".join(self.streamed)

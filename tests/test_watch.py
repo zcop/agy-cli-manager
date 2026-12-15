@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -286,6 +287,25 @@ def _cooldown_names(paths) -> list[str]:
 
 
 class LogWatchIntegrationTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "Shared relay locks require flock")
+    def test_nonblocking_poll_leaves_quota_event_unread_while_a_relay_is_busy(self) -> None:
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(max_workers=1) as pool:
+            paths, _, log = _make_watch_harness(Path(tmp))
+            poll_quota_logs(paths)
+            before = load_log_watch_state(paths.root)
+            _append_log(log, SAMPLE_QUOTA_LINE)
+            with paths.lock_file.open("a+") as relay:
+                fcntl.flock(relay, fcntl.LOCK_SH)
+                pending = pool.submit(poll_quota_logs, paths, blocking=False)
+                with self.assertRaises(BlockingIOError):
+                    pending.result(timeout=2)
+                self.assertEqual(load_log_watch_state(paths.root), before)
+                self.assertEqual(load_state(paths)["active"], "account-a")
+            self.assertTrue(poll_quota_logs(paths, blocking=False).rotated)
+            self.assertFalse(poll_quota_logs(paths).events)
+
     def test_idle_polls_only_write_on_cursor_or_profile_changes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             paths, _, log = _make_watch_harness(Path(tmp))

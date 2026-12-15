@@ -45,7 +45,7 @@ def footer_key(text, x):
     return None
 
 
-def show(screen, title, rows, style, *, action=None, refresh=None, cancel_first=False):
+def show(screen, title, rows, style, *, action=None, refresh=None, cancel_first=False, operation=None):
     """Show an opaque dialog. Only explicit activation returns True."""
     buttons = (action, "Cancel") if action else (("Refresh", "Close") if refresh else ("Close",))
     focus = int(cancel_first or refresh is not None)
@@ -57,6 +57,8 @@ def show(screen, title, rows, style, *, action=None, refresh=None, cancel_first=
         if previous != (height, width):
             if previous:
                 screen.erase()
+            if operation is not None:
+                focus, offset = 1, 0
             # Keep the dashboard in the background and replace its keyboard hints.
             for y in range(height - 1):
                 screen.chgat(y, 0, curses.A_DIM)
@@ -75,10 +77,16 @@ def show(screen, title, rows, style, *, action=None, refresh=None, cancel_first=
                 line = "".join(c if c.isprintable() else " " for c in line)
                 for part in textwrap.wrap(line, span - 4, break_on_hyphens=False) or [""]:
                     body.append((part, severity))
+            if operation is not None:
+                # The host already validated printable ASCII. Word wrapping
+                # could silently discard significant spaces in a command.
+                size = span - 4
+                body.extend((operation[i:i + size], "info") for i in range(0, len(operation), size))
             page = min(height - 4, max(3, len(body), previous_page))
             previous_page = page
             offset = max(0, min(offset, len(body) - page))
             top = (height - page - 4) // 2
+            more = operation is not None and offset + page < len(body)
             border = style("label", bold=True)
             if top + page + 4 < height:
                 hint = "Tab select   Enter confirm   Esc close" if width > 39 else "Tab select  Esc close"
@@ -103,7 +111,8 @@ def show(screen, title, rows, style, *, action=None, refresh=None, cancel_first=
             draw(page + 3, "+" + "-" * (span - 2) + "+", border)
             x = left + span - 2
             for index in reversed(range(len(buttons))):
-                text = f"[ {buttons[index]} ]"
+                label = "Read more" if more and not index else buttons[index]
+                text = f"[ {label} ]"
                 x -= len(text)
                 attr = curses.A_BOLD | curses.A_REVERSE if index == focus else style("info")
                 screen.addstr(top + page + 2, x, text, attr)
@@ -143,6 +152,10 @@ def show(screen, title, rows, style, *, action=None, refresh=None, cancel_first=
         elif key in (10, 13, curses.KEY_ENTER, ord(" ")):
             if focus or len(buttons) == 1:
                 return False
+            if more:
+                offset += page
+                focus = 1
+                continue
             if not refresh:
                 return True
             rows = refresh()

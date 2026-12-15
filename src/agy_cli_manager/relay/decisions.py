@@ -101,9 +101,16 @@ def permission(peer, root, call, deadline, progress=None, *, stop=None, proc=Non
     operation = json.dumps({"tool": call["name"], "arguments": call["rawInput"]}, ensure_ascii=True)
     if len(operation) > 3500:
         return "cancelled"
-    key = str(uuid4())
     directory = root / "relay" / "confirm"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    label = (f"Backend permission request {operation}\n"
+             "Allow once also requires confirmation in the manager dashboard or another terminal.")
+    choice = ask(peer, {"questions": [{"question": label, "options": ["Deny", "Allow once"]}]},
+                 deadline, stop=stop, proc=proc)
+    if choice != "Allow once":
+        return "reject_once" if choice == "Deny" else "cancelled"
+    # Only expose the one-use socket after the chat has requested approval.
+    key = str(uuid4())
     with socket.socket(socket.AF_UNIX) as listener, _address(directory, key) as address:
         listener.bind(address)
         try:
@@ -112,20 +119,21 @@ def permission(peer, root, call, deadline, progress=None, *, stop=None, proc=Non
             if root != default_root().resolve():
                 prefix.extend(["--root", str(root)])
             command = shlex.join([*prefix, "relay", "confirm", key])
-            label = (f"Backend permission request {operation}\n"
-                     "Allow once requires a separate terminal confirmation.")
-            choice = ask(peer, {"questions": [{"question": label, "options": ["Deny", "Allow once"]}]},
-                         deadline, stop=stop, proc=proc)
-            if choice != "Allow once":
-                return "reject_once" if choice == "Deny" else "cancelled"
             if progress:
-                progress("confirmation")
-            _send(peer, {"delta": f"Review in another terminal to allow once:\n{command}\n"})
+                progress("confirmation", confirmation_id=key)
+            _send(peer, {"delta": f"Review #{key[:8]} in the manager dashboard under Relay > Approvals (7) "
+                                   f"or run this command in another terminal.\n{command}\n"})
             ready = _wait([listener, peer], deadline, stop, proc)
             if peer in ready or listener not in ready:
                 return "cancelled"
             client, _ = listener.accept()
             with client:
+                # Listing approvals never connects. The first reviewer owns
+                # this exact request until they answer or it is cancelled.
+                listener.close()
+                if progress:
+                    progress("review")
+                check_active(peer, stop, proc)
                 _send(client, {"id": key, "operation": operation})
                 if _line(client, deadline, peer, stop=stop, proc=proc) != {"allow": key}:
                     return "cancelled"
@@ -134,21 +142,32 @@ def permission(peer, root, call, deadline, progress=None, *, stop=None, proc=Non
             (directory / key).unlink(missing_ok=True)
 
 
-def confirm(root, key):
-    """The second terminal must be outside the isolated frontend and manager lock."""
+def review(root, key, choose):
+    """Review one operation on the host. Only an explicit True allows it once."""
     key = str(UUID(key))
-    if not sys.stdin.isatty() or not sys.stdout.isatty():
-        raise ValueError("Confirmation requires a human terminal.")
     try:
         with socket.socket(socket.AF_UNIX) as client, _address(root / "relay/confirm", key) as address:
             client.settimeout(5)
             client.connect(address)
             request = _line(client, monotonic() + 10)
-            if request["id"] != key or not request["operation"].isascii() or not request["operation"].isprintable():
+            operation = request.get("operation") if isinstance(request, dict) else None
+            if (not isinstance(operation, str) or not 0 < len(operation) <= 3500
+                    or not operation.isascii() or not operation.isprintable() or request.get("id") != key):
                 raise ValueError("Unexpected permission request")
-            print("Review this single backend operation carefully.\n" + request["operation"])
-            answer = input("Type ALLOW to authorize once, or press Enter to cancel: ")
-            _send(client, {"allow": key if answer == "ALLOW" else None})
-            return answer == "ALLOW"
-    except (OSError, EOFError, KeyError, TypeError, AttributeError) as exc:
+            allow = choose(operation) is True
+            _send(client, {"allow": key if allow else None})
+            return allow
+    except (OSError, EOFError) as exc:
         raise ValueError("No matching pending approval. Check the manager root and request ID.") from exc
+
+
+def confirm(root, key):
+    """The second terminal must be outside the isolated frontend and manager lock."""
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise ValueError("Confirmation requires a human terminal.")
+
+    def choose(operation):
+        print("Review this single backend operation carefully.\n" + operation)
+        return input("Type ALLOW to authorize once, or press Enter to cancel: ") == "ALLOW"
+
+    return review(root, key, choose)

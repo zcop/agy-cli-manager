@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import json
 import os
 import re
@@ -213,19 +214,25 @@ def ensure_layout(paths: ManagerPaths) -> None:
 
 
 @contextmanager
-def manager_lock(paths: ManagerPaths):
+def manager_lock(paths: ManagerPaths, *, blocking: bool = True):
+    """Acquire exclusive access, raising BlockingIOError on contention if nonblocking."""
     ensure_layout(paths)
     with paths.lock_file.open("a+", encoding="utf-8") as f:
         if os.name == "nt":
             # msvcrt.locking() requires an existing byte at the current
             # position and locks a byte range rather than the whole file.
+            if not f.seek(0, os.SEEK_END):
+                f.write("0")
+                f.flush()
             f.seek(0)
-            f.write("0")
-            f.flush()
-            f.seek(0)
-            msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                msvcrt.locking(f.fileno(), msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                if not blocking and exc.errno in (errno.EACCES, errno.EDEADLK):
+                    raise BlockingIOError(errno.EAGAIN, "Manager lock is busy") from exc
+                raise
         else:
-            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
             f.seek(0)
             f.truncate()

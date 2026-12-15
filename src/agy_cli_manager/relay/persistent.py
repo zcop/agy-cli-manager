@@ -197,10 +197,18 @@ class PersistentWorker:
         self._take()
         self._stop()
 
-    def _progress(self, phase):
+    def _progress(self, phase, *, confirmation_id=None):
         if self.registration and self._busy.get("phase") != phase:
             self._busy["phase"] = phase
-            self.registration.publish(self._busy)
+            if phase == "confirmation":
+                from agy_cli_manager.manager import utc_now
+
+                # Publish only the single-use reference. The operation stays
+                # in memory and the next phase drops both fields.
+                self.registration.publish(dict(self._busy, confirmation_id=confirmation_id,
+                                               confirmation_at=utc_now().isoformat()))
+            else:
+                self.registration.publish(self._busy)
 
     def _arguments(self, command, previous):
         args = [*command, "--input-format", "stream-json", "--output-format", "stream-json"]

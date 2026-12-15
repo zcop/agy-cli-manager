@@ -1,5 +1,6 @@
 """Navigate the manager's menus on a fake screen with disposable accounts."""
 import curses
+import sys
 from pathlib import Path
 import tempfile
 import unittest
@@ -94,13 +95,13 @@ class DashboardMenuTests(unittest.TestCase):
                 menu = dashboard_menu.Menu(index, "a", row)
                 self.assertEqual(dashboard_menu.navigate(menu, 10, "a"), (None, ord(shortcut)))
                 keys.append(shortcut)
-        self.assertCountEqual(keys, "NIAREMCDVUFB1?WHGSTY2L3465")
+        self.assertCountEqual(keys, "NIAREMCDVUFB1?WHGSTY2L37465")
         self.assertEqual(len(keys), len(set(keys)))
 
     def test_relay_menu_is_reachable_by_function_key_and_arrow_keys(self):
         relay, action = dashboard_menu.navigate(None, curses.KEY_F6, "b")
         self.assertIsNone(action)
-        self.assertEqual([shortcut for shortcut, _, _ in relay.items], ["2", "L", "3", "4", "6", "5"])
+        self.assertEqual([shortcut for shortcut, _, _ in relay.items], ["2", "L", "3", "7", "4", "6", "5"])
         settings, _ = dashboard_menu.navigate(None, curses.KEY_F5, "b")
         self.assertEqual(dashboard_menu.navigate(settings, curses.KEY_RIGHT, "b"), (relay, None))
         self.assertEqual(dashboard_menu.navigate(None, curses.KEY_BTAB, "b"), (relay, None))
@@ -208,6 +209,17 @@ class DashboardMenuTests(unittest.TestCase):
         self.assertEqual(view.call_count, 2)
         self.assertIn("Active relay sessions", text)
         self.assertIn("8-13/15", text)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux relay")
+    def test_approvals_remain_reachable_while_the_relay_holds_the_profile_lock(self):
+        manager.update_features(self.paths, {"log-watch": True})
+        with patch.object(cli, "poll_quota_logs", side_effect=BlockingIOError) as poll:
+            text = self.dashboard(curses.KEY_F6, *[curses.KEY_DOWN] * 3, 10, 27, ord("7"), 27)
+        self.assertFalse(poll.call_args.kwargs["blocking"])
+        self.assertEqual(text.count("No requests awaiting confirmation"), 2)
+        self.assertNotIn("Log-watch error", text)
+        manager.update_features(self.paths, {"relay": False, "log-watch": False})
+        self.assertIn("Relay is disabled", self.dashboard(ord("7")))
 
     def test_history_requires_explicit_consent_and_preserves_chats_when_unlinked(self):
         local = manager.account_dir(self.paths, "a") / profile_history.CONVERSATIONS

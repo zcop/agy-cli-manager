@@ -54,10 +54,21 @@ for line in sys.stdin:
         sys.exit(1)
     if prompt == "hang":
         time.sleep(15)
-    if prompt == "progress":
+    if prompt in ("progress", "empty", "whitespace", "failed-tool", "silent-tool", "streamed"):
         def step(kind, index, state, **kw):
             update = dict(step_type=kind, step_index=index, state=state, conversation_id=sid, **kw)
             print(json.dumps(dict(event="step_update", step_update=update)), flush=True)
+        if prompt != "progress":
+            if prompt == "streamed":
+                step("agent_response", 1, "DONE", text_delta="Already delivered.")
+            if prompt in ("silent-tool", "failed-tool"):
+                step("tool", 2, "ACTIVE", tool_name="read_file")
+                step("tool", 2, "ERROR" if prompt == "failed-tool" else "DONE", tool_name="read_file")
+            if prompt == "whitespace":
+                step("agent_response", 1, "DONE", text_delta=" \\n")
+            print(json.dumps(dict(event="result", result=dict(status="SUCCESS", conversation_id=sid,
+                  response=" \\n" if prompt == "whitespace" else ""))), flush=True)
+            continue
         step("agent_response", 1, "DONE", text_delta="Checking.\\n")
         step("tool", 2, "ACTIVE", tool_name="read_file", tool_info=dict(parameters=dict(Path="/private/demo.txt")))
         while not (Path(__file__).parent / "proceed").exists():
@@ -320,6 +331,30 @@ for line in sys.stdin:
         self.assertEqual(frames, [{"delta": "Checking.\n"}, {"delta": "\n· Reading demo.txt\n"},
                                   {"delta": "\nReady."}, {"delta": "\n"}, {"final": ""}])
 
+    def test_success_without_a_reply_gives_one_local_notice_and_never_replays(self):
+        for view in ("compact", "chat", "full"):
+            with self.subTest(stream=view):
+                _, state, worker, config, ask = self.relay_setup()
+                worker.stream = view
+                with closing(server._relay_hosts(self.root, worker, **config)) as hosts:
+                    next(hosts)
+                    for prompt in ("empty", "whitespace", "silent-tool", "failed-tool", "streamed"):
+                        frames = ask(prompt)
+                        notice = frames[-1]["final"]
+                        if prompt == "streamed":
+                            self.assertEqual(notice, "")
+                            self.assertEqual("".join(f.get("delta", "") for f in frames).count("Already delivered."), 1)
+                            continue
+                        self.assertEqual(notice.count("AGY finished without a reply."), 1)
+                        self.assertEqual("Check what changed" in notice, prompt.endswith("-tool"))
+                        self.assertEqual("A tool reported an error" in notice, prompt == "failed-tool")
+                        self.assertEqual("may have needed approval" in notice, prompt == "silent-tool")
+                        self.assertNotIn("denied", notice)
+                Path(config["path"]).unlink()
+        turns = sessions.list_sessions(state / "sessions.sqlite")
+        self.assertEqual(len(turns), 15)
+        self.assertTrue(all(row["completed_turns"] == 1 and not row["pending_request"] for row in turns))
+
     def test_structured_client_receives_only_backend_text(self):
         (self.root / "proceed").touch()
         for view in ("chat", "full"):
@@ -330,6 +365,7 @@ for line in sys.stdin:
                 with closing(server._relay_hosts(self.root, worker, **config)) as hosts:
                     next(hosts)
                     frames = ask("progress")
+                    self.assertEqual(ask("failed-tool"), [{"final": ""}])
                 Path(config["path"]).unlink()
                 self.assertEqual(frames, [{"delta": "Checking.\n"}, {"delta": "Ready."},
                                           {"delta": "\n"}, {"final": ""}])
