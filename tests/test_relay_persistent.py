@@ -54,6 +54,20 @@ for line in sys.stdin:
         sys.exit(1)
     if prompt == "hang":
         time.sleep(15)
+    if prompt == "progress":
+        def step(kind, index, state, **kw):
+            update = dict(step_type=kind, step_index=index, state=state, conversation_id=sid, **kw)
+            print(json.dumps(dict(event="step_update", step_update=update)), flush=True)
+        step("agent_response", 1, "DONE", text_delta="Checking.\\n")
+        step("tool", 2, "ACTIVE", tool_name="read_file", tool_info=dict(parameters=dict(Path="private")))
+        while not (Path(__file__).parent / "proceed").exists():
+            time.sleep(.01)
+        step("tool", 2, "DONE", tool_name="read_file", tool_info=dict(output="private"))
+        step("agent_response", 3, "ACTIVE", text_delta="Ready.")
+        step("agent_response", 3, "DONE", text_delta="\\n")
+        print(json.dumps(dict(event="result", result=dict(status="SUCCESS", conversation_id=sid,
+            response="Checking.\\nReady.\\n"))), flush=True)
+        continue
     if prompt == "fail":
         print(json.dumps(dict(event="result",result=dict(status="ERROR",error="weekly quota reached"))),flush=True)
         continue
@@ -276,6 +290,34 @@ for line in sys.stdin:
         row, = sessions.list_sessions(state / "sessions.sqlite")
         self.assertEqual(row["pending_request"], request)
         self.assertEqual(row["completed_turns"], 0)
+
+    def test_tool_activity_reaches_the_frontend_before_completion_without_repeating_text(self):
+        _, state, worker, config, _ = self.relay_setup()
+        with closing(server._relay_hosts(self.root, worker, **config)) as hosts:
+            next(hosts)
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(3)
+                client.connect(config["path"])
+                client.sendall(json.dumps([str(uuid4()), "progress", str(uuid4())]).encode() + b"\n")
+                with client.makefile("rb") as stream:
+                    try:
+                        self.assertEqual(json.loads(stream.readline()), {"delta": "Checking.\n"})
+                        self.assertEqual(json.loads(stream.readline()), {"delta": "\n· File read\n"})
+                    finally:
+                        (self.root / "proceed").touch()
+                    rest = [json.loads(line) for line in stream]
+                    self.assertEqual(rest, [{"delta": "\nReady."}, {"delta": "\n"}, {"final": ""}])
+        row, = sessions.list_sessions(state / "sessions.sqlite")
+        self.assertEqual(row["completed_turns"], 1)
+
+    def test_structured_client_receives_only_backend_text(self):
+        _, _, worker, config, ask = self.relay_setup()
+        config["show_notices"] = False
+        (self.root / "proceed").touch()
+        with closing(server._relay_hosts(self.root, worker, **config)) as hosts:
+            next(hosts)
+            frames = ask("progress")
+        self.assertEqual(frames, [{"delta": "Checking.\n"}, {"delta": "Ready."}, {"delta": "\n"}, {"final": ""}])
 
     def test_replacement_preserves_intentional_stop(self):
         _, state, worker, config, ask = self.relay_setup()

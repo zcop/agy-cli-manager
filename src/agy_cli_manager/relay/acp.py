@@ -6,7 +6,7 @@ from uuid import UUID
 from . import decisions
 from .persistent import PersistentWorker
 from .quota import WorkerFailure, classify
-from .stream import TurnTimer, events, write_input
+from .stream import ToolActivity, TurnTimer, events, write_input
 
 
 class QuestionPaused(ValueError):
@@ -24,8 +24,9 @@ class ACPWorker(PersistentWorker):
         if len(data) > 4096 or write_input(self.proc, data) != len(data):
             raise ValueError("Could not deliver ACP answer")
 
-    def _exchange(self, prompt, previous, timeout, turn, emit, peer):
+    def _exchange(self, prompt, previous, timeout, turn, emit, peer, on_activity):
         timer = TurnTimer.for_worker(timeout)
+        activity = ToolActivity(on_activity)
         stop = getattr(turn, "stop", None)
         sid = previous
         text = []
@@ -82,9 +83,6 @@ class ACPWorker(PersistentWorker):
                         raise ValueError("Wrong ACP session")
                     update = payload["update"]
                     kind = update["sessionUpdate"]
-                    if kind in ("tool_call", "tool_call_update"):
-                        finished = update.get("status") in ("completed", "failed", "cancelled")
-                        self._progress("generating" if finished else "tool")
                     if kind == "tool_call":
                         args = update.get("rawInput", update.get("args"))
                         if update["toolCallId"] in calls:
@@ -92,6 +90,13 @@ class ACPWorker(PersistentWorker):
                         calls[update["toolCallId"]] = (update.get("name"), args)
                         if update.get("name") == "ask_question":
                             questions.append(args)
+                    if kind in ("tool_call", "tool_call_update"):
+                        key = update.get("toolCallId")
+                        status = update.get("status")
+                        finished = status in ("completed", "failed", "cancelled")
+                        self._progress("generating" if finished else "tool")
+                        if isinstance(key, str) and key in calls and status in ("in_progress", "completed", "failed"):
+                            activity.report(key, calls[key][0], failed=status == "failed")
                     elif kind == "agent_message_chunk" and update["content"]["type"] == "text":
                         if not questions:
                             chunk = update["content"]["text"]

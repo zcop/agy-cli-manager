@@ -13,6 +13,43 @@ from .quota import WorkerFailure, classify
 
 QUIET_SECONDS = 300
 
+# Activity labels omit raw names and arguments, which can contain private
+# data. A tool request alone does not mean it was approved.
+TOOL_LABELS = {
+    "read_file": "File read",
+    "write_file": "File write",
+    "edit_file": "File edit",
+    "run_command": "Shell command",
+    "search_web": "Web search",
+    "manage_task": "Task update",
+    "update_steps": "Plan update",
+    "invoke_subagent": "Subagent",
+    "define_subagent": "Subagent setup",
+    "manage_subagents": "Subagent update",
+    "swarm": "Subagents",
+    "run_workflow": "Workflow",
+    "send_message": "Message",
+    "schedule": "Scheduling",
+    "call_mcp_tool": "MCP tool",
+}
+
+
+class ToolActivity:
+    """Report each backend action once, even when it has several updates."""
+
+    def __init__(self, notify):
+        self.notify = notify
+        self.seen = {}
+
+    def report(self, key, name, *, failed=False):
+        if not self.notify or not isinstance(name, str) or name in ("ask_question", "request_permission"):
+            return
+        # A failure can follow an earlier start, even after several updates.
+        if key in self.seen and (self.seen[key] or not failed):
+            return
+        self.seen[key] = failed
+        self.notify(TOOL_LABELS.get(name, "Backend tool") + (" failed" if failed else ""))
+
 
 class TurnTimer:
     """One optional work limit per prompt, independent of silence and user input."""
@@ -136,10 +173,12 @@ def events(proc, timeout, peer=None, *, input_data=None, rpc_id=None, stop=None)
                         yield event
 
 
-def response(events, previous, turn=None, emit=None):
+def response(events, previous, turn=None, emit=None, *, on_activity=None):
     sid = previous
     result = None
     failure = "unknown"
+    activity = ToolActivity(on_activity)
+    active_text = []
     checkpoint = getattr(turn, "checkpoint", None)
     for event in events:
         if checkpoint is not None:
@@ -157,13 +196,28 @@ def response(events, previous, turn=None, emit=None):
             sid = initialized
             if turn:
                 turn.initialized(sid)
-        elif emit and event.get("event") == "step_update":
+        elif (emit or on_activity) and event.get("event") == "step_update":
             step = event["step_update"]
-            if step.get("step_type") != "agent_response" or step.get("state") != "ACTIVE":
+            kind, state = step.get("step_type"), step.get("state")
+            if kind == "tool":
+                key = step.get("step_index")
+                if (sid and step.get("conversation_id") == sid and result is None
+                        and type(key) is int and key >= 0 and state in ("ACTIVE", "DONE", "ERROR")):
+                    activity.report(key, step.get("tool_name"), failed=state == "ERROR")
+                continue
+            if not emit or kind != "agent_response" or state not in ("ACTIVE", "DONE"):
                 continue
             if not sid or step.get("conversation_id") != sid or result is not None:
                 raise ValueError("Unexpected streaming session")
             text = step.get("text_delta")
+            if state == "DONE":
+                # A fast step may arrive entirely on DONE. Slower ones can
+                # send just a trailing newline or repeat the streamed text.
+                if active_text and text == "".join(active_text):
+                    text = None
+                active_text.clear()
+            elif isinstance(text, str) and text:
+                active_text.append(text)
             if isinstance(text, str) and text:
                 emit(text)
     if result is None and failure == "unknown":

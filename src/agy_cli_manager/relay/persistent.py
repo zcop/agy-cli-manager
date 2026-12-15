@@ -208,13 +208,13 @@ class PersistentWorker:
             args += ["--conversation", previous]
         return args
 
-    def _exchange(self, prompt, previous, timeout, turn, emit, peer):
+    def _exchange(self, prompt, previous, timeout, turn, emit, peer, on_activity):
         payload = {"event": "user", "message": {"role": "user", "content": prompt}}
         data = json.dumps(payload, ensure_ascii=False).encode() + b"\n"
         records = events(self.proc, timeout, peer, input_data=data, stop=getattr(turn, "stop", None))
-        return response(records, previous, turn, emit)
+        return response(records, previous, turn, emit, on_activity=on_activity)
 
-    def run(self, command, prompt, previous, env, *, timeout=None, turn=None, emit=None, peer=None):
+    def run(self, command, prompt, previous, env, *, timeout=None, turn=None, emit=None, peer=None, on_activity=None):
         from agy_cli_manager.manager import utc_now
 
         identity = _identity(command, env)
@@ -236,7 +236,7 @@ class PersistentWorker:
                 self._busy = {"pid": self.proc.pid, "request": turn.request, "state": "busy",
                               "started_at": self.started_at}
                 self._progress("generating")
-            self.sid, text = self._exchange(prompt, previous, timeout, turn, emit, peer)
+            self.sid, text = self._exchange(prompt, previous, timeout, turn, emit, peer, on_activity)
             self.identity = identity
             result = self.sid, text
             if not self.idle_seconds:

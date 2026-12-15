@@ -525,11 +525,15 @@ sensitive. A crash or redirect can prevent a rename from being saved.
 
 ## Tool approvals
 
+Interactive chats stream AGY's replies and short activity lines such as
+`· Web search` and `· File read`. These lines describe backend activity.
+They omit arguments and tool output. Print and JSON clients skip them.
+
 **Plan mode is unavailable.** The relay rejects `--mode`, `--sandbox`,
 `--settings`, `--agent` and permission overrides such as
 `--dangerously-skip-permissions` before launch. The active saved profile
 controls backend permissions. Already allowed operations can run without
-a picker. The default relay forwards text. A headless tool request can be
+a picker. A headless tool request can be
 denied even when AGY returns an empty success response. Check the result.
 
 Use `agy-cli-manager relay run --decisions` for experimental approval and

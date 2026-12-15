@@ -233,7 +233,7 @@ def _validate_choices(choices):
 
 def backend(binary, prompt, previous, *, root=None, turn=None, emit=None, peer=None, failover=False, registration=None,
             choices=None, persistent=None, images=None, continuation_mode=None, check_model=None,
-            task_timeout_seconds=0, on_quiet=None):
+            task_timeout_seconds=0, on_quiet=None, on_activity=None):
     _validate_choices(choices)
     mode = continuation.effective_mode(failover, continuation_mode, decisions=isinstance(persistent, ACPWorker))
     content = prompt
@@ -288,7 +288,7 @@ def backend(binary, prompt, previous, *, root=None, turn=None, emit=None, peer=N
             with control:
                 timer = TurnTimer(task_timeout_seconds, on_quiet=on_quiet)
                 options = dict(turn=turn, emit=emit, peer=peer, registration=registration,
-                               choices=choices, persistent=persistent, timeout=timer)
+                               choices=choices, persistent=persistent, timeout=timer, on_activity=on_activity)
                 try:
                     with group.running(turn) if turn else nullcontext():
                         back, reply = worker_turn(binary, content, previous, env, **options)
@@ -384,7 +384,8 @@ def worker_turn(binary, prompt, previous, env, *, choices=None, persistent=None,
     return back, "Backend conversation compacted." if compact else reply
 
 
-def execute_worker(command, prompt, previous, env, *, timeout=None, turn=None, emit=None, peer=None, registration=None):
+def execute_worker(command, prompt, previous, env, *, timeout=None, turn=None, emit=None, peer=None, registration=None,
+                   on_activity=None):
     cmd = [*command, "--output-format", "stream-json"]
     if previous:
         cmd.extend(["--conversation", previous])
@@ -393,7 +394,8 @@ def execute_worker(command, prompt, previous, env, *, timeout=None, turn=None, e
         try:
             lifetime = registration.worker(proc.pid, turn.request) if registration and turn else nullcontext()
             with lifetime:
-                result = response(events(proc, timeout, peer, stop=getattr(turn, "stop", None)), previous, turn, emit)
+                records = events(proc, timeout, peer, stop=getattr(turn, "stop", None))
+                result = response(records, previous, turn, emit, on_activity=on_activity)
         except BaseException:
             # Tool subprocesses can outlive AGY and retain the pipe after timeout.
             with suppress(ProcessLookupError):
@@ -442,13 +444,29 @@ class Request(socketserver.StreamRequestHandler):
 
     def handle(self):
         streamed = []
+        in_activity = False
         streaming = False
         exited = False
         turn = None
 
-        def emit(text):
+        def delta(text):
             self.wfile.write(json.dumps({"delta": text}).encode() + b"\n")
+
+        def emit(text):
+            nonlocal in_activity
+            delta(("\n" if in_activity else "") + text)
+            in_activity = False
             streamed.append(text)
+
+        def activity(label):
+            # Tool labels are plain frontend text. Exclude them from the
+            # assistant prefix used to deduplicate the final backend answer.
+            nonlocal in_activity
+            gap = ""
+            if streamed and not in_activity:
+                gap = "\n" if streamed[-1].endswith("\n") else "\n\n"
+            delta(f"{gap}· {label}\n")
+            in_activity = True
 
         try:
             line = self.rfile.readline(MAX_REQUEST_BYTES + 1)
@@ -513,6 +531,7 @@ class Request(socketserver.StreamRequestHandler):
                     notices = streaming and getattr(self.server, "show_notices", False)
                     back, reply = worker(prompt, None, turn=turn, images=images, emit=emit if streaming else None,
                                          on_quiet=self._quiet_notice if notices else None,
+                                         on_activity=activity if notices else None,
                                          peer=getattr(self, "connection", None),
                                          registration=getattr(self.server, "registration", None),
                                          choices=router.effective_choices(sid) if router else None)
@@ -534,6 +553,8 @@ class Request(socketserver.StreamRequestHandler):
                         reply = ""
                     else:
                         reply = "\n" + reply
+                if in_activity and reply:
+                    reply = "\n" + reply
                 reply = self._with_notice(reply, turn)
         except (AccountError, TurnBlocked) as exc:
             reply = ("\n" if streamed else "") + str(exc)

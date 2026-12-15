@@ -146,6 +146,16 @@ for line in sys.stdin:
     if request["method"] != "session/prompt":
         send(id=request["id"], result=dict(sessionId=sid))
         continue
+    if phase == "activity":
+        def update(kind, **kwargs):
+            send(method="session/update", params=dict(sessionId=sid, update=dict(sessionUpdate=kind, **kwargs)))
+        update("tool_call", toolCallId="test", name="read_file", title="private", rawInput=dict(path="private"),
+               status="in_progress")
+        update("tool_call_update", toolCallId="test", status="in_progress")
+        update("tool_call_update", toolCallId="test", status="completed", rawOutput="private")
+        update("agent_message_chunk", content=dict(type="text", text="Ready."))
+        send(id=request["id"], result=dict(stopReason="end_turn"))
+        continue
     ask = phase == "question" or (phase == "review" and request["params"]["prompt"][0]["text"] != "Green")
     call = dict(toolCallId="color", name="ask_question", rawInput={ARGS!r}) if ask else dict(toolCallId="test", **{CALL!r})
     send(method="session/update", params=dict(sessionId=sid, update=dict(sessionUpdate="tool_call", **call)))
@@ -164,6 +174,15 @@ for line in sys.stdin:
 """)
         binary.chmod(0o700)
         return binary
+
+    def test_tool_activity_is_separate_from_acp_text_and_permissions(self):
+        worker = ACPWorker(self.root, idle_seconds=0)
+        self.addCleanup(worker.close)
+        frames = []
+        _, result = worker.run([self.fake_acp()], "demo", None, {"HOME": str(self.root), "PHASE": "activity"},
+                               timeout=3, emit=frames.append, on_activity=frames.append)
+        self.assertEqual(frames, ["File read", "Ready."])
+        self.assertEqual(result, "Ready.")
 
     def test_overnight_decisions_do_not_consume_the_active_task_limit(self):
         binary = self.fake_acp()

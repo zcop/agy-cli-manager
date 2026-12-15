@@ -106,6 +106,26 @@ class SessionTests(unittest.TestCase):
 
 
 class StreamingTests(unittest.TestCase):
+    def test_only_public_activity_labels_for_the_current_turn(self):
+        sid = str(uuid4())
+
+        def tool(index, name, state, conversation=sid):
+            step = dict(step_index=index, step_type="tool", state=state, conversation_id=conversation,
+                        tool_name=name, tool_info={"parameters": {"path": "private"}, "output": "private"},
+                        text_delta="private")
+            return dict(event="step_update", step_update=step)
+
+        events = [tool(1, "read_file", "ACTIVE", str(uuid4())), tool(2, "search_web", "ACTIVE"),
+                  tool(2, "search_web", "ACTIVE"), tool(2, "search_web", "DONE"),
+                  tool(3, "search_web", "ACTIVE"), tool(4, "ask_question", "ACTIVE"),
+                  tool(5, "private", "ACTIVE"), tool(5, "private", "ERROR"), tool(5, "private", "ERROR"),
+                  tool(6, "run_command", "DONE"),
+                  dict(event="result", result=dict(status="SUCCESS", conversation_id=sid, response="done"))]
+        labels, text = [], []
+        self.assertEqual(response(events, sid, emit=text.append, on_activity=labels.append), (sid, "done"))
+        self.assertEqual(labels, ["Web search", "Web search", "Backend tool", "Backend tool failed", "Shell command"])
+        self.assertEqual(text, [])
+
     def test_filter_internal_events_and_finish_once(self):
         sid = str(uuid4())
         events = [{"event": "init", "conversation_id": sid}]
