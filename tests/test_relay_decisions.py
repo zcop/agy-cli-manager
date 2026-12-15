@@ -105,6 +105,45 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(future.result(), "reject_once")
         self.assertFalse(list((self.root / "relay/confirm").iterdir()))
 
+    def test_permission_padding_only_reaches_the_independent_review(self):
+        for answer in ("A1:  Allow\u00a0once", " A1:\tAllow once  "):
+            with self.subTest(answer=answer):
+                pending = self.pool.submit(decisions.permission, self.peer, self.root, CALL, monotonic() + 3)
+                self.send(answer)
+                key = json.loads(self.reader.readline())["delta"].split()[-1]
+                self.assertFalse(pending.done())
+                self.assertFalse(decisions.review(self.root, key, lambda _: False))
+                self.assertEqual(pending.result(timeout=2), "cancelled")
+
+    def test_recovery_requires_a_fresh_choice_and_exact_host_confirmation(self):
+        pending = self.pool.submit(decisions.permission, self.peer, self.root, CALL, monotonic() + 4,
+                                   retry_unrecognized=True)
+        first = json.loads(self.reader.readline())
+        decisions._send(self.front, {"picker": first["id"], "answer": "A1: other input"})
+        second = json.loads(self.reader.readline())
+        self.assertNotEqual(first["id"], second["id"])
+        question, = second["picker"]["questions"]
+        self.assertEqual(question["options"], ["Deny", "Review"])
+        self.assertNotIn("other input", question["question"])
+        self.assertFalse(list((self.root / "relay/confirm").iterdir()))
+        decisions._send(self.front, {"picker": second["id"], "answer": "A1: Review"})
+        key = json.loads(self.reader.readline())["delta"].split()[-1]
+        self.assertFalse(pending.done())
+        self.assertTrue(decisions.review(self.root, key, lambda op: json.loads(op)["arguments"] == CALL["rawInput"]))
+        self.assertEqual(pending.result(timeout=2), "allow_once")
+
+    def test_recovery_rejects_answers_from_the_previous_picker(self):
+        pending = self.pool.submit(decisions.permission, self.peer, self.root, CALL, monotonic() + 4,
+                                   retry_unrecognized=True)
+        first = json.loads(self.reader.readline())
+        decisions._send(self.front, {"picker": first["id"], "answer": "A1: Review"})
+        second = json.loads(self.reader.readline())
+        self.assertNotEqual(first["id"], second["id"])
+        decisions._send(self.front, {"picker": first["id"], "answer": "A1: Allow once"})
+        with self.assertRaisesRegex(ValueError, "Unrelated picker"):
+            pending.result(timeout=2)
+        self.assertFalse(list((self.root / "relay/confirm").iterdir()))
+
     def test_switch_aborts_pending_picker_and_confirmation(self):
         for phase in ("picker", "confirmation", "connected"):
             stop, trigger = socket.socketpair()
@@ -181,6 +220,12 @@ for line in sys.stdin:
         options = [dict(kind=k, optionId=k) for k in ("reject_once", "allow_once")]
         send(id=99, method="session/request_permission", params=dict(sessionId=sid, toolCall=call, options=options))
     answer = json.loads(sys.stdin.readline())
+    if phase in ("cancelled", "denied"):
+        expected = (dict(outcome="selected", optionId="reject_once") if phase == "denied"
+                    else dict(outcome="cancelled"))
+        assert answer["result"]["outcome"] == expected
+        send(id=request["id"], result=dict(stopReason="end_turn"))
+        continue
     if phase == "review" and answer["result"]["outcome"] == dict(outcome="selected", optionId="allow_once"):
         send(id=request["id"], result=dict(stopReason="end_turn"))
         continue
@@ -188,6 +233,33 @@ for line in sys.stdin:
 """)
         binary.chmod(0o700)
         return binary
+
+    def test_permission_failures_explain_which_decision_stopped_the_tool(self):
+        binary = self.fake_acp()
+        for answer, phase, reason in (
+                ("A1: Deny", "denied", "denied in chat"),
+                ("A1: User Skipped", "cancelled", "skipped choice"),
+                ("A1: ", "cancelled", "blank choice"),
+                ("A1: private-write-in", "cancelled", "could not read"),
+                ("A1: Allow once\nA2: Deny", "cancelled", "could not read"),
+                ("A1: Allow once", "cancelled", "cancelled during manager review")):
+            with self.subTest(answer=answer):
+                worker = ACPWorker(self.root, idle_seconds=0)
+                self.addCleanup(worker.close)
+                pending = self.pool.submit(worker.run, [binary], "demo", None,
+                                           {"HOME": str(self.root), "PHASE": phase}, peer=self.peer,
+                                           timeout=3, chat=ChatStream(lambda text: None))
+                self.send(answer)
+                if reason == "could not read":
+                    retry = self.send("A1: Allow once")
+                    self.assertEqual(retry["options"], ["Deny", "Review"])
+                if answer == "A1: Allow once":
+                    key = json.loads(self.reader.readline())["delta"].split()[-1]
+                    self.assertFalse(decisions.review(self.root, key, lambda operation: False))
+                _, reply = pending.result(timeout=4)
+                self.assertIn(reason, reply)
+                self.assertNotIn("private-write-in", reply)
+                self.assertFalse(list((self.root / "relay/confirm").iterdir()))
 
     def test_tool_activity_is_separate_from_acp_text_and_permissions(self):
         worker = ACPWorker(self.root, idle_seconds=0)

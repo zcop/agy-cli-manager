@@ -578,6 +578,9 @@ a disconnect, worker failure or an immediate switch invalidates the request.
 An old approval cannot authorize a replacement worker.
 
 - **Deny** rejects once. Skipping a permission cancels it.
+- If the relay cannot read a selection, it asks once more. Choose **Review**
+  to send the same request to the manager or **Deny** to stop. A blank
+  reply or a second unreadable choice cancels the request.
 - **Allow once** in chat requests a second confirmation. Open **Relay →
   Approvals** (`7`) in the dashboard. Match the short ID to the chat, then
   press Enter to review the operation. Scroll to the end and select

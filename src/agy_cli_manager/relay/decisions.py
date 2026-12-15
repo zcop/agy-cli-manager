@@ -1,5 +1,6 @@
 """Single-use frontend questions and independent host confirmation for ACP."""
 import json
+import re
 import select
 import shlex
 import socket
@@ -67,7 +68,7 @@ def _send(channel, message):
     channel.sendall(json.dumps(message).encode() + b"\n")
 
 
-def ask(peer, args, deadline, *, stop=None, proc=None):
+def _pick(peer, args, deadline, *, stop=None, proc=None, permission_prompt=False):
     """Only one question with a fixed set of single-select options is supported."""
     questions = args.get("questions")
     if not isinstance(questions, list) or len(questions) != 1:
@@ -88,27 +89,61 @@ def ask(peer, args, deadline, *, stop=None, proc=None):
     reply = _line(peer, deadline, stop=stop, proc=proc)
     if not isinstance(reply, dict) or reply.get("picker") != key:
         raise ValueError("Unrelated picker response")
+    answer = reply.get("answer")
+    if permission_prompt and isinstance(answer, str):
+        # The two fixed permission labels have no significant padding.
+        # Never rewrite arbitrary question options or join multiple answers.
+        answer = re.sub(r"[ \t\u00a0]+", " ", answer).strip(" ")
     for value in options:
-        if reply.get("answer") == "A1: " + value:
-            return value
-    return None
+        if answer == "A1: " + value:
+            return value, None
+    if answer == "A1: User Skipped":
+        return None, "skipped"
+    if not isinstance(answer, str) or answer in ("", "A1:"):
+        return None, "empty"
+    return None, "unrecognized"
 
 
-def permission(peer, root, call, deadline, progress=None, *, stop=None, proc=None):
-    """Picker text alone never authorizes execution. Only an exact allow-once is supported."""
-    if not isinstance(call.get("name"), str) or not isinstance(call.get("rawInput"), dict):
+def ask(peer, args, deadline, *, stop=None, proc=None):
+    choice, _ = _pick(peer, args, deadline, stop=stop, proc=proc)
+    return choice
+
+
+def permission(peer, root, call, deadline, progress=None, *, stop=None, proc=None,
+               on_cancel=None, retry_unrecognized=False):
+    """Only explicit manager review can grant one-time approval."""
+    def cancel(message):
+        if on_cancel:
+            on_cancel(message)
         return "cancelled"
+
+    if not isinstance(call.get("name"), str) or not isinstance(call.get("rawInput"), dict):
+        return cancel("The relay could not verify this tool request.")
     operation = json.dumps({"tool": call["name"], "arguments": call["rawInput"]}, ensure_ascii=True)
     if len(operation) > 3500:
-        return "cancelled"
+        return cancel("The tool request was too large to review. No approval was requested.")
     directory = root / "relay" / "confirm"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     label = (f"Backend permission request {operation}\n"
              "Allow once also requires confirmation in the manager dashboard or another terminal.")
-    choice = ask(peer, {"questions": [{"question": label, "options": ["Deny", "Allow once"]}]},
-                 deadline, stop=stop, proc=proc)
-    if choice != "Allow once":
-        return "reject_once" if choice == "Deny" else "cancelled"
+    args = {"questions": [{"question": label, "options": ["Deny", "Allow once"]}]}
+    choice, reason = _pick(peer, args, deadline, stop=stop, proc=proc, permission_prompt=True)
+    if reason == "unrecognized" and retry_unrecognized:
+        # A single fresh picker can recover an unreadable selection. The
+        # original tool stays paused. No decision or approval is replayed.
+        check_active(peer, stop, proc)
+        retry = (f"The relay could not read your choice for {operation}.\n"
+                 "Choose Review to request one-time approval in the manager.")
+        args = {"questions": [{"question": retry, "options": ["Deny", "Review"]}]}
+        choice, reason = _pick(peer, args, deadline, stop=stop, proc=proc, permission_prompt=True)
+    if choice == "Deny":
+        return "reject_once"
+    if reason == "skipped":
+        return cancel("AGY reported a skipped choice. No approval was requested.")
+    if reason == "empty":
+        return cancel("AGY returned a blank choice. No approval was requested.")
+    if choice not in ("Allow once", "Review"):
+        return cancel("The relay could not read the picker answer. No approval was requested.")
     # Only expose the one-use socket after the chat has requested approval.
     key = str(uuid4())
     with socket.socket(socket.AF_UNIX) as listener, _address(directory, key) as address:
@@ -125,7 +160,7 @@ def permission(peer, root, call, deadline, progress=None, *, stop=None, proc=Non
                                    f"or run this command in another terminal.\n{command}\n"})
             ready = _wait([listener, peer], deadline, stop, proc)
             if peer in ready or listener not in ready:
-                return "cancelled"
+                return cancel("The approval request closed before confirmation.")
             client, _ = listener.accept()
             with client:
                 # Listing approvals never connects. The first reviewer owns
@@ -136,7 +171,7 @@ def permission(peer, root, call, deadline, progress=None, *, stop=None, proc=Non
                 check_active(peer, stop, proc)
                 _send(client, {"id": key, "operation": operation})
                 if _line(client, deadline, peer, stop=stop, proc=proc) != {"allow": key}:
-                    return "cancelled"
+                    return cancel("Approval cancelled during manager review.")
                 return "allow_once"
         finally:
             (directory / key).unlink(missing_ok=True)

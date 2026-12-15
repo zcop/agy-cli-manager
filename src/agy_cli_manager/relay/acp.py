@@ -33,8 +33,13 @@ class ACPWorker(PersistentWorker):
         questions = []
         seen = set()
         calls = {}
-        denied = False
+        denial = None
         message = None
+        interactive = bool(chat or on_activity or on_update)
+
+        def cancelled(reason):
+            nonlocal denial
+            denial = reason if interactive else "Permission denied or cancelled."
 
         def display_update(update, *, live):
             nonlocal message
@@ -65,7 +70,6 @@ class ACPWorker(PersistentWorker):
             on_update(kind, fields)
 
         def rpc(method, **params):
-            nonlocal denied
             self.sequence += 1
             request = dict(jsonrpc="2.0", id=self.sequence, method=method, params=params)
             data = json.dumps(request).encode() + b"\n"
@@ -101,9 +105,13 @@ class ACPWorker(PersistentWorker):
                         # human decisions. Neither consumes the task time limit.
                         with timer.pause():
                             decision = decisions.permission(peer, self.root, call, None, self._progress,
-                                                            stop=stop, proc=self.proc)
+                                                            stop=stop, proc=self.proc, on_cancel=cancelled,
+                                                            retry_unrecognized=interactive)
                         self._progress("tool" if decision == "allow_once" else "generating")
-                    denied |= decision != "allow_once"
+                        if decision == "reject_once":
+                            cancelled("Permission denied in chat.")
+                    else:
+                        cancelled("AGY did not offer a supported one-time permission choice.")
                     outcome = {"outcome": "cancelled"}
                     if decision in ("allow_once", "reject_once") and decision in options:
                         outcome = {"outcome": "selected", "optionId": options[decision]}
@@ -187,7 +195,7 @@ class ACPWorker(PersistentWorker):
             if result.get("stopReason") != "end_turn":
                 raise WorkerFailure("unknown")
             if not questions:
-                return sid, "".join(text) or ("Permission denied or cancelled." if denied else "Turn complete.")
+                return sid, "".join(text) or denial or "Turn complete."
             if len(questions) != 1 or peer is None:
                 raise QuestionPaused("Unsupported ACP question")
             try:
