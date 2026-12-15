@@ -1,4 +1,4 @@
-"""Experimental prompt adapter for agy's Gemini API-key provider."""
+"""Translate AGY's local Gemini-format generation requests."""
 import base64
 import re
 from uuid import UUID
@@ -121,4 +121,25 @@ def observed_effort(path, body):
     budget = thinking.get("thinkingBudget") if isinstance(thinking, dict) else None
     if type(budget) is int:
         return {1024: "low", -1: "high"}.get(budget)
+    return None
+
+
+def observed_model(path, body, model_ids):
+    """Recover the advertised ID from a gateway request, including split effort."""
+    match = re.fullmatch(r"/v1beta/models/([A-Za-z0-9][A-Za-z0-9._-]{0,127}):streamGenerateContent",
+                         path.partition("?")[0])
+    if not match:
+        return None
+    model = match[1]
+    # Claude and Orchestrator keep the complete ID. Gemini 4 encodes the
+    # variant in thinkingLevel instead of the URL.
+    if model in model_ids:
+        return model
+    config = body.get("generationConfig")
+    thinking = config.get("thinkingConfig") if isinstance(config, dict) else None
+    level = thinking.get("thinkingLevel") if isinstance(thinking, dict) else None
+    if isinstance(level, str) and len(level) <= 16:
+        candidate = f"{model}-{level.lower()}"
+        if candidate in model_ids:
+            return candidate
     return None

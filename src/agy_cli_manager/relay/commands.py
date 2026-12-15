@@ -1,6 +1,7 @@
 """Commands visible at the relay boundary. State lives for one frontend launch."""
 from collections.abc import Callable
 from dataclasses import dataclass, field
+import hashlib
 import re
 from uuid import uuid4
 
@@ -19,6 +20,7 @@ HELP = """Relay commands
 /relay resume [ID] — list workspace chats or select a backend chat
 /relay compact — summarize the current backend conversation
 /relay current — show the backend chat and cancel a failed selection
+/model — choose a model and effort in the interactive picker
 /relay model [ID|default] — inspect or override the backend model
 /relay effort [LEVEL|default] — inspect or override backend reasoning effort
 Backend chat changes leave the frontend transcript on screen."""
@@ -37,6 +39,8 @@ GUIDANCE = {
 }
 NAMES = set(GUIDANCE) | {"help", "usage", "clear", "new", "resume", "compact", "model", "effort"}
 EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
+BACKEND_DEFAULT = "relay-default"
+MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 # These frontend options cannot constrain the host worker. Session settings
 # and an agent definition can themselves contain permission overrides.
 UNSUPPORTED_OVERRIDES = {
@@ -57,8 +61,21 @@ def parse_command(prompt):
     return None
 
 
-def frontend_args(args):
+def gateway_id(model):
+    # AGY 1.5.31 can replace Orchestrator with Neon before the HTTP
+    # request. Keep orchestration in the backend using a local alias.
+    if model.startswith("gemini-pro-orchestrator"):
+        return "relay-" + hashlib.sha256(model.encode()).hexdigest()[:16]
+    return model
+
+
+def frontend_args(args, *, model_ids=()):
     """Have AGY forward recognized print commands instead of rejecting them locally."""
+    if model_ids:
+        args = list(args)
+        for name, value, index in _options(args):
+            if name == "model" and value in model_ids:
+                args[index] = args[index].removesuffix(value) + gateway_id(value)
     if "--disable-slash-commands" in args:
         return args
     for i, arg in enumerate(args):
@@ -128,6 +145,8 @@ class Commands:
     set_stopped: Callable[[bool], None] | None = None
     stopped: bool = False
     warned: tuple | None = None
+    model_ids: tuple[str, ...] = ()
+    native_model: str | None = None
 
     def switch_notice(self, message):
         """Show one local warning per frontend while the same condition holds."""
@@ -148,7 +167,18 @@ class Commands:
         return (_quota_notice(readings, policy) + " "
                 "Use /relay switch when ready or /relay usage for details.")
 
-    def observe(self, sid, effort):
+    def observe(self, sid, selection):
+        if self.model_ids:
+            model = None
+            if isinstance(selection, dict) and set(selection) == {"model"}:
+                model = next((m for m in self.model_ids if gateway_id(m) == selection["model"]), None)
+            if model is None:
+                raise TurnBlocked("Choose a listed model with /model. Your message stayed local.")
+            self.native_model = model
+            return
+        effort = selection
+        if effort not in (None, "low", "high"):
+            raise TurnBlocked("Invalid frontend effort. Your message stayed local.")
         # A fresh frontend defaults to low, even for a backend with custom
         # settings. Only override it after an observed change or a high request.
         if effort is None:
@@ -156,7 +186,24 @@ class Commands:
         elif effort == "high" or sid in self.observed:
             self.observed[sid] = effort
 
+    def _selected_model(self, overrides):
+        model = overrides.get("model", self.native_model)
+        if model == BACKEND_DEFAULT:
+            return None
+        if model not in self.model_ids:
+            raise TurnBlocked("Unknown model. Use /model to see the available models.")
+        if level := overrides.get("effort"):
+            base, _, variant = model.rpartition("-")
+            candidate = f"{base if variant in EFFORTS else model}-{level}"
+            if candidate not in self.model_ids:
+                raise TurnBlocked("This model does not offer that effort. Use /relay effort default and /model.")
+            return candidate
+        return model
+
     def effective_choices(self, sid):
+        if self.model_ids:
+            model = self._selected_model(self.choices)
+            return {"model": model} if model else {}
         if self.choices or sid not in self.observed:
             return self.choices.copy()
         return {"effort": self.observed[sid]}
@@ -249,17 +296,29 @@ class Commands:
             self.routes[sid] = (chat.front, True)
             return f"Next prompt resumes backend chat {chat.back}. The current display is unchanged."
         if name in ("model", "effort") and len(args) <= 1:
+            updated = self.choices.copy()
             if args:
                 value = args[0]
                 if value == "default":
-                    self.choices.pop(name, None)
-                elif name == "model" and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", value):
-                    self.choices[name] = value
+                    updated.pop(name, None)
+                elif name == "model" and MODEL_ID.fullmatch(value):
+                    updated[name] = value
                 elif name == "effort" and value in EFFORTS:
-                    self.choices[name] = value
+                    updated[name] = value
                 else:
                     return "Expected a model ID." if name == "model" else "Allowed effort levels include " + ", ".join(EFFORTS)
-            value = self.effective_choices(sid).get(name, "default")
+                if self.model_ids and value != "default":
+                    if self.model_ids == (BACKEND_DEFAULT,):
+                        return "The model list is unavailable. Reopen AGY to retry."
+                    if name == "model" and value not in self.model_ids:
+                        return "Unknown model. Use /model to see the available models."
+                    self._selected_model(updated)
+                self.choices = updated
+            effective = self.effective_choices(sid)
+            value = effective.get(name, "default")
+            if self.model_ids and name == "effort":
+                suffix = effective.get("model", "").rpartition("-")[2]
+                value = suffix if suffix in EFFORTS else "default"
             return f"Backend {name} for this frontend session is {value}."
         return "Unsupported relay command or arguments. Use /relay help."
 
@@ -270,10 +329,10 @@ class Commands:
         return front, resumed or front in opened
 
 
-def launch_options(args):
+def _options(args):
     """Read AGY flags, skipping literal values even when they look like flags."""
-    it = iter(args)
-    for arg in it:
+    it = enumerate(args)
+    for index, arg in it:
         if arg == "--":
             break
         if not arg.startswith("-"):
@@ -284,7 +343,12 @@ def launch_options(args):
         if not sep and name in ("p", "print", "prompt", "i", "prompt-interactive", "log-file", "project",
                                 "add-dir", "json-schema", "input-format", "output-format", "print-timeout",
                                 "conversation", "resume", "r", "model", "effort"):
-            value = next(it, "")
+            index, value = next(it, (index, ""))
+        yield name, value, index
+
+
+def launch_options(args):
+    for name, value, _ in _options(args):
         yield name, value
 
 
@@ -296,7 +360,7 @@ def launch_choices(args):
             raise ValueError(
                 f"Relay cannot apply --{name} to backend AGY. The active saved profile controls "
                 "tool permissions. Remove the option or use native AGY directly.")
-        if name == "model" and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", value):
+        if name == "model" and MODEL_ID.fullmatch(value):
             choices["model"] = value
         elif name == "effort" and value in EFFORTS:
             choices["effort"] = value

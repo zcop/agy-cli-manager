@@ -17,10 +17,11 @@ from time import monotonic
 from uuid import UUID, uuid4
 from dataclasses import dataclass
 
+from agy_cli_manager import model_catalog
 from agy_cli_manager.account_readiness import AccountBlock, active_account, cached_quota_block
 from agy_cli_manager.manager import (
     account_dir, build_paths, default_root, load_state, manager_lock, get_features, SWITCH_RECOVERY_MESSAGE,
-    resolve_agy_binary, require_feature, _model_quota_family, _quota_policy,
+    get_live_dir, resolve_agy_binary, require_feature, _model_quota_family, _quota_policy,
 )
 from agy_cli_manager.profile_history import MIGRATION, RESUME, history_home
 from .isolation import sandbox_command
@@ -130,6 +131,55 @@ def active_profile(paths, *, for_turn=False, for_history=False, check_quota=True
     return home, account.proxy
 
 
+def _preferred_model(models, *folders):
+    """Read only an advertised preference. Never mount the host's settings."""
+    for folder in folders:
+        if folder is None:
+            continue
+        path = folder / "antigravity-cli/settings.json"
+        try:
+            if not path.is_file() or path.stat().st_size > 1_000_000:
+                continue
+            preference = json.loads(path.read_bytes()).get("model")
+        except (OSError, ValueError, AttributeError, RecursionError):
+            continue
+        for model, label in models.items():
+            if preference in (model, label):
+                return model
+    return next(iter(models))
+
+
+def _frontend_models(paths, binary, args, interactive):
+    """Return the launch snapshot. Print and structured clients retain their wire format."""
+    if args != ["models"] and (
+            not interactive or not sys.stdin.isatty()
+            or args in (["--help"], ["-h"], ["help"], ["--version"], ["version"])):
+        return None
+    try:
+        with coordination.admission(paths):
+            home, proxy = active_profile(paths)
+        models = model_catalog.get_catalog(paths, home, binary, worker_environment(home, proxy))
+        with coordination.admission(paths):
+            if active_profile(paths)[0] != home:
+                raise ValueError("Profile changed during model discovery")
+            live = get_live_dir(load_state(paths))
+        return home.name, models, _preferred_model(models, home / ".gemini", live)
+    except (ValueError, OSError) as exc:
+        if args == ["models"]:
+            raise ValueError("Could not list models. Check the active account and try again.") from exc
+        print("Relay could not load the active account's model list. Using the backend default. "
+              "Reopen AGY to retry.", file=sys.stderr)
+        return None, {commands.BACKEND_DEFAULT: "Backend default"}, commands.BACKEND_DEFAULT
+
+
+def _mount_models(cmd, directory, models, default):
+    config = {"models": {"defaultModelId": commands.gateway_id(default), "list": [
+        {"modelId": commands.gateway_id(key), "displayName": label} for key, label in models.items()]}}
+    path = directory / "admin_settings.json"
+    path.write_text(json.dumps(config))
+    cmd.extend(["--dir", "/etc/antigravity", "--ro-bind", str(path), "/etc/antigravity/admin_settings.json"])
+
+
 @dataclass
 class ManagedWorker:
     binary: Path
@@ -139,8 +189,27 @@ class ManagedWorker:
     persistent: PersistentWorker | None = None
     decisions: bool = False
     continuation_mode: str | None = None
+    catalog_account: str | None = None
+    model_ids: tuple[str, ...] = ()
+
+    def check_model(self, paths, home, proxy, model):
+        # An open frontend keeps its launch menu across a profile switch.
+        # Verify the replacement once, before attaching a prompt or continuing.
+        if self.catalog_account != home.name:
+            try:
+                models = model_catalog.get_catalog(paths, home, self.binary, worker_environment(home, proxy))
+            except (ValueError, OSError) as exc:
+                raise AccountError("Could not check models after switching accounts. "
+                                   "No prompt was sent to the new account. Reopen AGY to retry.") from exc
+            self.catalog_account = home.name
+            self.model_ids = tuple(models)
+        if model not in self.model_ids:
+            raise AccountError("The active account does not offer this model. No prompt was sent to it. "
+                               "Reopen AGY to refresh /model.")
 
     def __call__(self, prompt, previous, **options):
+        if self.catalog_account:
+            options["check_model"] = self.check_model
         return backend(self.binary, prompt, previous, root=self.root, failover=self.failover,
                        persistent=self.persistent, continuation_mode=self.continuation_mode, **options)
 
@@ -152,7 +221,7 @@ def _validate_choices(choices):
 
 
 def backend(binary, prompt, previous, *, root=None, turn=None, emit=None, peer=None, failover=False, registration=None,
-            choices=None, persistent=None, images=None, continuation_mode=None):
+            choices=None, persistent=None, images=None, continuation_mode=None, check_model=None):
     _validate_choices(choices)
     mode = continuation.effective_mode(failover, continuation_mode, decisions=isinstance(persistent, ACPWorker))
     content = prompt
@@ -179,6 +248,8 @@ def backend(binary, prompt, previous, *, root=None, turn=None, emit=None, peer=N
         # AGY can report 0% while requests still succeed. graceful.admit already
         # applied the threshold rule. Only a failed turn can escalate it.
         home, proxy = active_profile(paths, for_turn=True, check_quota=False, family=family)
+        if model and check_model:
+            check_model(paths, home, proxy, model)
         if previous:
             source = (home / CONVERSATIONS).resolve() / f"{UUID(previous)}.db"
             if not source.is_file() or source.resolve() != source:
@@ -240,6 +311,8 @@ def backend(binary, prompt, previous, *, root=None, turn=None, emit=None, peer=N
                     # The switch may have been triggered by a different model
                     # family. Keep the stricter check for automatic continuation.
                     replacement, proxy = active_profile(paths, for_turn=True, family=family)
+                    if model and check_model:
+                        check_model(paths, replacement, proxy, model)
                     if not checkpoint.saved(replacement, prompt):
                         raise AccountError(message + " Could not verify saved progress. Review history.") from exc
                     if peer is not None and select.select([peer], [], [], 0)[0]:
@@ -371,9 +444,7 @@ class Request(socketserver.StreamRequestHandler):
                 return
             if not isinstance(message, list) or len(message) not in (2, 3, 4, 5):
                 raise ValueError("Invalid relay request")
-            effort = message[3] if len(message) >= 4 else None
-            if effort not in (None, "low", "high"):
-                raise ValueError("Invalid frontend effort")
+            selection = message[3] if len(message) >= 4 else None
             streaming = len(message) >= 3
             request = str(UUID(message[2])) if streaming else str(uuid4())
             sid, prompt = message[:2]
@@ -396,7 +467,7 @@ class Request(socketserver.StreamRequestHandler):
                     self.server.restarted = False
                 self._idle_notice()
             if router:
-                router.observe(sid, effort)
+                router.observe(sid, selection)
                 try:
                     local = router.handle(sid, prompt, request, aliases=self.server.aliases, opened=opened)
                 finally:
@@ -525,7 +596,8 @@ def _request_server(path, root, worker, aliases, choices, show_notices, initial_
             registration.publish()
 
         relay.commands = commands.Commands(paths, lambda prefix: workspace_chats(paths, prefix),
-                                            choices=choices, set_stopped=set_stopped)
+                                            choices=choices, set_stopped=set_stopped,
+                                            model_ids=tuple(worker.model_ids) if isinstance(worker, ManagedWorker) else ())
         relay.opened = set()
         if listener_fd is not None:
             relay.snapshot = Path(path).with_name("routes.json")
@@ -578,7 +650,8 @@ def _relay_process(root, worker, **config):
     # backend workers. A replacement receives the listener, never active IPC.
     config.update(root=str(root), binary=str(worker.binary), options=dict(
         failover=worker.failover, idle_seconds=worker.idle_seconds, decisions=worker.decisions,
-        continuation_mode=worker.continuation_mode))
+        continuation_mode=worker.continuation_mode, catalog_account=worker.catalog_account,
+        model_ids=worker.model_ids))
     command = [sys.executable, "-I", "-S", "-B", "-c",
                "import sys; sys.path.insert(0, sys.argv[1]); "
                "from agy_cli_manager.relay.server import _serve_child; _serve_child()",
@@ -650,7 +723,11 @@ def _offline_request(listener, hosts):
             reply = ("Relay is not running. This message stayed local. "
                      "Use /relay restart, then send a new prompt.")
             if (isinstance(message, list) and len(message) in (3, 4)
-                    and message[1] == "/relay restart" and (len(message) == 3 or message[3] in (None, "low", "high"))
+                    and message[1] == "/relay restart"
+                    and (len(message) == 3 or message[3] in (None, "low", "high")
+                         or (isinstance(message[3], dict) and set(message[3]) == {"model"}
+                             and isinstance(message[3]["model"], str)
+                             and commands.MODEL_ID.fullmatch(message[3]["model"])))
                     and all(isinstance(key, str) and str(UUID(key)) == key for key in (message[0], message[2]))):
                 active = next(hosts)
                 if active is listener:
@@ -696,6 +773,22 @@ def run(binary, root, args, worker, *, keep_titles=False):
         raise ValueError("Cannot find the original agy binary.")
     if not sys.platform.startswith("linux") or not Path("/usr/bin/bwrap").is_file():
         raise ValueError("Relay mode requires Linux and /usr/bin/bwrap.")
+    # Preserve exact replies for print mode and structured integrations.
+    show_notices = not any(name in ("p", "print", "prompt", "input-format", "output-format")
+                           for name, _ in commands.launch_options(args))
+    paths = build_paths(root)
+    snapshot = (_frontend_models(paths, Path(binary), args, show_notices)
+                if isinstance(worker, ManagedWorker) else None)
+    if snapshot:
+        worker.catalog_account, models, default = snapshot
+        if args == ["models"]:
+            for model, label in models.items():
+                print(f"{model}\t{label}")
+            return 0
+        worker.model_ids = tuple(models)
+        # AGY applies launch flags to the picker. Pinning them again here
+        # would silently ignore the user's next native /model selection.
+        choices = {}
     state = workspace_dir(root)
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp, guard_frontend(tmp):
@@ -706,7 +799,6 @@ def run(binary, root, args, worker, *, keep_titles=False):
         aliases = {}
         selection = history_selection(args)
         if selection != "fresh" and args not in (["--help"], ["-h"], ["help"]):
-            paths = build_paths(root)
             try:
                 with coordination.admission(paths):
                     home, _ = active_profile(paths, for_history=True)
@@ -731,14 +823,13 @@ def run(binary, root, args, worker, *, keep_titles=False):
                 initial_titles = titles.prepare((profile / CONVERSATIONS).parent, database, aliases)
             except (OSError, sqlite3.Error) as exc:
                 raise ValueError("Could not prepare workspace titles. Retry without --titles.") from exc
-        # Preserve exact replies for print mode and structured integrations.
-        show_notices = not any(name in ("p", "print", "prompt", "input-format", "output-format")
-                               for name, _ in commands.launch_options(args))
         with closing(_relay_hosts(root, worker, path=path, aliases=aliases, choices=choices,
                                   show_notices=show_notices, initial_titles=initial_titles)) as hosts:
-            args = commands.frontend_args(args)
+            args = commands.frontend_args(args, model_ids=worker.model_ids if snapshot else ())
             cmd = sandbox_command(binary, ("frontend.py", "translator.py", "isolation.py",
                                            "frontend_log.py", "picker.py", "titles.py"))
+            if snapshot:
+                _mount_models(cmd, Path(tmp), models, default)
             if show_notices:
                 cmd.extend(["--setenv", "RELAY_INTERACTIVE", "1"])
             if keep_titles:

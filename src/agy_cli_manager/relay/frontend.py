@@ -19,13 +19,13 @@ if __package__:
     from .picker import Picker
     from .frontend_log import frontend_logs
     from .isolation import verify_offline
-    from .translator import conversation_id, encode_reply, extract_prompt, observed_effort
+    from .translator import conversation_id, encode_reply, extract_prompt, observed_effort, observed_model
 else:  # Direct script execution inside the frontend sandbox.
     from titles import collect
     from picker import Picker
     from frontend_log import frontend_logs
     from isolation import verify_offline
-    from translator import conversation_id, encode_reply, extract_prompt, observed_effort
+    from translator import conversation_id, encode_reply, extract_prompt, observed_effort, observed_model
 
 
 class Frontend(BaseHTTPRequestHandler):
@@ -78,7 +78,10 @@ class Frontend(BaseHTTPRequestHandler):
         return expired + " Check agy-cli-manager relay sessions."
 
     def do_POST(self):
-        if self.headers.get("X-Goog-Api-Key") != self.server.key:
+        models = getattr(self.server, "model_ids", None)
+        header, expected = (("Authorization", "Bearer " + self.server.key) if models
+                            else ("X-Goog-Api-Key", self.server.key))
+        if not hmac.compare_digest(self.headers.get(header, "").encode(), expected.encode()):
             self.send_error(403)
             return
         if not self.path.partition("?")[0].endswith(":streamGenerateContent"):
@@ -141,9 +144,17 @@ class Frontend(BaseHTTPRequestHandler):
                 message = {"picker": picker.call["id"], "answer": answer}
             else:
                 sid, prompt, images = extract_prompt(body)
-                effort = observed_effort(self.path, body)
+                if models:
+                    model = observed_model(self.path, body, models)
+                    if not model:
+                        self.local_reply("Unknown model or effort. Choose a listed model with /model. "
+                                         "Your message stayed local.")
+                        return
+                    selection = {"model": model}
+                else:
+                    selection = observed_effort(self.path, body)
                 request = str(UUID(bytes=hmac.digest(self.server.key.encode(), raw, "sha256")[:16]))
-                message = [sid, prompt, request, effort]
+                message = [sid, prompt, request, selection]
                 if images:
                     message.append(images)
                 channel = socket.socket(socket.AF_UNIX)
@@ -227,15 +238,22 @@ def main():
     if not os.statvfs(folder / "conversations").f_flag & os.ST_RDONLY:
         raise RuntimeError("Frontend conversation history must be read-only")
     settings = folder / "settings.json"
+    admin = Path("/etc/antigravity/admin_settings.json")
+    models = (frozenset(item["modelId"] for item in json.loads(admin.read_text())["models"]["list"])
+              if admin.is_file() else None)
     if not settings.exists():
-        settings.write_text('{"modelProvider":"gemini"}')
+        settings.write_text('{}' if models else '{"modelProvider":"gemini"}')
     with HTTPServer(("127.0.0.1", 0), Frontend) as server:
         server.key = secrets.token_hex(32)
+        server.model_ids = models
         server.interactive = os.getenv("RELAY_INTERACTIVE") == "1"
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        env = dict(os.environ, GEMINI_API_KEY=server.key,
-                   GOOGLE_GEMINI_BASE_URL=f"http://127.0.0.1:{server.server_port}",
-                   DBUS_SESSION_BUS_ADDRESS="disabled:")
+        url = f"http://127.0.0.1:{server.server_port}"
+        env = dict(os.environ, DBUS_SESSION_BUS_ADDRESS="disabled:")
+        if models:
+            env.update(AGY_LLM_GATEWAY_API_KEY=server.key, AGY_LLM_GATEWAY_URL=url)
+        else:
+            env.update(GEMINI_API_KEY=server.key, GOOGLE_GEMINI_BASE_URL=url)
         with frontend_logs(sys.argv[1:]) as (args, _):
             code = subprocess.call(["/app/agy", *args], env=env)
         if code == 0 and os.getenv("RELAY_TITLES") == "1":

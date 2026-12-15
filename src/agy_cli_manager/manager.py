@@ -1223,29 +1223,40 @@ def _run_agy_models_command(
     agy_binary: str | None = None,
     timeout_seconds: int = 30,
 ) -> list[dict]:
+    from .model_catalog import parse_catalog
+
     resolved_binary = resolve_agy_binary(agy_binary)
     env = os.environ.copy()
     env["HOME"] = str(runtime_home)
     env["PATH"] = env.get("PATH", "/bin:/usr/bin:/usr/local/bin")
     if sys.platform.startswith("linux"):
         env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/tmp/agy-cli-manager-isolated-no-keyring"
-    proc = subprocess.run(
-        [resolved_binary, "models"],
-        cwd=runtime_home,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=max(10, timeout_seconds),
-        check=False,
-    )
-    output = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()
+    try:
+        proc = subprocess.run(
+            [resolved_binary, "models"],
+            cwd=runtime_home,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=max(10, timeout_seconds),
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise ValueError("agy models timed out.") from None
     if proc.returncode != 0:
-        tail = "\n".join(output.splitlines()[-8:]) if output else "no output"
-        raise ValueError(f"agy models failed with exit code {proc.returncode}: {tail}")
+        raise ValueError(f"agy models failed with exit code {proc.returncode}.")
+    # AGY 1.5.31 supplies a model ID and display name. Older versions
+    # output labels only. Never guess an ID from the human-readable label.
+    rows = (parse_catalog(proc.stdout).items() if "\t" in proc.stdout else
+            ((None, line) for line in proc.stdout.splitlines()))
     models: list[dict] = []
-    for line in output.splitlines():
+    for model_id, line in rows:
         parsed = _parse_model_label(line)
         if parsed:
+            if model_id is not None:
+                parsed["id"] = model_id
             models.append(parsed)
     if not models:
         raise ValueError("agy models returned no usable model entries.")

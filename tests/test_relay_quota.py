@@ -198,6 +198,26 @@ else:
         self.assertTrue(row["pending_request"])
         self.assertEqual(row["account"], "a")
 
+    def test_no_automatic_continue_if_replacement_lacks_the_selected_model(self):
+        front, sid = self.mapped_chat()
+        model = "gemini-4-neon-high"
+        managed = server.ManagedWorker(self.bin, self.paths.root, catalog_account="a", model_ids=(model,))
+
+        def worker(binary, prompt, previous, env, *, turn, **kwargs):
+            self.assertEqual((Path(env["HOME"]).name, previous, prompt), ("a", sid, "task"))
+            return response(self.quota_events(sid, turn), sid, turn)
+
+        with (patch.object(server, "worker_turn", side_effect=worker) as run,
+              patch.object(server.model_catalog, "get_catalog", return_value={"gemini-test": "Other"}) as check,
+              self.assertRaisesRegex(server.AccountError, "does not offer")):
+            self.send(front, choices={"model": model}, check_model=managed.check_model)
+        run.assert_called_once()
+        self.assertEqual(check.call_args.args[1].name, "b")
+        self.assertEqual(manager.load_state(self.paths)["active"], "b")
+        row, = list_sessions(self.database)
+        self.assertTrue(row["pending_request"])
+        self.assertEqual(row["account"], "a")
+
     def test_simultaneous_limits_and_new_turn_during_switch(self):
         first, second, queued = [self.mapped_chat() for _ in range(3)]
         both = threading.Barrier(2, timeout=4)

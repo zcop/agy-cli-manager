@@ -190,6 +190,10 @@ On Linux, set this up once to open relay chats by typing `agy`.
 Detaching leaves the current shell unchanged. Standalone AGY can send
 `/relay help` to the model as a prompt.
 
+In a relay chat, use `/model` to choose a model for the active account.
+Use `/relay model` to check the backend selection. Reopen AGY after an
+account switch to [refresh the list](docs/RELAY.md#choose-a-model).
+
 After reboot, start the dashboard or [background monitor](#keep-monitoring-in-the-background)
 again. A user service can do this at login. If the manager stops, `agy`
 reports an error. Restart the manager and retry. Open chats stay connected.

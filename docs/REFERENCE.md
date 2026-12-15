@@ -186,7 +186,7 @@ the directly launched AGY process, then run `ack-restart --json`.
 | `quota-pools [NAME] --json` | Reads cached pools. Add `--refresh` to query AGY. |
 | `refresh-usage [NAME] --json` | Runs a live refresh for the named or active account. Returns `usage_families` and nullable plan and credit details. |
 | `refresh-due --json` | Refreshes at most one due account, preferring the active account. If `refreshed` is false, inspect `reason` for `no_due_account` or `auto_refresh_disabled`. |
-| `models [NAME] --json` | Runs AGY and returns a `models` array for the named or active account. |
+| `models [NAME] --json` | Returns a `models` array for the named or active account. Each entry includes the display `name` and, when AGY supplies it, the model `id`. |
 
 Use `update-meta` when your application already has an observation to save.
 For example, this stores a known short-window reading of 42% remaining.

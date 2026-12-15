@@ -3736,7 +3736,7 @@ def main() -> int:
             else:
                 print(f"account: {payload['account']}")
                 for model in payload["models"]:
-                    print(model["name"])
+                    print(f"{model['id']}\t{model['name']}" if model.get("id") else model["name"])
             return 0
         if args.command == "add":
             add_account(paths, args.name, args.source_dir)

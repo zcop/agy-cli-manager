@@ -215,7 +215,7 @@ A pool is low when any fresh limit with a future reset reaches the threshold.
 Availability requires every reported limit to be fresh, unexpired and above
 the threshold. Missing or stale data cannot prove either condition. With ALL,
 AGY can reject a prompt for one model while another pool remains usable.
-Check `/relay usage` or change models with `/relay model ID`.
+Check `/relay usage` or [change models](#choose-a-model) with `/model`.
 
 Without a configured pool policy, the relay uses its family rule. The default
 is either Gemini window at 10% or less. Disabling quota switching suppresses
@@ -401,6 +401,29 @@ never replays the original prompt or makes a second automatic attempt.
 
 Failed or unavailable switches [pause new work](#recovery).
 
+## Choose a model
+
+In an interactive relay chat, open `/model` to choose a model and effort.
+Enter `/relay model` to check which ID the backend will use. This check
+stays local. With Bash routing enabled, `agy models` lists the available
+IDs in your terminal.
+
+The manager runs `agy models` under the active saved profile. This can
+contact Google. It caches the list for up to 15 minutes per account.
+The isolated frontend receives the model IDs and display names. It starts
+with the saved profile's preference, then the live AGY preference, then
+the first available model. If discovery fails, only **Backend default**
+appears. Reopen AGY to retry.
+
+After a switch, the menu keeps its original list. The relay checks the
+new account before sending your next prompt or an automatic `continue`.
+If the model is missing, that prompt stays local. Use `/quit` and reopen
+AGY for the new list. Resume your chat with `/resume`.
+
+Manual overrides take priority over the picker. Use `/relay model default`
+and `/relay effort default` to follow the picker again. Print and stream-JSON
+clients keep their existing launch flags.
+
 ## Chat commands
 
 Use the `/relay` prefix to address the relay. Native AGY may handle other
@@ -409,6 +432,7 @@ the backend.
 
 | In chat | Effect |
 |---|---|
+| `/model` | Choose a [model and effort](#choose-a-model) for the next prompt. |
 | `/relay usage` | Show cached quota, the selected pool policy and the time of the last check. |
 | `/relay switch` | Request a graceful account switch or retry a paused switch. |
 | `/relay switch status` | Show the switch state, pause reason and whether the selected pools match. |

@@ -38,18 +38,37 @@ class FrontendPickerTests(unittest.TestCase):
                                "name": "ask_question", "id": self.picker.call["id"],
                                "response": {"output": "A1: Allow once"}}}]}]}
 
-    def post(self, body):
+    def post(self, body, *, header="X-Goog-Api-Key: synthetic", model="/model"):
         data = json.dumps(body).encode()
         client, handler = socket.socketpair()
         client.settimeout(2)
         with client, handler:
-            client.sendall(b"POST /model:streamGenerateContent HTTP/1.0\r\nX-Goog-Api-Key: synthetic\r\n"
+            client.sendall(f"POST {model}:streamGenerateContent HTTP/1.0\r\n{header}\r\n".encode()
                            + f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
             Frontend(handler, ("local", 0), self.server)
             handler.shutdown(socket.SHUT_WR)
             with HTTPResponse(client) as response:
                 response.begin()
                 return response.status, response.read().decode()
+
+    def test_gateway_requires_its_local_key_and_stops_unknown_variants_before_ipc(self):
+        self.server.model_ids = ("gemini-4-neon-high",)
+        self.server.pending_picker = None
+        self.answer["contents"] = [{"role": "user", "parts": [
+            {"text": "<USER_REQUEST>\nprivate-marker\n</USER_REQUEST>"}]}]
+        self.answer["generationConfig"] = {"thinkingConfig": {"thinkingLevel": "MEDIUM"}}
+        path = "/v1beta/models/gemini-4-neon"
+        with patch.object(socket.socket, "connect", side_effect=ConnectionRefusedError) as connect:
+            self.assertEqual(self.post(self.answer, model=path)[0], 403)
+            self.assertEqual(self.post(self.answer, model=path, header="Authorization: Bearer wrong")[0], 403)
+            status, reply = self.post(self.answer, model=path, header="Authorization: Bearer synthetic")
+            self.assertEqual(status, 200)
+            self.assertIn("Unknown model", reply)
+            self.assertNotIn("private-marker", reply)
+            connect.assert_not_called()
+            self.answer["generationConfig"]["thinkingConfig"]["thinkingLevel"] = "HIGH"
+            self.post(self.answer, model=path, header="Authorization: Bearer synthetic")
+            connect.assert_called_once()
 
     def test_attachments_stay_local(self):
         self.server.pending_picker = None
