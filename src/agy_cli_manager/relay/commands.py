@@ -22,6 +22,7 @@ HELP = """Relay commands
 /relay compact — summarize the current backend conversation
 /relay current — show the backend chat and cancel a failed selection
 /model — choose a model and effort in the interactive picker
+/relay models [refresh] — list model IDs for the active account
 /relay model [ID|default] — inspect or override the backend model
 /relay effort [LEVEL|default] — inspect or override backend reasoning effort
 Backend chat changes leave the frontend transcript on screen."""
@@ -183,6 +184,7 @@ class Commands:
     model_ids: tuple[str, ...] = ()
     native_model: str | None = None
     refresh_usage: Callable[[], str] | None = None
+    active_models: Callable[[bool], dict[str, str]] | None = None
 
     def switch_notice(self, message):
         """Show one local warning per frontend while the same condition holds."""
@@ -222,19 +224,40 @@ class Commands:
         elif effort == "high" or sid in self.observed:
             self.observed[sid] = effort
 
-    def _selected_model(self, overrides):
+    def _selected_model(self, overrides, available=None):
+        # The native picker always speaks the launch catalog. Explicit IDs can
+        # come from a different account. The worker checks the resolved ID
+        # under admission immediately before generation or continuation.
+        if available is None and not self.active_models:
+            available = self.model_ids
         model = overrides.get("model", self.native_model)
         if model == BACKEND_DEFAULT:
             return None
-        if model not in self.model_ids:
-            raise TurnBlocked("Unknown model. Use /model to see the available models.")
+        if not model or (available is not None and model not in available):
+            raise TurnBlocked("Unknown model. Use /relay models to see the available models.")
         if level := overrides.get("effort"):
             base, _, variant = model.rpartition("-")
             candidate = f"{base if variant in EFFORTS else model}-{level}"
-            if candidate not in self.model_ids:
-                raise TurnBlocked("This model does not offer that effort. Use /relay effort default and /model.")
+            if available is not None and candidate not in available:
+                raise TurnBlocked("This model does not offer that effort. Use /relay effort default and /relay models.")
             return candidate
         return model
+
+    def _models(self, args):
+        if args not in ([], ["refresh"]):
+            return "Use /relay models or /relay models refresh."
+        if not self.active_models:
+            return "Run agy models in a routed terminal to list available models."
+        models = self.active_models(bool(args))
+        current = self._selected_model(self.choices)
+        rows = ["Active account models"]
+        if current and current not in models:
+            rows.append("Your current selection is unavailable.")
+        for model, label in models.items():
+            marker = " (selected)" if model == current else ""
+            rows.append(f"{label} · `{model}`{marker}")
+        rows.append("Use /relay model ID to choose one for this session.")
+        return "\n".join(rows)
 
     def effective_choices(self, sid):
         if self.model_ids:
@@ -278,6 +301,8 @@ class Commands:
             return GUIDANCE[name]
         if name == "help":
             return HELP
+        if name == "models":
+            return self._models(args)
         if name == "usage":
             if not args:
                 return usage_text(state)
@@ -350,14 +375,18 @@ class Commands:
                 else:
                     return "Expected a model ID." if name == "model" else "Allowed effort levels include " + ", ".join(EFFORTS)
                 if self.model_ids and value != "default":
-                    if self.model_ids == (BACKEND_DEFAULT,):
-                        return "The model list is unavailable. Reopen AGY to retry."
-                    if name == "model" and value not in self.model_ids:
-                        return "Unknown model. Use /model to see the available models."
-                    self._selected_model(updated)
+                    available = self.active_models(False) if self.active_models else self.model_ids
+                    if available == (BACKEND_DEFAULT,):
+                        return "The model list is unavailable. Use /relay models refresh to retry."
+                    if name == "model" and value not in available:
+                        return "Unknown model. Use /relay models to see the available models."
+                    if self._selected_model(updated, available) is None:
+                        return "Choose a model with /relay model ID before setting effort."
                 self.choices = updated
             effective = self.effective_choices(sid)
             value = effective.get(name, "default")
+            if self.model_ids and name == "model" and "model" in self.choices:
+                return f"Backend model pinned to {value}. Use /relay model default to follow /model again."
             if self.model_ids and name == "effort":
                 suffix = effective.get("model", "").rpartition("-")[2]
                 value = suffix if suffix in EFFORTS else "default"

@@ -41,6 +41,9 @@ class PersistentTests(unittest.TestCase):
 import json, os, sys, time
 from pathlib import Path
 from uuid import uuid4
+if sys.argv[1:] == ["models"]:
+    print((Path.home() / "models.tsv").read_text(), end="")
+    sys.exit(0)
 if "STALL" in os.environ:
     time.sleep(15)
 sid = sys.argv[sys.argv.index("--conversation")+1] if "--conversation" in sys.argv else str(uuid4())
@@ -84,6 +87,8 @@ for line in sys.stdin:
         continue
     if prompt == "wrong":
         sid = str(uuid4())
+    if prompt == "selected-model":
+        prompt = sys.argv[sys.argv.index("--model") + 1]
     print(json.dumps(dict(event="result",result=dict(status="SUCCESS",conversation_id=sid,
         response=str(os.getpid())+" "+prompt))),flush=True)
 """)
@@ -250,16 +255,55 @@ for line in sys.stdin:
         path = str(self.root.parent / "relay.sock")
         worker = server.ManagedWorker(self.binary, self.root, idle_seconds=60)
 
-        def ask(prompt, request=None, *, sid=None):
+        def ask(prompt, request=None, *, sid=None, selection=None):
             with socket.socket(socket.AF_UNIX) as client:
                 client.settimeout(5)
                 client.connect(path)
-                client.sendall(json.dumps([sid or str(uuid4()), prompt, request or str(uuid4())]).encode() + b"\n")
+                message = [sid or str(uuid4()), prompt, request or str(uuid4())]
+                if selection is not None:
+                    message.append(selection)
+                client.sendall(json.dumps(message).encode() + b"\n")
                 with client.makefile("rb") as stream:
                     return [json.loads(line) for line in stream]
 
         config = dict(path=path, aliases={}, choices={}, show_notices=True, initial_titles=None)
         return profile, state, worker, config, ask
+
+    def test_open_frontend_can_select_a_replacement_accounts_model(self):
+        _, state, worker, config, ask = self.relay_setup()
+        worker.model_ids = ("original-high",)
+        worker.catalog_account = "test"
+        (manager.account_dir(self.paths, "test") / "models.tsv").write_text("original-high\tOriginal (High)\n")
+        replacement = manager.account_dir(self.paths, "second")
+        profile = replacement / ".gemini/antigravity-cli"
+        profile.mkdir(parents=True)
+        (profile / "antigravity-oauth-token").write_text('{"token":{"access_token":"synthetic"}}')
+        catalog = replacement / "models.tsv"
+        catalog.write_text("new-low\tNew (Low)\n")
+        sid = str(uuid4())
+
+        def send(prompt):
+            return ask(prompt, sid=sid, selection={"model": "original-high"})[-1]["final"]
+
+        with closing(server._relay_hosts(self.root, worker, **config)) as hosts:
+            next(hosts)
+            self.assertIn("original-high", send("/relay models"))
+            saved = manager.load_state(self.paths)
+            saved["accounts"]["second"] = {"enabled": True}
+            saved["active"] = "second"
+            manager.save_state(self.paths, saved)
+            self.assertIn("does not offer", send("blocked"))
+            self.assertIn("new-low", send("/relay models"))
+            self.assertIn("new-low", send("/relay model new-low"))
+            catalog.write_text("new-high\tNew (High)\n")
+            self.assertIn("new-low", send("/relay models"))
+            self.assertIn("new-high", send("/relay models refresh"))
+            self.assertIn("does not offer", send("also blocked"))
+            self.assertEqual(sessions.list_sessions(state / "sessions.sqlite"), [])
+            self.assertIn("new-high", send("/relay model new-high"))
+            self.assertTrue(send("selected-model").endswith(" new-high"))
+            row, = sessions.list_sessions(state / "sessions.sqlite")
+            self.assertEqual(row["completed_turns"], 1)
 
     def test_replacement_resumes_selected_chat_only_after_new_input(self):
         profile, state, worker, config, ask = self.relay_setup()

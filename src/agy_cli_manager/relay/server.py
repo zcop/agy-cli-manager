@@ -159,6 +159,18 @@ def _preferred_model(models, *folders):
     return next(iter(models))
 
 
+def _active_models(paths, binary, *, refresh=False):
+    """Discover outside admission, then verify the profile is still active."""
+    with coordination.admission(paths):
+        home, proxy = active_profile(paths)
+    models = model_catalog.get_catalog(paths, home, binary, worker_environment(home, proxy), refresh=refresh)
+    with coordination.admission(paths):
+        if active_profile(paths)[0] != home:
+            raise AccountError("The account changed during model discovery. Use /relay models to retry.")
+        live = get_live_dir(load_state(paths))
+    return home, models, live
+
+
 def _frontend_models(paths, binary, args, interactive):
     """Return the launch snapshot. Print and structured clients retain their wire format."""
     if args != ["models"] and (
@@ -166,19 +178,13 @@ def _frontend_models(paths, binary, args, interactive):
             or args in (["--help"], ["-h"], ["help"], ["--version"], ["version"])):
         return None
     try:
-        with coordination.admission(paths):
-            home, proxy = active_profile(paths)
-        models = model_catalog.get_catalog(paths, home, binary, worker_environment(home, proxy))
-        with coordination.admission(paths):
-            if active_profile(paths)[0] != home:
-                raise ValueError("Profile changed during model discovery")
-            live = get_live_dir(load_state(paths))
+        home, models, live = _active_models(paths, binary)
         return home.name, models, _preferred_model(models, home / ".gemini", live)
     except (ValueError, OSError) as exc:
         if args == ["models"]:
             raise ValueError("Could not list models. Check the active account and try again.") from exc
         print("Relay could not load the active account's model list. Using the backend default. "
-              "Reopen AGY to retry.", file=sys.stderr)
+              "Use /relay models refresh to retry.", file=sys.stderr)
         return None, {commands.BACKEND_DEFAULT: "Backend default"}, commands.BACKEND_DEFAULT
 
 
@@ -204,23 +210,28 @@ class ManagedWorker:
     task_timeout_seconds: int = 0
     stream: str = settings.DEFAULT_STREAM
 
+    def active_models(self, refresh=False):
+        try:
+            return _active_models(build_paths(self.root), self.binary, refresh=refresh)[1]
+        except AccountError:
+            raise
+        except (OSError, ValueError) as exc:
+            raise AccountError("Could not load the active account's models. Try /relay models refresh.") from exc
+
     def check_model(self, paths, home, proxy, model):
-        # An open frontend keeps its launch menu across a profile switch.
-        # Verify the replacement once, before attaching a prompt or continuing.
-        if self.catalog_account != home.name:
-            try:
-                models = model_catalog.get_catalog(paths, home, self.binary, worker_environment(home, proxy))
-            except (ValueError, OSError) as exc:
-                raise AccountError("Could not check models after switching accounts. "
-                                   "No prompt was sent to the new account. Reopen AGY to retry.") from exc
-            self.catalog_account = home.name
-            self.model_ids = tuple(models)
-        if model not in self.model_ids:
-            raise AccountError("The active account does not offer this model. No prompt was sent to it. "
-                               "Reopen AGY to refresh /model.")
+        # Admission is held here. The manager's versioned cache can change
+        # during a chat, even without a switch to another profile.
+        try:
+            models = model_catalog.get_catalog(paths, home, self.binary, worker_environment(home, proxy))
+        except (ValueError, OSError) as exc:
+            raise AccountError("Could not check the active account's models. No prompt was sent to it. "
+                               "Try /relay models refresh.") from exc
+        if model not in models:
+            raise AccountError("The active account does not offer this model or effort. No prompt was sent to it. "
+                               "Use /relay models, then /relay model ID.")
 
     def __call__(self, prompt, previous, **options):
-        if self.catalog_account:
+        if self.model_ids or self.catalog_account:
             options["check_model"] = self.check_model
         return backend(self.binary, prompt, previous, root=self.root, failover=self.failover,
                        persistent=self.persistent, continuation_mode=self.continuation_mode,
@@ -623,6 +634,8 @@ def _request_server(path, root, worker, aliases, choices, show_notices, initial_
                                             model_ids=tuple(worker.model_ids) if isinstance(worker, ManagedWorker) else ())
         if isinstance(worker, ManagedWorker):
             relay.commands.refresh_usage = lambda: _refresh_usage(paths, worker.binary)
+            if worker.model_ids:
+                relay.commands.active_models = worker.active_models
         relay.opened = set()
         if listener_fd is not None:
             relay.snapshot = Path(path).with_name("routes.json")

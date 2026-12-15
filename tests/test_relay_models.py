@@ -10,7 +10,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from agy_cli_manager import manager, model_catalog
-from agy_cli_manager.relay import commands, server, translator
+from agy_cli_manager.relay import commands, recovery, server, translator
 from agy_cli_manager.relay.sessions import TurnBlocked
 
 
@@ -138,7 +138,103 @@ class RelayModelTests(unittest.TestCase):
         self.assertIn("claude-opus-5-5-low", self.send("/relay model"))
         self.assertIn("gemini-4-neon-xhigh", self.send("/relay model default"))
 
-    def test_recheck_once_after_switch_and_block_unsupported_turns(self):
+    def test_relay_models_lists_active_catalog_and_only_refreshes_on_request(self):
+        checks = []
+        available = {"gemini-4-carbon-medium": "Gemini 4 Carbon (Medium)"}
+
+        def catalog(refresh=False):
+            checks.append(refresh)
+            return available
+
+        self.router.active_models = catalog
+        self.router.observe(self.sid, {"model": "gemini-4-neon-high"})
+        listing = self.send("/relay models")
+        self.assertIn("gemini-4-carbon-medium", listing)
+        self.assertIn("Gemini 4 Carbon (Medium)", listing)
+        self.assertIn("unavailable", listing)
+        self.assertNotIn("Gemini 4 Neon (High)", listing)
+        self.assertEqual(checks, [False])
+        self.assertEqual(self.router.choices, {})
+        self.send("/relay models refresh extra")
+        self.assertNotIn(True, checks)
+        available = {"gemini-4-carbon-high": "Gemini 4 Carbon (High)"}
+        refreshed = self.send("/relay models refresh")
+        self.assertIn("gemini-4-carbon-high", refreshed)
+        self.assertNotIn("gemini-4-carbon-medium", refreshed)
+        self.assertEqual(checks.count(True), 1)
+        self.assertEqual(self.router.choices, {})
+
+    def test_profile_change_during_refresh_discards_the_stale_list(self):
+        worker = server.ManagedWorker(Path("fake"), self.paths.root, model_ids=tuple(MODELS))
+        replacement = manager.account_dir(self.paths, "second")
+        with (patch.object(server, "active_profile", side_effect=[(self.home, {}), (replacement, {})]),
+              patch.object(model_catalog, "get_catalog", return_value=MODELS) as discover):
+            with self.assertRaisesRegex(server.AccountError, "account changed"):
+                worker.active_models(refresh=True)
+            self.assertEqual(discover.call_args.args[1], self.home)
+            self.assertTrue(discover.call_args.kwargs["refresh"])
+            self.assertEqual(worker.model_ids, tuple(MODELS))
+
+    def test_model_override_after_switch_keeps_original_picker_validation(self):
+        available = {"gemini-4-carbon-medium": "Gemini 4 Carbon (Medium)",
+                     "gemini-4-carbon-high": "Gemini 4 Carbon (High)"}
+        self.router.active_models = lambda refresh=False: available
+        self.router.observe(self.sid, {"model": "gemini-4-neon-high"})
+        self.assertIn("gemini-4-carbon-medium", self.send("/relay model gemini-4-carbon-medium"))
+        self.assertEqual(self.router.model_ids, tuple(MODELS))
+        with self.assertRaises(TurnBlocked):
+            self.router.observe(self.sid, {"model": "gemini-4-carbon-medium"})
+        self.router.observe(self.sid, {"model": "gemini-4-neon-xhigh"})
+        self.assertEqual(self.router.effective_choices(self.sid), {"model": "gemini-4-carbon-medium"})
+        self.send("/relay effort high")
+        self.assertEqual(self.router.effective_choices(self.sid), {"model": "gemini-4-carbon-high"})
+        selected = [line for line in self.send("/relay models").splitlines() if "(selected)" in line]
+        self.assertEqual(len(selected), 1)
+        self.assertIn("gemini-4-carbon-high", selected[0])
+        before = self.router.choices.copy()
+        self.assertIn("Unknown model", self.send("/relay model gemini-4-neon-high"))
+        self.assertEqual(self.router.choices, before)
+        with self.assertRaisesRegex(TurnBlocked, "does not offer"):
+            self.send("/relay effort xhigh")
+        self.assertEqual(self.router.choices, before)
+        self.send("/relay effort default")
+        self.assertEqual(self.router.effective_choices(self.sid), {"model": "gemini-4-carbon-medium"})
+        available = MODELS
+        self.send("/relay model default")
+        self.assertEqual(self.router.choices, {})
+        self.assertEqual(self.router.effective_choices(self.sid), {"model": "gemini-4-neon-xhigh"})
+
+    def test_launch_without_model_list_can_recover_without_reopening_the_frontend(self):
+        self.router.model_ids = (commands.BACKEND_DEFAULT,)
+        self.router.observe(self.sid, {"model": commands.BACKEND_DEFAULT})
+        self.router.active_models = lambda refresh=False: MODELS
+        self.assertIn("gemini-4-neon-high", self.send("/relay models refresh"))
+        self.send("/relay model gemini-4-neon-high")
+        self.router.observe(self.sid, {"model": commands.BACKEND_DEFAULT})
+        self.assertEqual(self.router.effective_choices(self.sid), {"model": "gemini-4-neon-high"})
+        worker = server.ManagedWorker(Path("fake"), self.paths.root, model_ids=self.router.model_ids)
+        with (patch.object(server, "active_profile", return_value=(self.home, {})),
+              patch.object(model_catalog, "get_catalog", return_value={"other-model": "Other"}),
+              patch.object(server, "worker_turn") as run):
+            with self.assertRaisesRegex(server.AccountError, "does not offer"):
+                worker("test", None, choices=self.router.effective_choices(self.sid))
+            run.assert_not_called()
+        self.send("/relay model default")
+        self.assertEqual(self.router.effective_choices(self.sid), {})
+
+    def test_restart_keeps_new_account_override_separate_from_native_picker(self):
+        catalog = {"gemini-4-carbon-medium": "Gemini 4 Carbon (Medium)"}
+        self.router.choices = {"model": "gemini-4-carbon-medium"}
+        manager.ensure_layout(self.paths)
+        snapshot = self.paths.root / "routes.json"
+        recovery.save(snapshot, self.router, set())
+        restored = commands.Commands(self.paths, lambda prefix: [], model_ids=tuple(MODELS),
+                                     active_models=lambda refresh=False: catalog)
+        recovery.restore(snapshot, restored, set())
+        restored.observe(self.sid, {"model": "gemini-4-neon-high"})
+        self.assertEqual(restored.effective_choices(self.sid), {"model": "gemini-4-carbon-medium"})
+
+    def test_check_cached_catalog_on_every_dispatch_and_block_unsupported_turns(self):
         worker = server.ManagedWorker(Path("fake"), self.paths.root, catalog_account="first", model_ids=tuple(MODELS))
         replacement = manager.account_dir(self.paths, "second")
         with (patch.object(server, "active_profile", return_value=(replacement, {})),
@@ -148,5 +244,9 @@ class RelayModelTests(unittest.TestCase):
                 worker("test", None, choices={"model": "claude-opus-5-5-low"})
             run.assert_not_called()
             self.assertEqual(worker("test", None, choices={"model": "gemini-4-neon-high"}), (self.sid, "ok"))
-            check.assert_called_once()
-            self.assertEqual(check.call_args.args[1], replacement)
+            check.return_value = {"gemini-4-carbon-high": "Carbon"}
+            with self.assertRaisesRegex(server.AccountError, "does not offer"):
+                worker("test", None, choices={"model": "gemini-4-neon-high"})
+            run.assert_called_once()
+            self.assertEqual([call.args[1] for call in check.call_args_list], [replacement] * 3)
+            self.assertTrue(all(not call.kwargs.get("refresh") for call in check.call_args_list))

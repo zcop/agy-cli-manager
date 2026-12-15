@@ -229,12 +229,13 @@ else:
             self.assertEqual((Path(env["HOME"]).name, previous, prompt), ("a", sid, "task"))
             return response(self.quota_events(sid, turn), sid, turn)
 
+        catalogs = [{model: "Gemini 4 Neon (High)"}, {"gemini-test": "Other"}]
         with (patch.object(server, "worker_turn", side_effect=worker) as run,
-              patch.object(server.model_catalog, "get_catalog", return_value={"gemini-test": "Other"}) as check,
+              patch.object(server.model_catalog, "get_catalog", side_effect=catalogs) as check,
               self.assertRaisesRegex(server.AccountError, "does not offer")):
             self.send(front, choices={"model": model}, check_model=managed.check_model)
         run.assert_called_once()
-        self.assertEqual(check.call_args.args[1].name, "b")
+        self.assertEqual([call.args[1].name for call in check.call_args_list], ["a", "b"])
         self.assertEqual(manager.load_state(self.paths)["active"], "b")
         row, = list_sessions(self.database)
         self.assertTrue(row["pending_request"])

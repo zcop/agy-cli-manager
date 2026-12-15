@@ -466,26 +466,28 @@ Failed or unavailable switches [pause new work](#recovery).
 
 ## Choose a model
 
-In an interactive relay chat, open `/model` to choose a model and effort.
-Enter `/relay model` to check which ID the backend will use. This check
-stays local. With Bash routing enabled, `agy models` lists the available
-IDs in your terminal.
+Use `/model` to choose a model and effort. Its menu keeps the list from
+when you opened AGY. After an account switch, you can stay in the chat.
+
+1. Enter `/relay models` to see the active account's model IDs.
+2. Enter `/relay model ID` with an ID from the list. This overrides the
+   picker for this session. AGY's banner may still show the old model.
+3. Check the backend selection with `/relay model`. If the switch
+   interrupted a task, review its progress before continuing.
+
+Use `/relay model default` and `/relay effort default` to follow the picker
+again. The relay checks the model and effort before sending a prompt or
+an automatic `continue`. If unavailable, the message stays local.
 
 The manager runs `agy models` under the active saved profile. This can
 contact Google. It caches the list for up to 15 minutes per account.
+Use `/relay models refresh` to check again now. With Bash routing enabled,
+`agy models` also lists IDs in your terminal.
 The isolated frontend receives the model IDs and display names. It starts
 with the saved profile's preference, then the live AGY preference, then
 the first available model. If discovery fails, only **Backend default**
-appears. Reopen AGY to retry.
-
-After a switch, the menu keeps its original list. The relay checks the
-new account before sending your next prompt or an automatic `continue`.
-If the model is missing, that prompt stays local. Use `/quit` and reopen
-AGY for the new list. Resume your chat with `/resume`.
-
-Manual overrides take priority over the picker. Use `/relay model default`
-and `/relay effort default` to follow the picker again. Print and stream-JSON
-clients keep their existing launch flags.
+appears. You can retry with `/relay models refresh`.
+Print and stream-JSON clients keep their existing launch flags.
 
 ## Chat commands
 
@@ -501,6 +503,7 @@ leaves the saved reading and its timestamp intact.
 | In chat | Effect |
 |---|---|
 | `/model` | Choose a [model and effort](#choose-a-model) for the next prompt. |
+| `/relay models` | List current account models. Add `refresh` to bypass the cache. |
 | `/relay usage` | Show saved quota left by pool and time to reset. `due` means the reset time has passed. `?` means unknown. |
 | `/relay usage refresh` | Check the active account online without sending a chat prompt. |
 | `/relay switch` | Request a graceful account switch or retry a paused switch. |
@@ -563,6 +566,8 @@ changed before retrying. The relay does not repeat the request.
 
 Use `agy-cli-manager relay run --decisions` for experimental approval and
 question forwarding. The frontend can display sensitive tool arguments.
+Resume interrupted tasks manually. AGY's approval events lack the step
+numbers the relay uses to verify saved progress.
 
 You can leave a decision open. A graceful switch waits for it. Cancellation,
 a disconnect, worker failure or an immediate switch invalidates the request.
