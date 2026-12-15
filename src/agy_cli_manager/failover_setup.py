@@ -21,6 +21,13 @@ TIMING = {
 }
 WAIT = {"notify": "hold", "wait": "hold", "idle": "idle", "immediate": "immediate"}
 
+HISTORY_SETUP = ("Preview shared history with agy-cli-manager share-history. "
+                 "All linked accounts can read these chats. If you agree, run agy-cli-manager share-history --apply.")
+HISTORY_CHECK = "Check the active account's shared history with agy-cli-manager share-history."
+ACCOUNT_SETUP = "Add accounts with agy-cli-manager login NAME and select one with agy-cli-manager switch NAME."
+RELAY_SETUP = "Relay is disabled. Run agy-cli-manager features enable relay to use automatic relay presets."
+POOL_SETUP = "Select at least one quota pool with agy-cli-manager quota-policy --pool NAME."
+
 
 def _snapshot(paths):
     # A first look at setup must not initialize a manager or probe an account.
@@ -98,14 +105,14 @@ def _check_accounts(paths, state, family, minimum, blockers, warnings):
     active = active_account(paths, state)
     if isinstance(active, AccountBlock):
         if active.reason in ("empty_pool", "no_active_account"):
-            blockers.append("Add accounts with agy-cli-manager login NAME and select one with agy-cli-manager switch NAME.")
+            blockers.append(ACCOUNT_SETUP)
         else:
             blockers.append("The selected profile is unavailable. Check agy-cli-manager verify-accounts.")
     elif shared:
         try:
             history_home(paths, state, active.home)
         except (OSError, ValueError):
-            blockers.append("Check the active account's shared history with agy-cli-manager share-history.")
+            blockers.append(HISTORY_CHECK)
 
     def linked(name):
         if not shared:
@@ -124,8 +131,7 @@ def _check_accounts(paths, state, family, minimum, blockers, warnings):
         reason = "Standby usage needs verification." if stale else "No standby currently meets the quota rule."
         warnings.append(reason + " The manager must verify a standby before it can switch.")
     if not shared:
-        blockers.append("Preview shared history with agy-cli-manager share-history. "
-                        "All linked accounts can read these chats. If you agree, run agy-cli-manager share-history --apply.")
+        blockers.append(HISTORY_SETUP)
 
 
 def _plan(paths, state, preset, changes):
@@ -145,9 +151,9 @@ def _plan(paths, state, preset, changes):
     if state.get("pending_relay_switch"):
         blockers.append(manager.SWITCH_RECOVERY_MESSAGE)
     if policy["configured"] and not policy["pools"]:
-        blockers.append("Select at least one quota pool with agy-cli-manager quota-policy --pool NAME.")
+        blockers.append(POOL_SETUP)
     if automatic and not flags["relay"]:
-        blockers.append("Relay is disabled. Run agy-cli-manager features enable relay to use automatic relay presets.")
+        blockers.append(RELAY_SETUP)
     if automatic and not flags["auto-refresh"]:
         warnings.append("This preset enables auto-refresh, which can contact Google for usage checks.")
     if not current["quota_policy"]["enabled"]:

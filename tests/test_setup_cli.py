@@ -87,7 +87,9 @@ class SetupCommandTests(unittest.TestCase):
         text = self.menu(10, ord("s"), *[ord("j")] * 24, 27, 27, size=(13, 48))
         self.assertIn("Balanced (recommended)", text)
         self.assertIn("Setup incomplete", text)
-        self.assertIn("share-history", text)
+        self.assertIn("H shared history", text)
+        self.assertIn("open Accounts", text)
+        self.assertNotIn("share-history --apply", text)
         self.assertNotIn("S save settings", text)
         self.assertFalse(self.paths.root.exists())
 

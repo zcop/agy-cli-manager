@@ -21,7 +21,9 @@ Use a normal Linux user account. The relay needs AGY on your `PATH`,
 user and network namespaces. AGY 1.5.30 with file-backed profiles is the
 tested configuration. Desktop Secret Service integration still needs verification.
 
-Run these checks in the terminal where you plan to start the relay.
+In the dashboard, open **Relay** with `F6`. Choose **Check requirements**.
+If needed, choose **Enable relay**. Both actions work before sign-in.
+You can also check from the terminal.
 
 ```bash
 agy-cli-manager relay doctor
@@ -45,15 +47,23 @@ agy-cli-manager login work
 agy-cli-manager switch work
 ```
 
-From a **trusted project directory**, start the foreground relay.
+Open the dashboard in a **trusted project directory**. Choose **Relay →
+Start AGY with relay**. Check the folder and the active account, then choose
+**Start chat**. The highlighted account can differ from the active one.
+Use `/quit` to return. Dashboard checks pause while the chat uses your
+terminal. A separate background monitor keeps running if already started.
+
+For a direct launch from the same folder, run
 
 ```bash
 agy-cli-manager relay run
 ```
 
 Enter `/relay help` in the chat. Exit with `/quit`. The relay runs only for
-this launch. Closing the dashboard or stopping the background monitor
-leaves relay chats open. Installation leaves the ordinary `agy` command, shell startup
+this launch. **Relay → Active sessions** shows open chats across folders.
+Select **Refresh** for the latest activity. Closing a separate dashboard or
+stopping the background monitor leaves relay chats open.
+Installation leaves the ordinary `agy` command, shell startup
 files, firewall and certificate store unchanged. It starts no service.
 
 ### What can access your data
@@ -78,6 +88,10 @@ Passing `--log-file` with a writable sandbox path bypasses filtering and this li
 
 For account switching, save at least two profiles and enable shared history.
 A single-account relay can keep its private history.
+
+In the dashboard, choose **Failover → Shared chat history**. Review the
+folder and profile count. Use Tab to select **Share**, then Enter to confirm.
+The same menu offers **Unlink** after sharing is enabled.
 
 **Every linked account can read and update the same conversations.**
 Resuming under another account can send earlier messages to Google under
@@ -260,7 +274,7 @@ failover also satisfies any pending graceful request.
 
 ### Save relay settings
 
-Press `L` in the [dashboard](../GUIDE.md#dashboard) to open **Relay Settings**.
+Choose **Relay → Relay settings** in the [dashboard](../GUIDE.md#dashboard) or press `L`.
 Use Up/Down or `j`/`k` to select **Failover** or **After failover**.
 Press Space or Left/Right to change the value. With **Automatic resume**
 selected, move down to **Include tasks that used tools** to change the

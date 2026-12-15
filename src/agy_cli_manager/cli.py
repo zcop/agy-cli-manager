@@ -6,6 +6,8 @@ import json
 import os
 import shlex
 import shutil
+import signal
+import subprocess
 import sys
 import textwrap
 import threading
@@ -15,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from queue import Empty, SimpleQueue
 
-from agy_cli_manager import dashboard_menu
+from agy_cli_manager import dashboard_dialog, dashboard_menu
 from agy_cli_manager.manager import (
     _account_due_for_refresh,
     _pick_auto_refresh_target,
@@ -1027,13 +1029,10 @@ def _draw_action_bar(stdscr, y, menu):
 def _draw_dropdown(stdscr, y, anchor, menu, snapshot, overview_top):
     """Paint an opaque menu last, leaving the dashboard's geometry unchanged."""
     height, width = stdscr.getmaxyx()
-    # Keep the highlighted row and the help line visible on short terminals.
-    capacity = min(len(menu.items), height - y - 3)
-    if capacity < 1 or width < 24:
+    geometry = dashboard_menu.dropdown_geometry(width, height, y, anchor, menu)
+    if not geometry:
         return False
-    first = min(max(0, menu.row - capacity + 1), len(menu.items) - capacity)
-    inner = width - 3 if width < 45 else 34
-    x = min(anchor, width - inner - 3)
+    x, inner, first, capacity = geometry
     title = dashboard_menu.GROUPS[menu.group][0]
     if menu.account and menu.group in (0, 1):
         title += " / " + menu.account
@@ -1046,6 +1045,7 @@ def _draw_dropdown(stdscr, y, anchor, menu, snapshot, overview_top):
     toggle = {
         "B": "Turn quota policy " + ("off" if snapshot["quota_policy"]["enabled"] else "on"),
         "W": "Use manual switching" if snapshot.get("switch_mode", "auto") == "auto" else "Use automatic switching",
+        "5": "Disable relay..." if snapshot["features"]["relay"] else "Enable relay...",
     }
     if account:
         toggle["E"] = ("Disable" if account.get("enabled", True) else "Enable") + " account"
@@ -1053,16 +1053,14 @@ def _draw_dropdown(stdscr, y, anchor, menu, snapshot, overview_top):
     if account is None:
         unavailable.update(dict.fromkeys("AREMCDVUW", "Sign in or import an account first."))
     if not snapshot["features"]["relay"]:
-        unavailable["L"] = "Relay is disabled. Open Settings, then Manage features to enable it."
+        unavailable.update(dict.fromkeys("2L3", "Relay is disabled. Choose Enable relay below."))
     for i in range(first, first + capacity):
         key, label, _ = menu.items[i]
         selected = menu.row == i
         marker = "> " if selected else "  "
         text = marker + _fit_cell(toggle.get(key, label), inner - 5)
         attr = hotkey if key == "D" else normal
-        if key in unavailable:
-            attr |= curses.A_DIM
-        if key in dashboard_menu.DISABLED:
+        if key in dashboard_menu.DISABLED or key in unavailable:
             attr = _color_attr(COLOR_MENU_DISABLED) | curses.A_DIM
         elif selected:
             attr = curses.A_REVERSE | curses.A_BOLD
@@ -1086,18 +1084,24 @@ def _draw_dropdown(stdscr, y, anchor, menu, snapshot, overview_top):
     return True
 
 
-def _draw_quick_actions(stdscr, y, has_accounts):
+def _draw_quick_actions(stdscr, y, has_accounts, relay_enabled):
     width = stdscr.getmaxyx()[1] - 1
     actions = [("Enter", "Activate"), ("U", "Refresh usage"), ("V", "Pools")] if has_accounts else [
         ("N", "Sign in"), ("I", "Import profile")]
-    actions.extend([("1", "Setup"), ("?", "Preview Switch")])
+    actions.append(("1", "Setup"))
+    if relay_enabled:
+        actions.append(("2", "Start chat"))
+    actions.append(("?", "Preview Switch"))
     x = 0
+    targets = {}
     for key, label in actions:
         shortcut = f"{key} "
         if x + len(shortcut) + len(label) <= width:
             _draw_segments(stdscr, y, [(shortcut, _severity_attr("info", bold=True)),
                                        (label, _severity_attr("muted"))], x=x)
+            targets[10 if key == "Enter" else ord(key)] = range(x, x + len(shortcut) + len(label))
             x += len(shortcut) + len(label) + 3
+    return targets
 
 
 def _draw_legend(stdscr, y, title):
@@ -1735,9 +1739,21 @@ def _feature_dashboard(stdscr, paths) -> str:
                          f"{mark} [{'x' if draft[name] else ' '}] {name:<14} {OPTIONAL_FEATURES[name]}")
         if not draft["dashboard"]:
             _safe_addstr(stdscr, 7, 0, "Saving closes this dashboard. Restore with agy-cli-manager features enable dashboard")
-        _safe_addstr(stdscr, height - 1, 0, "Up/Down select | Space toggle | S save | Esc cancel")
+        footer = "S save | Esc cancel | Space toggle | Up/Down select"
+        _safe_addstr(stdscr, height - 1, 0, footer)
         stdscr.refresh()
         key = stdscr.getch()
+        if key == curses.KEY_MOUSE:
+            point = dashboard_dialog.click()
+            if not point:
+                continue
+            x, y = point
+            if y == height - 1:
+                key = dashboard_dialog.footer_key(footer, x)
+            elif 2 <= y < 2 + len(names):
+                selected, key = y - 2, ord(" ")
+            else:
+                continue
         if key in (27, ord("q"), ord("Q")):
             return "Feature changes cancelled."
         if key in (curses.KEY_DOWN, ord("j")):
@@ -1790,10 +1806,71 @@ def _setup_command(paths, args):
     return 1 if apply and not result["applied"] else 0
 
 
+def _shared_history_dashboard(stdscr, paths):
+    """Preview the manager's history links before asking for explicit consent."""
+    from agy_cli_manager import manager, profile_history
+
+    def preview(state):
+        plan = profile_history.share_history_locked(paths, state)
+        if state.get("shared_conversations") and not plan["resuming"] and not plan["links_needed"]:
+            plan = profile_history.share_history_locked(paths, state, detach=True)
+        return plan, sorted(state["accounts"])
+
+    try:
+        if not paths.state_file.exists() or not load_state(paths)["accounts"]:
+            raise ValueError("Sign in or import an account from the Accounts menu first.")
+        with manager.manager_lock(paths):
+            plan, accounts = preview(load_state(paths))
+        detach = plan.get("detach", False)
+        if detach:
+            action = "Unlink"
+            rows = [("Shared history is enabled.", "good"),
+                    ("Unlinking stops cross-account resume. Conversations stay in the shared folder.", "warn"),
+                    ("Private histories are not restored automatically.", "info")]
+        else:
+            action = "Resume" if plan["resuming"] else "Share"
+            rows = [("Resume interrupted sharing?" if plan["resuming"] else "Share chat history?", "label"),
+                    ("All saved accounts, including future ones, can read and change these chats.", "warn"),
+                    ("Resuming a chat may send earlier messages to Google under another account.", "warn"),
+                    (f"Chats to copy    {plan['chats_to_copy']}", "info")]
+        rows.extend([(f"Saved profiles   {len(accounts)}", "info"),
+                     (f"Shared folder    {plan['directory']}", "info"),
+                     ("Close AGY and relay chats before continuing.", "label"),
+                     ("History changes take effect immediately, even if you cancel failover setup.", "info")])
+        if not dashboard_dialog.show(stdscr, "Shared chat history", rows, _severity_attr,
+                                     action=action, cancel_first=True):
+            return
+        stdscr.erase()
+        _safe_addstr(stdscr, 0, 0, "Updating chat history. Please wait.")
+        stdscr.refresh()
+        with manager.manager_lock(paths):
+            state = load_state(paths)
+            if preview(state) != (plan, accounts):
+                raise ValueError("Profiles or history changed. Review the new preview before continuing.")
+            result = profile_history.share_history_locked(paths, state, apply=True, detach=detach)
+        rows = [("History links removed." if detach else "Shared history enabled.", "good")]
+        if result["backup"]:
+            rows.append(("Keep the backup of your original conversations.", "label"))
+            rows.append((result["backup"], "info"))
+    except (ValueError, OSError) as exc:
+        rows = [(str(exc), "bad")]
+    dashboard_dialog.show(stdscr, "Shared chat history", rows, _severity_attr)
+
+
+@dashboard_dialog.mouse_support()
 def _setup_dashboard(stdscr, paths, *, standalone=False):
     """Guide the user from a preset through an optional draft to an explicit save."""
     from agy_cli_manager import failover_setup as setup
 
+    guidance = {
+        setup.ACCOUNT_SETUP: "In the dashboard, open Accounts to sign in and activate a profile.",
+        setup.POOL_SETUP: "Open Quota > Edit quota policy and select at least one pool.",
+        setup.RELAY_SETUP: "Open Relay > Enable relay to use automatic failover.",
+        setup.HISTORY_SETUP: "Press H to review shared chat history. All linked profiles can read these chats.",
+        setup.HISTORY_CHECK: "Press H to check the active profile's shared history.",
+        setup.RESUME: "Press H to resume the interrupted history update.",
+    }
+    history_issues = {setup.HISTORY_SETUP, setup.HISTORY_CHECK, setup.RESUME}
     if standalone:
         _init_dashboard_colors()
         curses.curs_set(0)
@@ -1810,7 +1887,7 @@ def _setup_dashboard(stdscr, paths, *, standalone=False):
         lines = []
         preset = presets[index]
         if page == "choose":
-            footer = "Up/Down choose | Enter review | Esc cancel"
+            footer = "Enter review | Esc cancel | Up/Down choose"
             lines.append(("How should the manager handle low quota?", "info"))
             for i, (name, detail) in enumerate(setup.PRESETS.items()):
                 label = name.title() + (" (recommended)" if name == "balanced" else "")
@@ -1818,7 +1895,7 @@ def _setup_dashboard(stdscr, paths, *, standalone=False):
                 lines.append(("    " + detail, "muted"))
         elif page == "custom":
             title += " | Custom"
-            footer = "Up/Down select | Left/Right change | Enter review | Esc back"
+            footer = "Enter review | Esc back | Left/Right change | Up/Down select"
             values = [
                 ("Quota remaining", f"{changes['threshold_percent']:g}%"),
                 ("At threshold", setup.TIMING[changes["at_threshold"]]),
@@ -1839,17 +1916,23 @@ def _setup_dashboard(stdscr, paths, *, standalone=False):
             footer = "Esc back"
             if result["blockers"]:
                 title = "Setup incomplete | " + preset.title()
+                if history_issues.intersection(result["blockers"]):
+                    footer += " | H shared history"
             else:
                 footer = "S save settings | " + footer
 
         capacity = max(1, height - 3)
         if page == "review":
-            body = list(setup.review_lines(result, width - 1))
+            display = dict(result, blockers=[guidance.get(issue, issue) for issue in result["blockers"]])
+            body = list(setup.review_lines(display, width - 1))
             if len(body) > capacity:
                 footer += " | Up/Down scroll"
         else:
-            body = [("", part, style) for line, style in lines
-                    for part in textwrap.wrap(line, max(1, width - 1), break_on_hyphens=False) or [""]]
+            body, source_rows = [], []
+            for position, (line, style) in enumerate(lines):
+                for part in textwrap.wrap(line, max(1, width - 1), break_on_hyphens=False) or [""]:
+                    body.append(("", part, style))
+                    source_rows.append(position)
             cursor = next(i for i, (_, _, style) in enumerate(body) if style == "selected")
             offset = max(0, min(cursor, max(offset, cursor + 1 - capacity)))
         offset = max(0, min(offset, len(body) - capacity))
@@ -1871,12 +1954,30 @@ def _setup_dashboard(stdscr, paths, *, standalone=False):
         _safe_addstr(stdscr, height - 1, 0, footer, _color_attr(COLOR_ACTIONS, curses.A_BOLD))
         stdscr.refresh()
         key = stdscr.getch()
+        if key == curses.KEY_MOUSE:
+            point = dashboard_dialog.click()
+            if not point:
+                continue
+            x, y = point
+            if y == height - 1:
+                key = dashboard_dialog.footer_key(footer, x)
+            elif page != "review" and 2 <= y < 2 + min(capacity, len(body) - offset):
+                position = source_rows[offset + y - 2]
+                if page == "choose" and position:
+                    index = (position - 1) // 2
+                    preset, key = presets[index], 10
+                elif page == "custom" and position < len(values):
+                    row, key = position, ord(" ")
+                else:
+                    continue
+            else:
+                continue
         if key == -1:
             time.sleep(.1)
             continue
         if key in (27, ord("q"), ord("Q")):
             if page == "choose" or key != 27:
-                return "Setup cancelled. No settings changed."
+                return "Setup cancelled. No failover preset saved."
             page = "custom" if page == "review" and preset == "custom" else "choose"
             offset = 0
             continue
@@ -1916,11 +2017,74 @@ def _setup_dashboard(stdscr, paths, *, standalone=False):
                     continue
             result = setup.configure(paths, preset, **changes)
             page = "review"
+        elif page == "review" and key in (ord("h"), ord("H")) and history_issues.intersection(result["blockers"]):
+            _shared_history_dashboard(stdscr, paths)
+            result = setup.configure(paths, preset, **changes)
+            offset = 0
         elif page == "review" and key in (ord("s"), ord("S")) and not result["blockers"]:
             result = setup.configure(paths, preset, apply=True, expected=result, **changes)
             if result["applied"]:
                 message = f"{preset.title()} failover settings saved."
                 return message + (" Start a new relay to use all changes." if result["relay"] else "")
+
+
+def _dashboard_relay_action(stdscr, paths, key) -> str:
+    """Run relay actions in the current workspace, using the CLI's saved defaults."""
+    from agy_cli_manager import dashboard_relay
+
+    if key == ord("5"):
+        enabled = get_features(paths)["relay"]
+        action = "Disable" if enabled else "Enable"
+        rows = ([("Disabling the relay stops idle workers and cancels any queued switch.", "warn"),
+                 ("Shared history and standalone switching settings stay in place.", "info")]
+                if enabled else
+                [("Allow relay chats for all accounts in this manager.", "info"),
+                 ("Start a chat from the Relay menu whenever you need one.", "info")])
+        rows.append(("The ordinary agy command stays unchanged.", "muted"))
+        if not dashboard_dialog.show(stdscr, f"{action} relay?", rows, _severity_attr,
+                                     action=action, cancel_first=enabled):
+            return "Relay settings unchanged."
+        update_features(paths, {"relay": not enabled})
+        return "Relay disabled." if enabled else "Relay enabled. Choose Start AGY with relay to open a chat."
+
+    state = load_state(paths)
+    if key != ord("4"):
+        require_feature(state, "relay")
+    if key in (ord("3"), ord("4")):
+        if key == ord("3"):
+            title, view = "Active relay sessions", dashboard_relay.sessions
+        else:
+            title, view = "Relay requirements", dashboard_relay.requirements
+        dashboard_dialog.show(stdscr, title, view(paths), _severity_attr, refresh=lambda: view(paths))
+        return ""
+
+    from agy_cli_manager.relay import server, settings
+
+    values = settings.get_settings(state)
+    active = state.get("active")
+    rows = [
+        ("Project folder   " + str(Path.cwd()), "label"),
+        ("Active account   " + active, "active") if active else
+        ("No active account. Use Accounts to sign in or activate a profile before sending prompts.", "warn"),
+        ("Quota failover   " + ("On, requires an eligible standby" if values["failover"] else "Off"), "info"),
+        ("", "muted"),
+        ("Use a trusted folder. AGY can run tools, edit files and send project context to Google.", "warn"),
+        ("Enter /quit in AGY to return to this dashboard.", "info"),
+    ]
+    if not dashboard_dialog.show(stdscr, "Start AGY with relay", rows, _severity_attr, action="Start chat"):
+        return "Chat launch cancelled."
+
+    # A second manager may have changed the active account while the dialog was open.
+    current = load_state(paths)
+    require_feature(current, "relay")
+    if active != current.get("active") or values != settings.get_settings(current):
+        return "Account or relay settings changed. Review the launch again."
+    code = _run_dashboard_terminal_action(stdscr, lambda: server.main([], root=paths.root))
+    if code == 0:
+        return "Relay chat closed."
+    if code in (-signal.SIGINT, 130):
+        return "Relay chat interrupted."
+    return f"AGY exited with code {code}. Open Relay > Check requirements."
 
 
 def _relay_settings_dashboard(stdscr, paths) -> str:
@@ -1960,9 +2124,7 @@ def _relay_settings_dashboard(stdscr, paths) -> str:
         else:
             tips.append("A switch can interrupt work in other chats.")
         tips.extend(["", settings.REQUIREMENTS, "Open chats keep their settings."])
-        keys = "Up/Down select | Space change | D defaults | S save | Esc cancel"
-        if width < len(keys) + 2:
-            keys = "Space edit | D reset | S save | Esc"
+        buttons = (("[D Defaults]", ord("d")), ("[S Save]", ord("s")), ("[Esc Cancel]", 27))
         y = 3 + len(fields)
         for tip in tips:
             style = "warn" if tip == TOOL_WARNING else "muted"
@@ -1971,9 +2133,30 @@ def _relay_settings_dashboard(stdscr, paths) -> str:
                     break
                 _safe_addstr(stdscr, y, 0, line, _severity_attr(style))
                 y += 1
-        _safe_addstr(stdscr, height - 1, 0, keys, _color_attr(COLOR_ACTIONS, curses.A_BOLD))
+        targets = {}
+        x = 0
+        for text, action in buttons:
+            _safe_addstr(stdscr, height - 1, x, text, _color_attr(COLOR_ACTIONS, curses.A_BOLD))
+            targets[action] = range(x, x + len(text))
+            x += len(text) + 1
+        if width > x + 30:
+            _safe_addstr(stdscr, height - 1, x + 1, "Up/Down select | Space change")
         stdscr.refresh()
         key = stdscr.getch()
+        if key == curses.KEY_MOUSE:
+            point = dashboard_dialog.click()
+            if not point:
+                continue
+            x, y = point
+            if y == height - 1:
+                key = next((action for action, area in targets.items() if x in area), None)
+            elif 2 <= y < 2 + len(fields) and x < len(fields[y - 2]) + 2:
+                selected = y - 2
+                key = ord(" ")
+                if selected == 1 and width >= 64 and x >= 18:
+                    key = curses.KEY_RIGHT if x >= 2 + fields[1].rindex("(") else curses.KEY_LEFT
+            else:
+                continue
         if key in (27, ord("q"), ord("Q")):
             return "Relay settings cancelled."
         if key in (curses.KEY_DOWN, ord("j")):
@@ -2262,6 +2445,7 @@ _DETACHED = object()
 _STOP_MONITOR = object()
 
 
+@dashboard_dialog.mouse_support()
 def _dashboard(stdscr, paths, session=None):
     menu = None
     view = session.view if session and isinstance(session.view, dict) else {}
@@ -2351,8 +2535,9 @@ def _dashboard(stdscr, paths, session=None):
         action_y = _draw_dashboard_header(stdscr, snapshot, SORT_MODES[sort_idx][1], interval, watch_label)
         menu_x = _draw_action_bar(stdscr, action_y, menu)
         divider_y = action_y + 1
+        quick_actions = {}
         if height >= 17:
-            _draw_quick_actions(stdscr, divider_y, bool(accounts))
+            quick_actions = _draw_quick_actions(stdscr, divider_y, bool(accounts), features["relay"])
             divider_y += 1
         _draw_hline(stdscr, divider_y)
         header_y = divider_y + 1
@@ -2537,7 +2722,24 @@ def _dashboard(stdscr, paths, session=None):
         if menu and not menu_visible and key in (10, 13, curses.KEY_ENTER):
             continue  # Never run a hidden choice after a terminal resize.
         opened = menu
-        menu, key = dashboard_menu.navigate(menu, key, selection)
+        if key == curses.KEY_MOUSE:
+            point = dashboard_dialog.click()
+            if not point:
+                continue
+            x, y = point
+            event = dashboard_menu.click(menu, selection, width=width, height=height,
+                                         action_y=action_y, anchor=menu_x, x=x, y=y)
+            if event is not None:
+                menu, key = event
+            elif y == action_y + 1:
+                key = next((action for action, area in quick_actions.items() if x in area), None)
+            else:
+                row = y - header_y - 2
+                if 0 <= row < len(visible_accounts):
+                    selected_idx = scroll_offset + row
+                continue
+        else:
+            menu, key = dashboard_menu.navigate(menu, key, selection)
         if key is None or key == curses.KEY_RESIZE:
             continue
         if session and key in (4, ord("q"), ord("Q")) and refresh_inflight_name is not None:
@@ -2598,8 +2800,13 @@ def _dashboard(stdscr, paths, session=None):
         if key in (ord("p"), ord("P")):
             message = dashboard_menu.PROXY_NOTICE
             continue
-        if refresh_inflight_name is not None and key in map(ord, "1?bBfFlL"):
+        if refresh_inflight_name is not None and key in map(ord, "125?bBfFhHlL"):
             message = f"Refresh in progress for {refresh_inflight_name}. Press {chr(key)} again when it finishes."
+            continue
+        if key in (ord("h"), ord("H")):
+            _shared_history_dashboard(stdscr, paths)
+            last_refresh = 0
+            message = ""
             continue
         if key == ord("1"):
             try:
@@ -2608,14 +2815,22 @@ def _dashboard(stdscr, paths, session=None):
             except (OSError, ValueError) as exc:
                 message = f"Setup failed. {exc}"
             continue
-        if key in (ord("l"), ord("L")):
-            if not features["relay"]:
-                message = "Relay is disabled. Press G to enable it."
+        if key in map(ord, "2345lL"):
+            if not features["relay"] and key not in (ord("4"), ord("5")):
+                message = "Relay is disabled. Open Relay and choose Enable relay."
                 continue
             try:
-                message = _relay_settings_dashboard(stdscr, paths)
-            except (OSError, ValueError) as exc:
-                message = f"Relay settings error: {exc}"
+                if key in (ord("l"), ord("L")):
+                    message = _relay_settings_dashboard(stdscr, paths)
+                else:
+                    message = _dashboard_relay_action(stdscr, paths, key)
+            except KeyboardInterrupt:
+                message = "Relay action interrupted."
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                message = f"Relay error: {exc}"
+            if key in (ord("2"), ord("5")):
+                last_refresh = 0
+                check_due = True
             continue
         if key == ord("?"):
             try:

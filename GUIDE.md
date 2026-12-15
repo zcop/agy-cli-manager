@@ -143,14 +143,14 @@ Run `agy-cli-manager` in a terminal. After the walkthrough, look for
 2. Press `V` to see saved quota and reset times. Press `U` for a live check.
    Press `Esc` to return. In the main list, `[64%/48%]` means 64% left in the
    five-hour window and 48% left for the week.
-3. Press **Tab to open the menu**. Use ←/→ to move between menus, ↑/↓ to
+3. Click a menu or press **Tab**. Use ←/→ to move between menus, ↑/↓ to
    choose an action and Enter to run it. **Esc closes the menu.** If you
    opened a menu with a function key, press that key again to close it.
 4. On the main screen, press `Q` to quit or `Ctrl+D` to
    [keep monitoring in the background](#keep-monitoring-in-the-background) on Unix.
 
 **With the menu closed, Enter activates the highlighted account.**
-Close ordinary AGY sessions before switching.
+Clicking a row only highlights it. Close ordinary AGY sessions before switching.
 
 ![Settings dropdown over the account list with Manage features highlighted and the CLI-only proxy option dimmed](docs/dashboard-settings.svg)
 
@@ -164,8 +164,9 @@ These keys also work with the menu closed.
 | `F2` Accounts | `N` Sign in · `I` Import current sign-in · `A` Activate · `R` Switch to a standby |
 | | `E` Enable or disable · `M` Start a one-hour cooldown and deselect if active · `C` Clear cooldown and errors · `D` Remove with confirmation |
 | `F3` Quota | `V` View saved limits · `U` Refresh usage · `F` Edit [quota policy](#quota-policy) · `B` Toggle policy |
-| `F4` Failover | `1` [Set up failover](#set-up-failover) · `?` Preview next switch · `W` Toggle Manual/Auto · `L` [Relay settings](docs/RELAY.md#save-relay-settings) |
+| `F4` Failover | `1` [Set up failover](#set-up-failover) · `?` Preview next switch · `W` Toggle Manual/Auto · `H` Shared chat history |
 | `F5` Settings | `G` [Manage features](#optional-features) · `S` Change sort order · `T` Change redraw interval · `Y` Acknowledge AGY restart |
+| `F6` Relay | `2` Start AGY with relay · `L` [Relay settings](docs/RELAY.md#save-relay-settings) · `3` Active sessions · `4` Check requirements · `5` Enable or disable relay |
 
 </details>
 
@@ -313,33 +314,26 @@ entries in AGY logs. In Auto mode these can trigger a switch. Keep
 
 ### Keep your chat open with the Linux relay
 
-**1. Check your system and accounts.** Run `agy-cli-manager relay doctor`
-as your normal Linux user. See [relay requirements](docs/RELAY.md#start-a-chat)
-for Bubblewrap and permissions. If you disabled the relay, restore it with
-`agy-cli-manager features enable relay`.
+**1. Check your system and accounts.** Choose **Relay → Check requirements**
+or run `agy-cli-manager relay doctor`. See [relay requirements](docs/RELAY.md#start-a-chat)
+for Bubblewrap and permissions. If disabled, choose **Relay → Enable relay**.
 
 You can [try one account](docs/RELAY.md#start-a-chat) with private history.
 To switch accounts, even manually, [add a standby](#add-a-second-account)
 and [refresh usage](#check-usage) for both profiles. Close AGY and relay
 sessions before continuing.
 
-**2. Preview shared history.** This command lists the target directory
-and how many profiles and chats are involved.
-
-```bash
-agy-cli-manager share-history
-```
+**2. Preview shared history.** Choose **Failover → Shared chat history**.
+Check the folder, profile count and number of chats to copy.
 
 **Sharing applies to every saved profile, including ones you add later.**
 All linked profiles can read and update the same chats. Resuming under
 another account can send earlier messages to Google under that account.
 For separate histories, use [ordinary AGY](#switch-accounts).
 
-Only if you agree to share these chats, run
-
-```bash
-agy-cli-manager share-history --apply
-```
+Choose **Share** only if you agree. **Cancel** is selected by default.
+From the terminal, preview with `agy-cli-manager share-history`.
+Add `--apply` to confirm.
 
 Look for `Shared history enabled.` Keep the reported backup. See
 [sharing and recovery](docs/RELAY.md#share-history-between-accounts) for
@@ -369,16 +363,18 @@ Presets also set the switching mode and threshold **outside the relay**.
 They enable the quota policy and keep your pool selection or model family
 and time window. Automatic presets enable scheduled usage checks.
 
-**4. Start a relay chat.** If you're in the dashboard, press `Q` to exit.
-In your terminal, go to a trusted project directory and run
+**4. Start a relay chat.** Open the dashboard in a trusted project folder.
+Choose **Relay → Start AGY with relay**. Check the folder and active account.
+Choose **Start chat**. Use `/quit` to return to the dashboard.
+
+You can also launch directly from the project folder with
 
 ```bash
 agy-cli-manager relay run
 ```
 
-Enter `/relay help` in AGY to confirm the relay is running. Use `/relay usage`
-to check quota or `/relay switch` to request a switch. Exit with `/quit`.
-Use `agy-cli-manager relay run` again for your next relay chat.
+Enter `/relay help` to confirm the relay is running. Use `/relay usage`
+to check quota or `/relay switch` to request a switch.
 See [tool approvals](docs/RELAY.md#tool-approvals) if you need to review
 tool requests inside AGY.
 

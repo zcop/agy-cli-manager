@@ -5,7 +5,8 @@ import tempfile
 import unittest
 from unittest.mock import ANY, Mock, call, patch
 
-from agy_cli_manager import cli, dashboard_menu, manager
+from agy_cli_manager import cli, dashboard_dialog, dashboard_menu, dashboard_relay, manager, profile_history
+from agy_cli_manager.relay import server
 
 
 class DashboardMenuTests(unittest.TestCase):
@@ -62,7 +63,8 @@ class DashboardMenuTests(unittest.TestCase):
         self.activate.assert_not_called()
 
     def test_bar_keeps_complete_labels_on_one_line(self):
-        menus = [dashboard_menu.Menu(group, "a") for group in range(4)]
+        titles = ["Accounts", "Quota", "Failover", "Settings", "Relay"]
+        menus = [dashboard_menu.Menu(group, "a") for group in range(len(titles))]
         for width in range(20, 180):
             closed = list(dashboard_menu.bar(width, None))
             for menu in [None, *menus]:
@@ -70,17 +72,18 @@ class DashboardMenuTests(unittest.TestCase):
                 opener = ("[Esc] ", "Close") if menu else ("[Tab] ", "Menu")
                 self.assertEqual(items[0][1:3], opener)
                 self.assertEqual(items[-1][1:3], ("[Q] ", "Quit"))
-                if len(closed) == 6:
+                if len(closed) == len(titles) + 2:
                     self.assertEqual(items[1:], closed[1:])
                 end = 0
                 for x, key, label, _ in items:
                     self.assertGreaterEqual(x, end)
                     end = x + len(key) + len(label)
                     self.assertLessEqual(end, width)
+                if width >= 59:
+                    self.assertEqual([item[2] for item in items[1:-1]], titles)
                 if width >= 79:
-                    self.assertEqual([item[2] for item in items[1:-1]],
-                                     ["Accounts", "Quota", "Failover", "Settings"])
-                    self.assertTrue(all(item[1] for item in items))
+                    self.assertEqual([item[1].strip() for item in items[1:-1]],
+                                     ["[F2]", "[F3]", "[F4]", "[F5]", "[F6]"])
 
     def test_each_enabled_shortcut_dispatches_its_own_key(self):
         keys = []
@@ -91,15 +94,223 @@ class DashboardMenuTests(unittest.TestCase):
                 menu = dashboard_menu.Menu(index, "a", row)
                 self.assertEqual(dashboard_menu.navigate(menu, 10, "a"), (None, ord(shortcut)))
                 keys.append(shortcut)
-        self.assertCountEqual(keys, "NIAREMCDVUFB1?WLGSTY")
+        self.assertCountEqual(keys, "NIAREMCDVUFB1?WHGSTY2L345")
+        self.assertEqual(len(keys), len(set(keys)))
+
+    def test_relay_menu_is_reachable_by_function_key_and_arrow_keys(self):
+        relay, action = dashboard_menu.navigate(None, curses.KEY_F6, "b")
+        self.assertIsNone(action)
+        self.assertEqual([shortcut for shortcut, _, _ in relay.items], ["2", "L", "3", "4", "5"])
+        settings, _ = dashboard_menu.navigate(None, curses.KEY_F5, "b")
+        self.assertEqual(dashboard_menu.navigate(settings, curses.KEY_RIGHT, "b"), (relay, None))
+        self.assertEqual(dashboard_menu.navigate(None, curses.KEY_BTAB, "b"), (relay, None))
+        self.assertEqual(dashboard_menu.navigate(relay, curses.KEY_RIGHT, "b"),
+                         dashboard_menu.navigate(None, curses.KEY_F2, "b"))
+        with patch.object(cli, "_relay_settings_dashboard", return_value="Cancelled") as settings_dialog:
+            self.dashboard(curses.KEY_F6, curses.KEY_DOWN, 10, ord("L"))
+        self.assertEqual(settings_dialog.call_args_list, [call(ANY, self.paths)] * 2)
+        self.activate.assert_not_called()
+
+    def test_launch_confirms_the_active_account_and_returns_to_the_dashboard(self):
+        original = self.paths.state_file.read_bytes()
+        frames = []
+        with patch.object(server, "main", return_value=0) as run:
+            self.dashboard(curses.KEY_DOWN, curses.KEY_F6, 10, 27, ord("2"), 10, frames=frames)
+        run.assert_called_once_with([], root=self.paths.root)
+        self.assertIn("Active account   a", "\n".join(frames[3]))
+        self.assertIn("send project", "\n".join(frames[3]))
+        self.assertIn("/quit", "\n".join(frames[3]))
+        self.assertIn("Relay chat closed.", frames[-1][-1])
+        self.activate.assert_not_called()
+        self.assertEqual(original, self.paths.state_file.read_bytes())
+
+    def test_launch_failure_or_interrupt_restores_dashboard(self):
+        with patch.object(server, "main", side_effect=[KeyboardInterrupt(), OSError("missing AGY"), 7]):
+            text = self.dashboard(*[ord("2"), 10] * 3)
+        self.assertIn("Relay action interrupted.", text)
+        self.assertIn("Relay error: missing AGY", text)
+        self.assertIn("AGY exited with code 7", text)
+        self.activate.assert_not_called()
+
+    def test_no_launch_if_account_changed_or_the_confirmation_is_hidden(self):
+        def switch_while_reviewing(*args, **kwargs):
+            manager.save_state(self.paths, dict(manager.load_state(self.paths), active="b"))
+            return True
+
+        with patch.object(server, "main") as run:
+            self.dashboard(ord("2"), 10, 27, size=(6, 28))
+            with patch.object(dashboard_dialog, "show", side_effect=switch_while_reviewing):
+                self.assertIn("Review the launch again", self.dashboard(ord("2")))
+            run.assert_not_called()
+
+    def test_relay_toggle_defaults_to_cancel_and_local_checks_work_while_off(self):
+        state = manager.load_state(self.paths)
+        state["relay_graceful_pending"] = {"automatic": True}
+        manager.save_state(self.paths, state)
+        self.dashboard(ord("5"), 10)
+        self.assertTrue(manager.get_features(self.paths)["relay"])
+        self.assertIn("relay_graceful_pending", manager.load_state(self.paths))
+        with (patch.object(server, "main") as run,
+              patch.object(dashboard_relay, "requirements", return_value=[("Checked", "good")]) as checks):
+            text = self.dashboard(curses.KEY_F6, curses.KEY_UP, 10, 9, 10, ord("2"), ord("4"), ord("r"), 27)
+        self.assertIn("Relay is disabled", text)
+        self.assertEqual(checks.call_count, 2)
+        self.assertNotIn("relay_graceful_pending", manager.load_state(self.paths))
+        self.assertFalse(manager.get_features(self.paths)["relay"])
+        run.assert_not_called()
+        self.dashboard(ord("5"), 10)
+        self.assertTrue(manager.get_features(self.paths)["relay"])
+        self.assertFalse(manager.get_features(self.paths)["auto-refresh"])
+
+    def test_clicking_a_standby_selects_it_and_mouse_can_open_and_cancel_a_chat(self):
+        frames = []
+        self.dashboard(curses.KEY_F6, 10, 27, frames=frames)
+
+        def find(frame, label):
+            y, line = next((y, line) for y, line in enumerate(frame) if label in line)
+            return 0, line.index(label), y, 0, curses.BUTTON1_PRESSED
+
+        clicks = [find(frames[0], "standby"), find(frames[0], "[F6]"),
+                  find(frames[1], "Start AGY"), find(frames[2], "Cancel")]
+        mouse_frames = []
+        with (patch.object(curses, "getmouse", side_effect=clicks),
+              patch.object(curses, "mousemask", return_value=(1, 0)) as mask,
+              patch.object(server, "main") as run):
+            self.dashboard(*[curses.KEY_MOUSE] * len(clicks), frames=mouse_frames)
+        self.assertIn("Chat launch cancelled.", mouse_frames[-1][-1])
+        self.assertTrue(any(line.split()[:2] == [">", "b"] for line in mouse_frames[-1]))
+        self.assertEqual(mask.call_args_list, [call(curses.BUTTON1_PRESSED), call(0)])
+        self.activate.assert_not_called()
+        run.assert_not_called()
+
+    def test_mouse_changes_relay_settings_only_after_save(self):
+        before = self.paths.state_file.read_bytes()
+        with patch.object(dashboard_dialog, "click", side_effect=[(18, 2), (20, 3), (26, 23)]):
+            self.dashboard(ord("L"), *[curses.KEY_MOUSE] * 3)
+        self.assertEqual(self.paths.state_file.read_bytes(), before)
+        with patch.object(dashboard_dialog, "click", side_effect=[(18, 2), (20, 3), (16, 23)]):
+            self.dashboard(ord("L"), *[curses.KEY_MOUSE] * 3)
+        self.assertEqual(manager.load_state(self.paths)["relay_settings"],
+                         {"failover": True, "continuation": "off"})
+
+    def test_mouse_can_review_a_preset_and_cancel_the_feature_editor(self):
+        before = self.paths.state_file.read_bytes()
+        with patch.object(dashboard_dialog, "click", side_effect=[(6, 3), (21, 23), (16, 5), (13, 23)]):
+            text = self.dashboard(ord("1"), curses.KEY_MOUSE, curses.KEY_MOUSE, 27,
+                                  ord("G"), curses.KEY_MOUSE, curses.KEY_MOUSE)
+        self.assertIn("Review Manual", text)
+        self.assertIn("Feature changes cancelled", text)
+        self.assertEqual(self.paths.state_file.read_bytes(), before)
+
+    def test_sessions_scroll_and_refresh_only_on_request(self):
+        with patch.object(dashboard_relay, "sessions", return_value=[(str(i), "info") for i in range(15)]) as view:
+            text = self.dashboard(ord("3"), curses.KEY_NPAGE, curses.KEY_DOWN, ord("R"), 27, size=(10, 44))
+        self.assertEqual(view.call_count, 2)
+        self.assertIn("Active relay sessions", text)
+        self.assertIn("8-13/15", text)
+
+    def test_history_requires_explicit_consent_and_preserves_chats_when_unlinked(self):
+        local = manager.account_dir(self.paths, "a") / profile_history.CONVERSATIONS
+        local.mkdir(parents=True)
+        name = "00000000-0000-0000-0000-000000000001.db"
+        (local / name).write_bytes(b"test")
+        before = self.paths.state_file.read_bytes()
+        text = self.dashboard(curses.KEY_F4, curses.KEY_UP, 10, 10)
+        self.assertIn("All saved accounts", text)
+        self.assertIn("Chats to copy    1", text)
+        self.assertEqual(self.paths.state_file.read_bytes(), before)
+        self.assertFalse(local.is_symlink())
+        with patch.object(profile_history, "_check_idle"):
+            text = self.dashboard(ord("H"), 9, 10, 10)
+            self.assertIn("Shared history enabled", text)
+            self.assertIn("Keep the backup", text)
+            self.assertEqual(len(list(self.paths.root.glob("history-backup-*"))), 1)
+            shared = local.resolve()
+            self.assertTrue(local.is_symlink())
+            self.dashboard(ord("H"), 10)
+            self.assertTrue(local.is_symlink())
+            text = self.dashboard(ord("H"), curses.KEY_LEFT, 10, 10)
+            self.assertIn("History links removed", text)
+            self.assertFalse(local.is_symlink())
+            self.assertEqual((shared / name).read_bytes(), b"test")
+
+    def test_changed_history_preview_must_be_reviewed_again(self):
+        def replace_profile(*args, **kwargs):
+            if "action" not in kwargs:
+                return False
+            state = manager.load_state(self.paths)
+            state["accounts"].pop("b")
+            manager.save_state(self.paths, state)
+            return True
+
+        with patch.object(dashboard_dialog, "show", side_effect=replace_profile) as dialog:
+            self.dashboard(ord("H"))
+            self.assertIn("history changed", str(dialog.call_args))
+        self.assertNotIn("shared_conversations", manager.load_state(self.paths))
+
+    def test_history_from_setup_is_independent_of_saving_a_preset(self):
+        with patch.object(profile_history, "_check_idle"):
+            text = self.dashboard(ord("1"), 10, ord("H"), 9, 10, 10, ord("q"))
+        self.assertIn("Press H to review", text)
+        self.assertIn("Shared history enabled", text)
+        self.assertIn("No failover preset saved", text)
+        self.assertIn("shared_conversations", manager.load_state(self.paths))
+        self.assertFalse(manager.get_features(self.paths)["auto-refresh"])
+
+    def test_bar_clicks_match_visible_labels_and_keyboard_navigation(self):
+        controls = {"Menu": 9, "Close": 27, "Setup": ord("1"), "Quit": ord("Q")}
+        for width in (120, 80, 68, 42, 24):
+            for menu in (None, dashboard_menu.Menu(4, "a")):
+                for left, key, label, group in dashboard_menu.bar(width - 1, menu):
+                    activation = controls[label] if group is None else dashboard_menu.FUNCTION_KEYS[group]
+                    expected = dashboard_menu.navigate(menu, activation, "b")
+                    for x in (left, left + len(key) + len(label) - 1):
+                        with self.subTest(width=width, menu=menu, x=x, label=label):
+                            self.assertEqual(dashboard_menu.click(menu, "b", width=width, height=24,
+                                                                  action_y=2, anchor=0, x=x, y=2), expected)
+
+    def test_popup_click_hits_the_painted_item_and_outside_click_only_closes(self):
+        frames = []
+        self.dashboard(curses.KEY_F6, 27, frames=frames)
+        frame = frames[1]
+        bar_y = next(i for i, line in enumerate(frame) if "[F6]" in line)
+        anchor = frame[bar_y].index("[F6]")
+        menu, _ = dashboard_menu.navigate(None, curses.KEY_F6, "a")
+
+        def click(x, y, opened=menu):
+            return dashboard_menu.click(opened, "a", width=80, height=24, action_y=bar_y, anchor=anchor, x=x, y=y)
+
+        left = frame[bar_y + 1].index("+ Relay")
+        right = frame[bar_y + 1].index("+", left + 1)
+        for y, (shortcut, _, _) in enumerate(menu.items, bar_y + 2):
+            self.assertIn(f" {shortcut} |", frame[y])
+            for x in (left + 1, left + 3, right - 1):
+                self.assertEqual(click(x, y), (None, ord(shortcut)))
+        for x, y in ((left, bar_y + 2), (right, bar_y + 2), (left + 3, bar_y + 1), (1, 7), (70, 20)):
+            self.assertEqual(click(x, y), (None, None))
+            self.assertIsNone(click(x, y, opened=None))
+
+    def test_popup_click_respects_scrolling_disabled_items_and_tiny_screens(self):
+        menu = dashboard_menu.Menu(0, "a", 7)
+        layout = dict(width=42, height=9, action_y=1, anchor=12)
+        self.assertEqual(dashboard_menu.dropdown_geometry(42, 9, 2, 12, menu), (0, 39, 4, 4))
+        self.assertEqual(dashboard_menu.click(menu, "a", x=3, y=3, **layout), (None, ord("E")))
+        self.assertEqual(dashboard_menu.click(menu, "a", x=3, y=6, **layout), (None, ord("D")))
+        settings = dashboard_menu.Menu(3, "a")
+        self.assertEqual(dashboard_menu.click(settings, "a", x=3, y=4, **layout),
+                         (dashboard_menu.Menu(3, "a", 1), None))
+        for width, height in ((20, 9), (42, 5)):
+            self.assertIsNone(dashboard_menu.dropdown_geometry(width, height, 2, 12, menu))
+            self.assertEqual(dashboard_menu.click(menu, "a", width=width, height=height, action_y=1,
+                                                  anchor=12, x=3, y=3), (None, None))
 
     def test_dropdown_overlays_the_existing_rows_and_escape_restores_the_page(self):
         frames = []
         self.dashboard(curses.KEY_DOWN, curses.KEY_RIGHT, curses.KEY_F2,
-                       curses.KEY_RIGHT, curses.KEY_RIGHT, curses.KEY_RIGHT, 27, frames=frames)
+                       curses.KEY_RIGHT, curses.KEY_RIGHT, curses.KEY_RIGHT, curses.KEY_RIGHT, 27, frames=frames)
         _, _, before, *menus, restored = frames
         self.assertEqual(restored, before)
-        self.assertEqual(len(menus), 4)
+        self.assertEqual(len(menus), 5)
         self.activate.assert_not_called()
         table = next(i for i, row in enumerate(before) if row.startswith("Accounts"))
         selected = next(i for i, row in enumerate(before) if row.split()[:2] == [">", "b"])
@@ -113,8 +324,9 @@ class DashboardMenuTests(unittest.TestCase):
     def test_dropdown_tracks_its_tab_and_moves_left_to_fit_the_right_edge(self):
         for width in (80, 120):
             frames = []
-            self.dashboard(curses.KEY_F2, curses.KEY_F5, 27, size=(24, width), frames=frames)
-            for frame, tab, label in [(frames[1], "[F2]", "Accounts"), (frames[2], "[F5]", "Settings")]:
+            self.dashboard(curses.KEY_F2, curses.KEY_F5, curses.KEY_F6, 27, size=(24, width), frames=frames)
+            for frame, tab, label in [(frames[1], "[F2]", "Accounts"), (frames[2], "[F5]", "Settings"),
+                                      (frames[3], "[F6]", "Relay")]:
                 with self.subTest(width=width, label=label):
                     y = next(i for i, row in enumerate(frame) if tab in row)
                     anchor = frame[y].index(tab)
@@ -127,7 +339,7 @@ class DashboardMenuTests(unittest.TestCase):
                     self.assertEqual(left, min(anchor, width - 1 - popup_width))
 
     def test_active_function_key_closes_the_dropdown_without_dispatching(self):
-        for key in (curses.KEY_F2, curses.KEY_F3, curses.KEY_F4, curses.KEY_F5):
+        for key in dashboard_menu.FUNCTION_KEYS:
             with self.subTest(key=key):
                 frames = []
                 self.dashboard(key, curses.KEY_DOWN, key, size=(14, 42), frames=frames)
@@ -176,7 +388,7 @@ class DashboardMenuTests(unittest.TestCase):
         with (patch.object(cli, "_dashboard_login", return_value="Cancelled") as login,
               patch.object(cli, "_relay_settings_dashboard") as relay,
               patch.object(cli, "_quota_pools_dashboard") as pools):
-            text = self.dashboard(ord("\t"), 10, curses.KEY_F3, 10, curses.KEY_F4, *[ord("j")] * 3, 10)
+            text = self.dashboard(ord("\t"), 10, curses.KEY_F3, 10, curses.KEY_F6, ord("j"), 10)
         login.assert_called_once_with(self.paths)
         self.assertIn("No accounts available", text)
         self.assertIn("Relay is disabled", text)
