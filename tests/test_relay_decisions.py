@@ -7,7 +7,7 @@ import sys
 import tempfile
 from time import monotonic
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from agy_cli_manager.relay import coordination, decisions, runtime
@@ -116,6 +116,16 @@ class DecisionTests(unittest.TestCase):
                 with self.assertRaises(coordination.SwitchInterrupted):
                     future.result(timeout=1)
             self.assertFalse(list((self.root / "relay/confirm").iterdir()))
+
+    def test_worker_exit_wins_over_switch_while_picker_is_open(self):
+        stop, trigger = socket.socketpair()
+        with stop, trigger:
+            worker = Mock()
+            worker.poll.side_effect = [None, -9]  # Alive at dispatch, gone at the switch.
+            trigger.sendall(b"switch")
+            with self.assertRaisesRegex(WorkerFailure, "^exited$"):
+                decisions.ask(self.peer, ARGS, monotonic() + 1, stop=stop, proc=worker)
+            self.assertIn("picker", json.loads(self.reader.readline()))
 
     def test_worker_exit_while_waiting_for_a_decision(self):
         binary = self.root / "fake-acp"

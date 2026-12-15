@@ -25,11 +25,11 @@ def _wait(reads, deadline, stop, proc):
         remaining = max(0, deadline - monotonic())
         wait = min(.5, remaining) if proc is not None else remaining
         ready = select.select(reads, [], [], wait)[0]
+        # The ACP stream is suspended while a picker or confirmation is open.
+        # A worker exit takes precedence over a switch or a late answer.
+        _check_worker(proc)
         if stop in ready:
             raise SwitchInterrupted
-        # The ACP stream is suspended while a picker or confirmation is open.
-        # Discard a late answer if its original worker disappeared.
-        _check_worker(proc)
         if ready or monotonic() >= deadline:
             return ready
 

@@ -85,6 +85,22 @@ else:
         self.assertEqual(manager.load_state(self.paths)["active"], "a")
         self.assertEqual(self.calls.read_text().splitlines(), ["worker a", "usage a"])
 
+    def test_worker_exit_cannot_use_a_concurrent_quota_log_to_trigger_failover(self):
+        front, _ = self.mapped_chat()
+        log = self.home / ".gemini/antigravity-cli/cli.log"
+
+        def crash(*args, **kwargs):
+            log.write_text("Individual quota reached\n")
+            raise quota.WorkerFailure("exited")
+
+        with patch.object(server, "worker_turn", side_effect=crash) as worker:
+            with self.assertRaises(server.BackendExited):
+                self.send(front, failover=True, continuation_mode="tools")
+            worker.assert_called_once()
+        self.assertEqual(manager.load_state(self.paths)["active"], "a")
+        self.assertFalse(self.calls.exists())
+        self.assertIsNotNone(list_sessions(self.database)[0]["pending_request"])
+
     def mapped_chat(self):
         front, sid = str(uuid4()), str(uuid4())
         with self.db:

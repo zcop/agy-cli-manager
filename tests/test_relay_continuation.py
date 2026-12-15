@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import unittest
 from uuid import uuid4
 
-from agy_cli_manager.relay import continuation, quota, stream
+from agy_cli_manager.relay import continuation, coordination, quota, stream
 from agy_cli_manager.relay.history import CONVERSATIONS
 from agy_cli_manager.relay.sessions import Turn, TurnBlocked
 
@@ -209,6 +209,18 @@ class ContinuationTests(unittest.TestCase):
         self.assertFalse(cp.eligible(self.state, "a", self.request, interrupted=True))
         manual = dict(self.state, switch_runtime=dict(self.state["switch_runtime"], reason="manual"))
         self.assertFalse(cp.eligible(manual, "a", self.request))
+
+    def test_switch_cannot_resume_a_dead_worker_when_a_tool_holds_stdout_open(self):
+        stop, trigger = socket.socketpair()
+        stdout, tool = socket.socketpair()
+        with stop, trigger, stdout, tool:
+            trigger.sendall(b"switch")
+            dead = SimpleNamespace(stdout=stdout, poll=lambda: -9)
+            with self.assertRaisesRegex(quota.WorkerFailure, "^exited$"):
+                next(stream.events(dead, 1, stop=stop))
+            live = SimpleNamespace(stdout=stdout, poll=lambda: None)
+            with self.assertRaises(coordination.SwitchInterrupted):
+                next(stream.events(live, 1, stop=stop))
 
     def test_disconnect_or_pending_output_wins_over_switch(self):
         peer, frontend = socket.socketpair()

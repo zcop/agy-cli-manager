@@ -289,9 +289,50 @@ for line in sys.stdin:
                         manager.update_features(self.paths, {"relay": False})
                     else:
                         Path(config["path"]).with_name("routes.json").write_text("{}")
-                    self.assertIsNone(next(hosts, None))
+                    offline = next(hosts)
+                    self.assertIsInstance(offline, socket.socket)
+                    self.assertIs(next(hosts), offline)  # Manual attempts use the same checks.
                     self.assertEqual(runtime.registrations(state), [])
+                    if disabled:
+                        manager.update_features(self.paths, {"relay": True})
+                        self.assertIsNone(next(hosts).poll())
+                        self.assertEqual(runtime.workers(state), [])
                 Path(config["path"]).unlink()
+
+    def test_manual_restart_does_not_acknowledge_or_continue_a_crashed_task(self):
+        profile, state, worker, config, ask = self.relay_setup()
+        worker.failover = True
+        database = state / "sessions.sqlite"
+        sid, request = str(uuid4()), str(uuid4())
+        with closing(server._relay_hosts(self.root, worker, **config)) as hosts:
+            first = next(hosts)
+            self.assertTrue(ask("first", sid=sid)[0]["final"].endswith(" first"))
+            row, = sessions.list_sessions(database)
+            back = row["conversation_id"]
+            (profile / "conversations").mkdir(exist_ok=True)
+            (profile / "conversations" / (back + ".db")).touch()
+            self.assertTrue(ask("exit-private-marker", request, sid=sid)[0]["backend_exit"])
+            first.kill()
+            first.wait(timeout=3)
+            second = next(hosts)
+            second.kill()
+            second.wait(timeout=3)
+            offline = next(hosts)
+            self.assertIsInstance(offline, socket.socket)
+            with ThreadPoolExecutor(1) as pool:
+                reply = pool.submit(ask, "/relay restart", sid=sid)
+                restored = server._offline_request(offline, hosts)
+                self.assertIn("Relay restarted", reply.result(timeout=5)[0]["final"])
+            self.assertIsNone(restored.poll())
+            self.assertEqual(runtime.workers(state), [])
+            self.assertIn("acknowledge " + request, ask("another", sid=sid)[0]["final"])
+            sessions.acknowledge(self.paths, database, request)
+            self.assertEqual(runtime.workers(state), [])
+            self.assertEqual(sessions.list_sessions(database)[0]["completed_turns"], 1)
+            self.assertTrue(ask("continue", sid=sid)[0]["final"].endswith(" continue"))
+            resumed, = sessions.list_sessions(database)
+            self.assertEqual(resumed["conversation_id"], back)
+            self.assertEqual(resumed["completed_turns"], 2)
 
     def test_relay_reports_idle_and_busy_exits_and_keeps_serving(self):
         _, state, worker, config, ask = self.relay_setup()

@@ -35,6 +35,8 @@ from .acp import ACPWorker, QuestionPaused
 from .stream import events, response
 from .history import CONVERSATIONS, catalog, history_selection, resolve_resume_args, snapshot_history
 
+MAX_REQUEST_BYTES = 8_000_000
+
 
 class AccountError(ValueError):
     """Safe to display. Never include raw credential or state values."""
@@ -207,6 +209,10 @@ def backend(binary, prompt, previous, *, root=None, turn=None, emit=None, peer=N
                     with group.running(turn) if turn else nullcontext():
                         back, reply = worker_turn(binary, content, previous, env, **options)
                 except (quota.WorkerFailure, coordination.SwitchInterrupted) as exc:
+                    # A crash requires user review, even when another worker
+                    # just logged an account limit or initiated a switch.
+                    if isinstance(exc, quota.WorkerFailure) and str(exc) == "exited":
+                        raise BackendExited() from exc
                     # Only the switch owner verifies quota. A second worker
                     # can fail at the same time and receive the same notice.
                     interrupted = isinstance(exc, coordination.SwitchInterrupted)
@@ -217,10 +223,8 @@ def backend(binary, prompt, previous, *, root=None, turn=None, emit=None, peer=N
                     else:
                         # A new log event can prompt verification and a warning.
                         # Only an explicit worker quota error can authorize continuation.
-                        if kind in ("unknown", "exited") and quota.new_quota_event(home, offsets):
+                        if kind == "unknown" and quota.new_quota_event(home, offsets):
                             kind = "quota"
-                        if kind == "exited":
-                            raise BackendExited() from exc
                         message = quota.failure_message(
                             paths, home, binary, env, kind,
                             request=turn.request if turn and failover else None, family=family,
@@ -355,7 +359,7 @@ class Request(socketserver.StreamRequestHandler):
             streamed.append(text)
 
         try:
-            line = self.rfile.readline(8_000_001)
+            line = self.rfile.readline(MAX_REQUEST_BYTES + 1)
             if not line.endswith(b"\n"):
                 raise ValueError
             message = json.loads(line)
@@ -487,7 +491,7 @@ def list_history(paths):
 
 @contextmanager
 def _request_server(path, root, worker, aliases, choices, show_notices, initial_titles, *,
-                    listener_fd=None, restarting=False):
+                    listener_fd=None, restart=None):
     state = workspace_dir(root)
     database = state / "sessions.sqlite"
     if isinstance(worker, ManagedWorker):
@@ -525,12 +529,15 @@ def _request_server(path, root, worker, aliases, choices, show_notices, initial_
         relay.opened = set()
         if listener_fd is not None:
             relay.snapshot = Path(path).with_name("routes.json")
-            if restarting:
+            if restart:
                 require_feature(load_state(paths), "relay")
                 recovery.restore(relay.snapshot, relay.commands, relay.opened, database=database)
+                if restart == "manual" and relay.commands.stopped:
+                    relay.commands.stopped = False
+                    recovery.save(relay.snapshot, relay.commands, relay.opened)
                 registration.stopped = relay.commands.stopped
                 registration.publish()
-                relay.restarted = True
+                relay.restarted = restart == "automatic"
             else:
                 recovery.save(relay.snapshot, relay.commands, relay.opened)
         try:
@@ -608,31 +615,74 @@ def _relay_hosts(root, worker, **config):
         listener.bind(config["path"])
         listener.listen(5)
         restart_after = 0
+        restart = None
         while True:
             try:
                 with _relay_process(root, worker, **config, listener_fd=listener.fileno(),
-                                    restarting=bool(restart_after)) as proc:
+                                    restart=restart) as proc:
                     yield proc
             except (OSError, ValueError, subprocess.SubprocessError):
-                if not restart_after:
+                if restart is None:
                     raise
-                return  # Recovery failed. Close the listener so the frontend can answer locally.
-            if monotonic() < restart_after:
-                return  # A repeatedly crashing relay must not leave queued prompts hanging.
+            else:
+                if monotonic() >= restart_after:
+                    restart = "automatic"
+                    restart_after = monotonic() + 30
+                    continue
+            # No relay owns the listener. Only an explicit /relay restart
+            # can advance this generator again while the frontend is open.
+            yield listener
+            restart = "manual"
             restart_after = monotonic() + 30
 
 
+def _offline_request(listener, hosts):
+    """Answer locally. Never transfer an offline message to a replacement."""
+    active = listener
+    try:
+        client, _ = listener.accept()
+        with client, client.makefile("rb") as reader:
+            client.settimeout(2)
+            line = reader.readline(MAX_REQUEST_BYTES + 1)
+            if not line.endswith(b"\n"):
+                return listener
+            message = json.loads(line)
+            reply = ("Relay is not running. This message stayed local. "
+                     "Use /relay restart, then send a new prompt.")
+            if (isinstance(message, list) and len(message) in (3, 4)
+                    and message[1] == "/relay restart" and (len(message) == 3 or message[3] in (None, "low", "high"))
+                    and all(isinstance(key, str) and str(UUID(key)) == key for key in (message[0], message[2]))):
+                active = next(hosts)
+                if active is listener:
+                    reply = ("Could not restart the relay. Check agy-cli-manager relay doctor. "
+                             "Try /relay restart again or exit with /quit. No work was started.")
+                else:
+                    reply = ("Relay restarted. No work was resumed. Review any pending request, "
+                             "then send a new prompt.")
+            client.sendall(json.dumps({"final": reply}).encode() + b"\n")
+    except (OSError, ValueError, RecursionError):
+        # A disconnected client cannot undo a successful restart.
+        pass
+    return active
+
+
 def _run_frontend(cmd, hosts):
-    relay_process = next(hosts)
+    host = next(hosts)
     with subprocess.Popen(cmd, env={"PATH": "/usr/bin:/bin"}) as frontend:
         try:
             # Reap an unexpectedly stopped relay without writing over the TUI.
-            while relay_process is not None:
+            while host is not None:
+                if isinstance(host, socket.socket):
+                    if frontend.poll() is not None:
+                        return frontend.returncode
+                    if select.select([host], [], [], .5)[0]:
+                        host = _offline_request(host, hosts)
+                    continue
                 try:
                     return frontend.wait(timeout=.5)
                 except subprocess.TimeoutExpired:
-                    if relay_process.poll() is not None:
-                        relay_process = next(hosts, None)
+                    if host.poll() is not None:
+                        host = next(hosts, None)
             return frontend.wait()
         finally:
             if frontend.poll() is None:

@@ -263,22 +263,40 @@ class RelayCrashTests(unittest.TestCase):
     def test_second_crash_within_30_seconds_leaves_frontend_offline(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             launcher, channel = self.launch(tmp, CHAT)
+            socket = channel.stat()
+            running, = (Path(tmp) / "manager/relay").glob("*/running")
             first = self.wait_for_relay(tmp, launcher, channel)
             os.kill(first, signal.SIGKILL)
             second = self.wait_for_relay(tmp, launcher, channel, previous=first)
             # Exercise the restart limit, not a failed replacement startup.
-            notice, _ = self.reply(launcher, "/relay usage")
+            notice, selected = self.reply(launcher, "/relay effort high")
             self.assertIn("Relay restarted", notice)
+            self.assertIn("high", selected)
             os.kill(second, signal.SIGKILL)
-            # Wait for the launcher to reap the failed replacement. Until then
-            # a connection could still queue on the inherited listener.
+            # Wait for the launcher to take over the inherited listener.
             deadline = time.monotonic() + 5
             while Path(f"/proc/{second}").exists():
                 self.assertLess(time.monotonic(), deadline, "Failed replacement was not reaped")
                 time.sleep(.01)
-            offline, = self.reply(launcher, "hello")
-            self.assertIn("Relay is not running", offline)
-            self.assertIn("stayed local", offline)
+            for prompt in ("hello", "/relay restart extra", "continue"):
+                offline, = self.reply(launcher, prompt)
+                self.assertIn("Relay is not running", offline)
+                self.assertIn("stayed local", offline)
+                self.assertIn("/relay restart", offline)
+                self.assertEqual(runtime.registrations(running.parent), [])
+
+            restarted, = self.reply(launcher, "/relay restart")
+            self.assertIn("Relay restarted", restarted)
+            self.assertIn("new prompt", restarted)
+            third = self.wait_for_relay(tmp, launcher, channel, previous=second)
+            self.assertNotIn(third, (first, second))
+            self.assertTrue(os.path.samestat(socket, channel.stat()))
+            self.assertEqual(runtime.workers(running.parent), [])
+            choice, = self.reply(launcher, "/relay effort")
+            self.assertIn("high", choice)
+            setup, = self.reply(launcher, "hello")
+            self.assertIn("has no saved accounts", setup)
+            self.assertFalse((Path(tmp) / "received").exists())
             self.assertIsNone(launcher.poll())
             _, stderr = launcher.communicate(input=b"/quit\n", timeout=5)
             self.assertEqual(launcher.returncode, 0, stderr)

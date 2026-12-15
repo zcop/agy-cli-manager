@@ -49,6 +49,10 @@ def events(proc, timeout, peer=None, *, input_data=None, rpc_id=None, stop=None)
             if any(key.fileobj is stop for key, _ in ready):
                 if buf or any(key.fileobj is proc.stdout for key, _ in ready):
                     raise ConnectionAbortedError("Ambiguous worker output during failover")
+                # A tool may still hold stdout open after a crash. Only a live
+                # worker can be interrupted by this switch and resume its turn.
+                if proc.poll() is not None:
+                    raise WorkerFailure("exited")
                 raise SwitchInterrupted
             for key, _ in ready:
                 if key.fileobj is proc.stdin:

@@ -350,7 +350,8 @@ the backend.
 | `/relay new` or `/relay clear` | Start a new chat on the next prompt. Saved chats remain available. |
 | `/relay compact` | Ask the backend to summarize the current chat. This can consume quota. |
 | `/relay model ID` or `/relay effort LEVEL` | Set an override for this launch. Omit the value to inspect it or use `default` to clear it. |
-| `/relay stop` or `/relay restart` | Stop this frontend's worker between turns or start a fresh one on the next prompt. While stopped, prompts and compaction requests are discarded locally. |
+| `/relay stop` | Stop the worker between turns. Discard prompts and compaction requests while stopped. |
+| `/relay restart` | Restore the connection if offline. A fresh worker starts on your next prompt. |
 | `/relay cancel` | Interrupt an unanswered picker if AGY has returned to the prompt. |
 
 Put relay options before `--` and AGY arguments after it. Use `agy-cli-manager models`
@@ -432,15 +433,18 @@ worker starts when needed.
 
 **Relay crashed.** The interactive chat stays open. Its launcher restarts
 the relay automatically. Your chat selection, model, effort and `/relay stop`
-setting survive. The next interaction shows “Relay restarted”.
+setting survive. A new prompt sent during restart can wait locally until
+the relay is ready. The next interaction shows “Relay restarted”.
 
-An interrupted request or approval is never resent. Check
-`agy-cli-manager relay sessions` and any tool effects before continuing.
-A tool that started a separate session may still be running.
+**After a crash, you decide what to send next.** Recovery never sends
+`continue` or replays a prompt or approval. Check `agy-cli-manager relay sessions`
+and any tool effects. A tool in a separate session may still be running.
+If a request is pending, acknowledge it after review. Then type your next prompt.
 
 **Relay is not running.** If recovery fails or the relay crashes again
-within 30 seconds, the chat stays offline. Exit with `/quit`, then
-[resume the chat](#resume-a-chat).
+within 30 seconds, enter `/relay restart` in the same chat. Other messages
+are discarded while offline. If restart fails, run `agy-cli-manager relay doctor`
+in another terminal.
 
 **Launcher crashed.** If the foreground `agy-cli-manager relay run`
 process dies, the sandbox closes and its temporary files are removed.

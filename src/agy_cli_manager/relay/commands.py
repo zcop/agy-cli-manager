@@ -12,7 +12,7 @@ from .sessions import TurnBlocked
 HELP = """Relay commands
 /relay cancel — interrupt an unanswered picker in this conversation
 /relay stop — stop this frontend's backend and discard further prompts locally
-/relay restart — start a fresh worker on the next prompt, keeping the chat
+/relay restart — reconnect if offline and wait for your next prompt
 /relay usage — cached quota for the active account
 /relay switch [status|cancel] — request or manage a graceful account switch
 /relay new or /relay clear — start a new backend chat on your next prompt
