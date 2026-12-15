@@ -240,9 +240,10 @@ class Frontend(BaseHTTPRequestHandler):
                 if not self.started:
                     self.start_stream()
                 if "picker" in event:
-                    picker = Picker(sid, event["picker"], call_id=event["id"])
+                    picker = Picker(sid, event["picker"], call_id=event["id"],
+                                    gateway=bool(getattr(self.server, "model_ids", None)))
                     candidate = {"index": 0, "finishReason": "STOP", "content": {
-                        "role": "model", "parts": [{"functionCall": picker.call}]}}
+                        "role": "model", "parts": [picker.part]}}
                     self.wfile.write(("data: " + json.dumps({"candidates": [candidate]}) + "\n\n").encode())
                     self.server.pending_picker = (channel, picker)
                     return

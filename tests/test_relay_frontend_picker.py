@@ -251,6 +251,40 @@ class FrontendPickerTests(unittest.TestCase):
         self.assertIsNone(self.server.pending_picker)
         self.assertEqual(self.manager.recv(1), b"")
 
+    def test_gateway_matches_the_latest_question_when_agy_strips_function_ids(self):
+        self.server.interactive = True
+        self.server.model_ids = ("gemini-4-neon-high",)
+        key = str(uuid4())
+        args = {"questions": [{"question": "Pick a color", "options": ["Blue", "Green"]}]}
+
+        def post():
+            return self.post(self.answer, header="Authorization: Bearer synthetic")
+
+        with ThreadPoolExecutor(1) as pool:
+            # A second question follows a previous answer on the same socket.
+            first = pool.submit(post)
+            self.assertEqual(json.loads(self.manager.recv(4096))["picker"], self.picker.call["id"])
+            self.manager.sendall(json.dumps({"picker": args, "id": key}).encode() + b"\n")
+            status, body = first.result(timeout=2)
+            self.assertEqual(status, 200)
+            part, = json.loads(body.removeprefix("data: "))["candidates"][0]["content"]["parts"]
+            self.assertEqual(part["functionCall"].pop("id"), key)
+            token = part["thoughtSignature"]
+            part["thoughtSignature"] = "stale"
+            self.answer["contents"] = [
+                {"role": "model", "parts": [part]},
+                {"role": "user", "parts": [{"functionResponse": {
+                    "name": "ask_question", "response": {"output": "A1: Blue"}}}]},
+            ]
+            self.assertIn("pending", post()[1])
+            self.assertIsNotNone(self.server.pending_picker)
+            part["thoughtSignature"] = token
+            follow = pool.submit(post)
+            self.assertEqual(json.loads(self.manager.recv(4096)), {"picker": key, "answer": "A1: Blue"})
+            self.manager.sendall(b'{"final":"done"}\n')
+            self.assertEqual(follow.result(timeout=2), (200, encode_reply("done").decode()))
+        self.assertIsNone(self.server.pending_picker)
+
     def test_picker_and_failure_in_one_read_do_not_offer_a_stale_choice(self):
         with ThreadPoolExecutor(1) as pool:
             pending = pool.submit(self.post, self.answer)
