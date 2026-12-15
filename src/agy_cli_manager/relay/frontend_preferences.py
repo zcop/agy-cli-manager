@@ -1,4 +1,4 @@
-"""Remember only the interactive gateway's completed setup and color choices."""
+"""Keep relay appearance and per-directory frontend trust separate from backend settings."""
 from contextlib import contextmanager, ExitStack
 import json
 import os
@@ -42,26 +42,54 @@ def _colors(settings):
     return colors  # AGY can omit the default scheme.
 
 
-def _save(path, colors):
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".appearance-")
+def _save(path, data):
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".preference-")
     try:
         with os.fdopen(fd, "w") as stream:
-            json.dump({_COMPLETE: True, **colors}, stream)
+            json.dump(data, stream)
         os.replace(tmp, path)
     finally:
         Path(tmp).unlink(missing_ok=True)
 
 
+def _identity(project):
+    try:
+        info = project.stat()
+    except OSError:
+        return None
+    if stat.S_ISDIR(info.st_mode):
+        return {"device": info.st_dev, "inode": info.st_ino}
+    return None
+
+
+def forget_trust(workspace):
+    """Remove only the current workspace's relay decision."""
+    try:
+        (workspace / "frontend-trust.json").unlink()
+    except FileNotFoundError:
+        return False
+    return True
+
+
 @contextmanager
-def track(root, folder):
+def track(root, folder, *, workspace=None, project=None):
     """Seed a fresh private home and observe only preferences changed in this session."""
     path = root / "relay" / "appearance.json"
     saved = _read(path) or {}
     previous = _colors(saved) if saved.get(_COMPLETE) is True else None
     cache = folder / "cache"
     cache.mkdir(mode=0o700, exist_ok=True)
+    # The workspace directory is keyed by the canonical project path. Check
+    # the directory identity as well in case the project was replaced.
+    identity = _identity(project) if project is not None and workspace is not None else None
+    marker = workspace / "frontend-trust.json" if identity else None
+    trusted = marker is not None and _read(marker) == identity
+    initial = dict(previous or {})
+    if trusted:
+        initial["trustedWorkspaces"] = [str(project)]
+    if previous is not None or trusted:
+        (folder / "settings.json").write_text(json.dumps(initial))
     if previous is not None:
-        (folder / "settings.json").write_text(json.dumps(previous))
         (cache / "onboarding.json").write_text(json.dumps({_COMPLETE: True}))
 
     # Pin both directories before the sandbox can rename or replace them.
@@ -84,7 +112,7 @@ def track(root, folder):
             # Closing an unchanged older session must not undo a newer choice.
             if current != previous:
                 try:
-                    _save(path, current)
+                    _save(path, {_COMPLETE: True, **current})
                 except OSError:
                     return True  # Keep chat usable and try again on exit.
                 previous = current
@@ -94,3 +122,13 @@ def track(root, folder):
         # until the initial choice is saved. Check later /theme edits at exit.
         yield capture if previous is None else None
         capture()
+        # Never copy an arbitrary trust list from the sandbox. Only remember
+        # AGY's new entry for this exact directory. An already-trusted window
+        # must not recreate a decision revoked while it was open.
+        if marker is not None and not trusted:
+            settings = _read("settings.json", directory=profile_fd) or {}
+            if settings.get("trustedWorkspaces") == [str(project)] and _identity(project) == identity:
+                try:
+                    _save(marker, identity)
+                except OSError:
+                    pass  # Missing trust storage leaves the next prompt enabled.

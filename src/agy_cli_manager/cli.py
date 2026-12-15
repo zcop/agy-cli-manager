@@ -195,6 +195,8 @@ def build_parser() -> argparse.ArgumentParser:
     ack.add_argument("--json", action="store_true")
     history = relay_commands.add_parser("history", help="List mapped workspace chats without copying history")
     history.add_argument("--json", action="store_true")
+    forget = relay_commands.add_parser("forget-trust", help="Ask for frontend trust again in the current folder")
+    forget.add_argument("--json", action="store_true")
     doctor = relay_commands.add_parser("doctor", help="Inspect prerequisites without starting the relay")
     doctor.add_argument("--json", action="store_true")
     startup = relay_commands.add_parser(
@@ -3222,6 +3224,16 @@ def main() -> int:
                           "Preview only. Use --apply to let all saved accounts access these conversations.")
             return 0
         if args.command == "relay":
+            if args.relay_command == "forget-trust":
+                from agy_cli_manager.relay.frontend_preferences import forget_trust
+                from agy_cli_manager.relay.server import workspace_dir
+
+                removed = forget_trust(workspace_dir(paths.root))
+                if args.json:
+                    print(json.dumps({"removed": removed}))
+                else:
+                    print("Relay trust cleared for this folder." if removed else "No saved relay trust for this folder.")
+                return 0
             if args.relay_command == "auto-start":
                 from agy_cli_manager.relay import autostart
 

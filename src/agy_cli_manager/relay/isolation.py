@@ -23,18 +23,22 @@ def sandbox_command(agy, scripts):
     return cmd
 
 
-def workspace_args(project: Path | None) -> list[str]:
-    """Mirror the backend directory name inside Bubblewrap, never its contents."""
-    if project is None:
-        return ["--dir", "/work", "--chdir", "/work"]
-
+def can_mirror(project: Path) -> bool:
     # Keep clear of existing mounts, symlinks, the private home and their
     # parents. In particular, /usr is a read-only view of the host.
     reserved = ("/app", "/bin", "/dev", "/etc", "/lib", "/lib64", "/proc", "/usr", "/home/frontend")
     name = str(project)
-    if (not project.is_absolute() or ".." in project.parts or not name.isprintable()
-            or name in ("/", "/home", "/tmp")
-            or any(project.is_relative_to(path) for path in reserved)):
+    return (project.anchor == "/" and ".." not in project.parts and name.isprintable()
+            and name not in ("/", "/home", "/tmp")
+            and not any(project.is_relative_to(path) for path in reserved))
+
+
+def workspace_args(project: Path | None) -> list[str]:
+    """Mirror the backend directory name inside Bubblewrap, never its contents."""
+    if project is None:
+        return ["--dir", "/work", "--chdir", "/work"]
+    name = str(project)
+    if not can_mirror(project):
         display = name if name.isprintable() else repr(name)
         return ["--setenv", "RELAY_BACKEND_DIR", display, "--dir", "/work", "--chdir", "/work"]
     return ["--dir", name, "--chdir", name]

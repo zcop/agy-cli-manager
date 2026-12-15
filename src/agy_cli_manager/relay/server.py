@@ -24,9 +24,9 @@ from agy_cli_manager.manager import (
     get_live_dir, resolve_agy_binary, require_feature, _model_quota_family, _quota_policy,
 )
 from agy_cli_manager.profile_history import MIGRATION, RESUME, history_home
-from .isolation import sandbox_command, workspace_args
+from .isolation import can_mirror, sandbox_command, workspace_args
 from .lifetime import RECOVERY, guard_frontend, start_worker
-from . import appearance, commands, continuation, coordination, graceful, quota, recovery, settings, switch_pause, titles
+from . import commands, continuation, coordination, frontend_preferences, graceful, quota, recovery, settings, switch_pause, titles
 from .quota import worker_environment
 from .sessions import Turn, TurnBlocked
 from .runtime import Registration
@@ -836,13 +836,17 @@ def run(binary, root, args, worker, *, keep_titles=False):
                 cmd.extend(["--setenv", "RELAY_INTERACTIVE", "1"])
             if keep_titles:
                 cmd.extend(["--setenv", "RELAY_TITLES", "1"])
+            directory = Path.cwd()
             cmd.extend(["--ro-bind", path, "/app/relay.sock", "--bind", str(profile), "/home/frontend",
                         "--ro-bind", str(profile / CONVERSATIONS), str(Path("/home/frontend") / CONVERSATIONS),
                         "--setenv", "HOME", "/home/frontend", "--setenv", "TERM", os.getenv("TERM", "xterm"),
-                        *workspace_args(Path.cwd() if snapshot else None), "--", "/usr/bin/python3", "-B",
+                        *workspace_args(directory if snapshot else None), "--", "/usr/bin/python3", "-B",
                         "/app/frontend.py", *args])
             if snapshot:
-                with appearance.track(root, (profile / CONVERSATIONS).parent) as first_setup:
+                # A fallback /work confirmation cannot identify the host folder.
+                project_path = directory if can_mirror(directory) else None
+                with frontend_preferences.track(root, (profile / CONVERSATIONS).parent,
+                                                workspace=state, project=project_path) as first_setup:
                     code = _run_frontend(cmd, hosts, first_setup=first_setup)
             else:
                 code = _run_frontend(cmd, hosts)

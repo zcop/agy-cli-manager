@@ -332,6 +332,9 @@ agy-cli-manager relay graceful --mode auto --wait hold --preview --json
   `completed_turns` and `pending_request`. `history` returns `conversations`.
   Review uncertain tool effects before acknowledgment. The command
   `relay acknowledge REQUEST_ID --json` returns `replayed: false`.
+- `relay forget-trust --json` clears the current folder's saved frontend
+  trust and reports whether a record was `removed`. It leaves backend
+  settings and chat history intact.
 - The preview reports `rule` and `matches` with `saved` set to false.
   `quota_source` is `family`, `pools` or `disabled`. With `pools`, use
   `quota_policy` for the effective threshold and selection. The family
