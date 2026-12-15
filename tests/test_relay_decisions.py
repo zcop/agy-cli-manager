@@ -209,6 +209,27 @@ for line in sys.stdin:
         self.assertEqual(chat.finish(reply), "")
         self.assertEqual("".join(frames), "Thinking\nTest marker\n\n· Reading demo.txt\n\nReady.")
 
+    def test_native_thought_stream_excludes_replay_and_preserves_answer_format(self):
+        worker = ACPWorker(self.root, idle_seconds=0)
+        self.addCleanup(worker.close)
+        frames, thoughts = [], []
+        chat = ChatStream(frames.append, thought_delta=thoughts.append)
+        _, reply = worker.run([self.fake_acp()], "demo", None, {"HOME": str(self.root), "PHASE": "activity"},
+                              timeout=3, emit=chat.emit, chat=chat)
+        self.assertEqual(thoughts, ["Test ", "marker"])
+        self.assertEqual(reply, "Ready.")
+        self.assertEqual("".join(frames) + chat.finish(reply), "· Reading demo.txt\n\nReady.")
+
+    def test_native_thought_is_bounded_and_never_counts_as_an_answer(self):
+        frames, thoughts = [], []
+        chat = ChatStream(frames.append, thought_delta=thoughts.append)
+        chat.thinking("x" * 8200 + "\x1b[2J")
+        self.assertTrue(all(len(part) <= 4096 for part in thoughts))
+        self.assertEqual("".join(thoughts), "x" * 8200 + r"\x1b[2J")
+        self.assertEqual(frames, [])
+        turn = Mock(saw_tool=False, tool_error=False)
+        self.assertEqual(chat.finish("", interactive_turn=turn), "AGY finished without a reply.")
+
     def test_full_stream_includes_all_acp_updates_only_for_the_selected_session(self):
         worker = ACPWorker(self.root, idle_seconds=0)
         self.addCleanup(worker.close)

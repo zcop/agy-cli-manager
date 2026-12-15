@@ -57,11 +57,14 @@ for line in sys.stdin:
         sys.exit(1)
     if prompt == "hang":
         time.sleep(15)
-    if prompt in ("progress", "empty", "whitespace", "failed-tool", "silent-tool", "streamed"):
+    if prompt in ("progress", "empty", "whitespace", "failed-tool", "silent-tool", "streamed", "thinking"):
         def step(kind, index, state, **kw):
             update = dict(step_type=kind, step_index=index, state=state, conversation_id=sid, **kw)
             print(json.dumps(dict(event="step_update", step_update=update)), flush=True)
         if prompt != "progress":
+            if prompt == "thinking":
+                step("thinking", 1, "ACTIVE", text_delta="Blue sample.")
+                step("agent_response", 2, "DONE", text_delta="Ready.")
             if prompt == "streamed":
                 step("agent_response", 1, "DONE", text_delta="Already delivered.")
             if prompt in ("silent-tool", "failed-tool"):
@@ -304,6 +307,29 @@ for line in sys.stdin:
             self.assertTrue(send("selected-model").endswith(" new-high"))
             row, = sessions.list_sessions(state / "sessions.sqlite")
             self.assertEqual(row["completed_turns"], 1)
+
+    def test_only_interactive_gateway_chat_sends_native_thoughts(self):
+        _, _, worker, config, ask = self.relay_setup()
+        worker.model_ids = ("demo-high",)
+        (manager.account_dir(self.paths, "test") / "models.tsv").write_text("demo-high\tDemo (High)\n")
+        for view, interactive in (("chat", True), ("full", True), ("compact", True), ("chat", False)):
+            with self.subTest(view=view, interactive=interactive):
+                worker.stream = view
+                config["show_notices"] = interactive
+                with closing(server._relay_hosts(self.root, worker, **config)) as hosts:
+                    next(hosts)
+                    frames = ask("thinking", selection={"model": "demo-high"})
+                Path(config["path"]).unlink()
+                thoughts = [event for event in frames if "thought" in event]
+                text = "".join(e.get("delta", e.get("final", "")) for e in frames if not e.get("thought"))
+                if view == "chat" and interactive:
+                    self.assertEqual(thoughts, [{"delta": "Blue sample.", "thought": True}])
+                else:
+                    self.assertEqual(thoughts, [])
+                if view == "full":
+                    self.assertIn("Thinking\nBlue sample.", text)
+                else:
+                    self.assertEqual(text, "Ready.")
 
     def test_replacement_resumes_selected_chat_only_after_new_input(self):
         profile, state, worker, config, ask = self.relay_setup()

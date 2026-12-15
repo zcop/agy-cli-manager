@@ -207,6 +207,20 @@ class FrontendPickerTests(unittest.TestCase):
             finally:
                 self.manager.close()
 
+    def test_only_explicit_thought_deltas_are_tagged_before_the_answer(self):
+        with ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(self.post, self.answer)
+            self.manager.recv(4096)
+            self.manager.sendall(b'{"delta":"Blue sample.","thought":true}\n'
+                                 b'{"delta":"Thinking of blue."}\n'
+                                 b'{"final":"Done.","thought":true}\n')
+            status, body = pending.result(timeout=2)
+        self.assertEqual(status, 200)
+        events = [json.loads(line[6:])["candidates"][0] for line in body.splitlines() if line]
+        self.assertEqual([e["content"]["parts"] for e in events], [
+            [{"text": "Blue sample.", "thought": True}], [{"text": "Thinking of blue."}], [{"text": "Done."}]])
+        self.assertEqual([e.get("finishReason") for e in events], [None, None, "STOP"])
+
     def test_waiting_for_terminal_confirmation_keeps_only_the_http_stream_alive(self):
         self.server.interactive = True
         data = json.dumps(self.answer).encode()

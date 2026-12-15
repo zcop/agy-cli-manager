@@ -385,10 +385,14 @@ agy-cli-manager relay settings --stream chat
 
 Use `agy-cli-manager relay run --stream full` for one diagnostic session.
 All three views keep your backend and failover choices. In offline tests
-with AGY 1.5.31, only the ACP backend sent thinking text. Chat and Full
-show it. To use ACP for one chat, run
-`agy-cli-manager relay run --decisions --stream chat`. This enables
-[decision forwarding](#tool-approvals) and requires manual resume after a switch.
+with AGY 1.5.31, only the ACP backend sent thinking text. **Chat** sends
+it to AGY's native thinking display. AGY controls how much you see.
+It can save this text in the temporary frontend history, but leaves it
+out of the answer and the next prompt. **Full** prints it as ordinary text.
+
+To use ACP for one chat, run `agy-cli-manager relay run --decisions --stream chat`.
+This enables [decision forwarding](#tool-approvals) and requires manual
+resume after a switch.
 
 Displaying an update cannot run or approve a tool. Print and JSON output
 keep their usual format. Long tool results and command lists can slow the

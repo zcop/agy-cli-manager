@@ -247,7 +247,7 @@ class Frontend(BaseHTTPRequestHandler):
                     self.wfile.write(("data: " + json.dumps({"candidates": [candidate]}) + "\n\n").encode())
                     self.server.pending_picker = (channel, picker)
                     return
-                self.wfile.write(encode_reply(text, final=final))
+                self.wfile.write(encode_reply(text, final=final, thought=event.get("thought") is True))
                 self.wfile.flush()
                 if final:
                     return

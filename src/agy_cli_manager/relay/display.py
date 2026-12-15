@@ -35,8 +35,9 @@ def _plain(value):
 
 
 class ChatStream:
-    def __init__(self, delta):
+    def __init__(self, delta, *, thought_delta=None):
         self.delta = delta
+        self.thought_delta = thought_delta
         self.streamed = []
         self.section = None
         self.gap = ""
@@ -76,9 +77,17 @@ class ChatStream:
         return fallback
 
     def thinking(self, text):
-        if isinstance(text, str) and text:
+        if not isinstance(text, str) or not text:
+            return
+        text = _plain(text)
+        if self.thought_delta:
+            # Native thoughts have their own display. Keep headings, spacing
+            # and answer deduplication independent of those parts.
+            for start in range(0, len(text), 4096):
+                self.thought_delta(text[start:start + 4096])
+        else:
             heading = "" if self.section == "thinking" else "Thinking\n"
-            self._send("thinking", heading + _plain(text))
+            self._send("thinking", heading + text)
 
     def update(self, kind, data):
         """Full view. Never encode backend operations as frontend function calls."""

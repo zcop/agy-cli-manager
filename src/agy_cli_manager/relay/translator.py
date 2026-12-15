@@ -98,13 +98,16 @@ def extract_prompt(body):
         raise ValueError("Invalid Gemini request") from exc
 
 
-def encode_reply(text, *, final=True):
+def encode_reply(text, *, final=True, thought=False):
     """Wrap one backend text fragment as a Gemini SSE event."""
     import json
 
+    part = {"text": text}
+    if thought and not final:
+        part["thought"] = True
     candidate = {
         "index": 0,
-        "content": {"role": "model", "parts": [{"text": text}]},
+        "content": {"role": "model", "parts": [part]},
     }
     if final:
         candidate["finishReason"] = "STOP"

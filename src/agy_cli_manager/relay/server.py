@@ -464,6 +464,9 @@ class Request(socketserver.StreamRequestHandler):
         def delta(text):
             self.wfile.write(json.dumps({"delta": text}).encode() + b"\n")
 
+        def thought_delta(text):
+            self.wfile.write(json.dumps({"delta": text, "thought": True}).encode() + b"\n")
+
         chat = ChatStream(delta)
 
         try:
@@ -528,6 +531,8 @@ class Request(socketserver.StreamRequestHandler):
                     if not resumed:
                         self._save_routes(first_turn=(front, request))
                     view = worker.stream if notices else None
+                    if view == "chat" and worker.model_ids:
+                        chat.thought_delta = thought_delta
                     back, reply = worker(prompt, None, turn=turn, images=images, emit=chat.emit if streaming else None,
                                          on_quiet=self._quiet_notice if notices else None,
                                          on_activity=chat.activity if view == "compact" else None,
