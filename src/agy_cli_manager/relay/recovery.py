@@ -95,7 +95,9 @@ def restore(path: Path, router: commands.Commands, opened: set[str], *, database
     if first := state["first_turn"]:
         if database is None:
             raise ValueError("Missing relay journal")
-        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+        # A killed writer can leave a rollback journal. SQLite needs write
+        # access to undo it before the SELECT. Never create a missing database.
+        with closing(sqlite3.connect(database.as_uri() + "?mode=rw", uri=True)) as db:
             committed = db.execute("""SELECT 1 FROM turns t JOIN sessions s
                                       ON t.front=s.front AND t.back=s.back
                                       WHERE t.front=? AND t.request=? AND t.completed IS NOT NULL""",

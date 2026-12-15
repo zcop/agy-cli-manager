@@ -2,6 +2,8 @@ from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -101,6 +103,34 @@ class RelayRecoveryTests(unittest.TestCase):
         recovery.save(self.path, self.router, {self.sid})
         with patch.object(recovery.os, "replace", side_effect=AssertionError):
             recovery.save(self.path, self.router, {self.sid})
+
+    def test_crashed_database_write_is_rolled_back_before_restoring_first_turn(self):
+        database = self.path.parent / "sessions.sqlite"
+        request = str(uuid4())
+        recovery.save(self.path, self.router, set(), first_turn=(self.sid, request))
+        opened = set()
+        with self.assertRaises(sqlite3.OperationalError):
+            recovery.restore(self.path, self.router, opened, database=database)
+        self.assertFalse(database.exists())
+        with closing(sqlite3.connect(database)) as db:
+            Turn(db, self.sid, request).begin("test")
+
+        # Force dirty pages to disk, then exit without committing or closing.
+        writer = """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("PRAGMA cache_size=1")
+db.execute("UPDATE turns SET completed='unfinished'")
+db.execute("INSERT INTO sessions VALUES ('spill', zeroblob(262144))")
+os._exit(0)
+"""
+        subprocess.run([sys.executable, "-B", "-c", writer, str(database)], check=True, timeout=5)
+        self.assertTrue(database.with_suffix(".sqlite-journal").exists())
+        recovery.restore(self.path, self.router, opened, database=database)
+        self.assertFalse(opened)
+        with closing(sqlite3.connect(database)) as db:
+            self.assertEqual(db.execute("SELECT request, completed FROM turns").fetchall(), [(request, None)])
+            self.assertEqual(db.execute("SELECT count(*) FROM sessions").fetchone(), (0,))
 
     def test_missing_or_invalid_snapshot_cannot_partially_restore(self):
         with self.assertRaises(FileNotFoundError):
