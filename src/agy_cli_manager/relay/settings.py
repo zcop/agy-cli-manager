@@ -7,6 +7,7 @@ from . import coordination
 
 
 DEFAULTS = {"failover": False, "continuation": "text"}
+DEFAULT_STREAM = "compact"
 MODES = ("off", "text", "tools")
 REQUIREMENTS = ("Failover needs Auto mode, auto-refresh, an enabled quota policy and shared history. "
                 "The manager checks that another account has quota before switching.")
@@ -18,23 +19,49 @@ def validate_task_timeout(seconds):
     return seconds
 
 
+def validate_stream(stream):
+    if stream not in ("compact", "full"):
+        raise ValueError("Choose compact or full for the chat stream.")
+    return stream
+
+
 def _validated(values):
-    if (not isinstance(values, dict) or values.keys() - {"task_timeout_seconds"} != DEFAULTS.keys()
+    if (not isinstance(values, dict) or values.keys() - {"task_timeout_seconds", "stream"} != DEFAULTS.keys()
             or type(values["failover"]) is not bool or values["continuation"] not in MODES):
         raise ValueError("Invalid relay launch settings.")
     result = values.copy()
-    # Keep the original on-disk and JSON format for unlimited sessions.
+    # Keep the original on-disk and JSON format for the default choices.
     if not validate_task_timeout(result.get("task_timeout_seconds", 0)):
         result.pop("task_timeout_seconds", None)
+    if validate_stream(result.get("stream", DEFAULT_STREAM)) == DEFAULT_STREAM:
+        result.pop("stream", None)
     return result
 
 
 def get_settings(state):
     """A partial or malformed record cannot opt a frontend into failover."""
     try:
-        return _validated(state.get("relay_settings", DEFAULTS))
+        saved = _validated(state.get("relay_settings", DEFAULTS))
     except ValueError:
         return DEFAULTS.copy()
+    options = state.get("relay_options", {})
+    if isinstance(options, dict) and options.keys() <= {"stream", "task_timeout_seconds"}:
+        try:
+            return _validated({**saved, **options})
+        except ValueError:
+            pass
+    return saved
+
+
+def store_settings(state, values):
+    # Beta 2 ignores failover if relay_settings contains any extra keys.
+    # Read older inline time limits above and move them on the next save.
+    saved = _validated(values)
+    state["relay_settings"] = {key: saved.pop(key) for key in DEFAULTS}
+    if saved:
+        state["relay_options"] = saved
+    else:
+        state.pop("relay_options", None)
 
 
 def configure(paths, *, reset=False, expected=None, **changes):
@@ -53,7 +80,8 @@ def configure(paths, *, reset=False, expected=None, **changes):
             raise ValueError("Relay settings changed elsewhere. Reopen with L before saving.")
         if reset:
             state.pop("relay_settings", None)
+            state.pop("relay_options", None)
         else:
-            state["relay_settings"] = _validated({**get_settings(state), **changes})
+            store_settings(state, {**get_settings(state), **changes})
         manager.save_state(paths, state)
         return get_settings(state)

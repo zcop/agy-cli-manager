@@ -1,4 +1,4 @@
-"""Read native AGY NDJSON without exposing internal reasoning or tool payloads."""
+"""Read native AGY NDJSON. Keep optional display events separate from replies."""
 from contextlib import contextmanager
 import json
 import os
@@ -173,7 +173,7 @@ def events(proc, timeout, peer=None, *, input_data=None, rpc_id=None, stop=None)
                         yield event
 
 
-def response(events, previous, turn=None, emit=None, *, on_activity=None):
+def response(events, previous, turn=None, emit=None, *, on_activity=None, on_update=None):
     sid = previous
     result = None
     failure = "unknown"
@@ -185,10 +185,16 @@ def response(events, previous, turn=None, emit=None, *, on_activity=None):
             checkpoint.observe(event)
         if event.get("event") == "error":
             failure = classify(event.get("error"))
+            if on_update and event.get("conversation_id", sid) == sid:
+                on_update("Error", {k: v for k, v in event.items() if k != "event"})
         elif "result" in event:
             if result is not None:
                 raise ValueError("Duplicate result")
             result = event["result"]
+            if on_update and (not sid or result.get("conversation_id", sid) == sid):
+                # The final answer is delivered once by the request handler.
+                details = {k: v for k, v in result.items() if k != "response" or result.get("status") != "SUCCESS"}
+                on_update("Result", details)
         elif event.get("event") == "init":
             initialized = str(UUID(event["conversation_id"]))
             if sid and initialized != sid:
@@ -196,18 +202,27 @@ def response(events, previous, turn=None, emit=None, *, on_activity=None):
             sid = initialized
             if turn:
                 turn.initialized(sid)
-        elif (emit or on_activity) and event.get("event") == "step_update":
+            if on_update:
+                on_update("Session", {k: v for k, v in event.items() if k != "event"})
+        elif (emit or on_activity or on_update) and event.get("event") == "step_update":
             step = event["step_update"]
             kind, state = step.get("step_type"), step.get("state")
+            current = sid and step.get("conversation_id") == sid and result is None
+            answer = kind == "agent_response" and state in ("ACTIVE", "DONE")
+            if current and on_update and not answer:
+                if kind == "thinking" and isinstance(step.get("text_delta"), str):
+                    on_update("thinking", step["text_delta"])
+                else:
+                    on_update(kind or "Step", {k: v for k, v in step.items()
+                                               if k not in ("conversation_id", "step_type")})
             if kind == "tool":
                 key = step.get("step_index")
-                if (sid and step.get("conversation_id") == sid and result is None
-                        and type(key) is int and key >= 0 and state in ("ACTIVE", "DONE", "ERROR")):
+                if current and type(key) is int and key >= 0 and state in ("ACTIVE", "DONE", "ERROR"):
                     activity.report(key, step.get("tool_name"), failed=state == "ERROR")
                 continue
-            if not emit or kind != "agent_response" or state not in ("ACTIVE", "DONE"):
+            if not answer:
                 continue
-            if not sid or step.get("conversation_id") != sid or result is not None:
+            if not current:
                 raise ValueError("Unexpected streaming session")
             text = step.get("text_delta")
             if state == "DONE":
@@ -218,8 +233,17 @@ def response(events, previous, turn=None, emit=None, *, on_activity=None):
                 active_text.clear()
             elif isinstance(text, str) and text:
                 active_text.append(text)
-            if isinstance(text, str) and text:
+            if emit and isinstance(text, str) and text:
                 emit(text)
+            if on_update:
+                # Preserve extra information without inserting a heading
+                # between every pair of assistant text fragments.
+                extra = {k: v for k, v in step.items()
+                         if k not in ("conversation_id", "step_index", "step_type", "state", "text_delta")}
+                if extra:
+                    on_update("Response", extra)
+        elif on_update and event.get("conversation_id", sid) == sid and result is None:
+            on_update(event.get("event") or "Update", {k: v for k, v in event.items() if k != "event"})
     if result is None and failure == "unknown":
         raise WorkerFailure("exited")
     if not result or result.get("status") != "SUCCESS":

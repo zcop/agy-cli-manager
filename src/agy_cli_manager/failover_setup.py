@@ -168,13 +168,14 @@ def _plan(paths, state, preset, changes):
         warnings.append("A paused switch stays paused. Check agy-cli-manager relay status.")
     proposed = dict(state, switch_mode=result["switch_mode"], quota_policy=policy)
     if flags["relay"]:
-        from .relay import rules
+        from .relay import rules, settings
         rule = dict(current["relay_rule"], mode="manual" if timing == "notify" else "auto",
                     threshold_percent=threshold, wait=WAIT[timing])
         proposed["relay_graceful"] = rules.validate(rule)
         mode = "tools" if values["include_tool_work"] else "text"
-        proposed["relay_settings"] = dict(current["relay_settings"], failover=failover,
-                                            continuation=mode if values["resume"] == "automatic" else "off")
+        launch = dict(current["relay_settings"], failover=failover,
+                      continuation=mode if values["resume"] == "automatic" else "off")
+        settings.store_settings(proposed, launch)
         if rule != current["relay_rule"] or policy != current["quota_policy"]:
             proposed.pop("relay_graceful_suppressed", None)
             pending = state.get("relay_graceful_pending")

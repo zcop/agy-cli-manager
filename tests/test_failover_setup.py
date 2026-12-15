@@ -94,13 +94,15 @@ class FailoverSetupTests(unittest.TestCase):
         manager.save_state(self.paths, state)
         return state
 
-    def test_changing_failover_preset_preserves_task_limit(self):
+    def test_changing_failover_preset_preserves_task_limit_and_chat_stream(self):
         state = self.profiles()
         state["relay_settings"] = dict(failover=False, continuation="off", task_timeout_seconds=1200)
+        state["relay_options"] = {"stream": "full"}
         manager.save_state(self.paths, state)
         self.assertTrue(configure(self.paths, "balanced", apply=True)["applied"])
-        self.assertEqual(manager.load_state(self.paths)["relay_settings"],
-                         dict(failover=True, continuation="text", task_timeout_seconds=1200))
+        saved = manager.load_state(self.paths)
+        self.assertEqual(saved["relay_settings"], dict(failover=True, continuation="text"))
+        self.assertEqual(saved["relay_options"], dict(task_timeout_seconds=1200, stream="full"))
 
     def test_balanced_updates_all_settings_once_without_changing_profiles(self):
         state = self.profiles()

@@ -312,12 +312,33 @@ for line in sys.stdin:
 
     def test_structured_client_receives_only_backend_text(self):
         _, _, worker, config, ask = self.relay_setup()
+        worker.stream = "full"
         config["show_notices"] = False
         (self.root / "proceed").touch()
         with closing(server._relay_hosts(self.root, worker, **config)) as hosts:
             next(hosts)
             frames = ask("progress")
         self.assertEqual(frames, [{"delta": "Checking.\n"}, {"delta": "Ready."}, {"delta": "\n"}, {"final": ""}])
+
+    def test_full_stream_stays_enabled_after_relay_restart(self):
+        _, _, worker, config, ask = self.relay_setup()
+        worker.stream = "full"
+        (self.root / "proceed").touch()
+        with closing(server._relay_hosts(self.root, worker, **config)) as hosts:
+            first = next(hosts)
+            first.kill()
+            first.wait(timeout=3)
+            next(hosts)
+            frames = ask("progress")
+        self.assertEqual(frames[-1], {"final": ""})
+        output = "".join(frame["delta"] for frame in frames[:-1])
+        self.assertIn("Relay restarted", output)
+        self.assertIn("read_file · ACTIVE", output)
+        self.assertIn("read_file · DONE", output)
+        self.assertIn('"Path": "private"', output)
+        self.assertIn('"output": "private"', output)
+        self.assertEqual(output.count("Ready."), 1)
+        self.assertNotIn("· File read", output)
 
     def test_replacement_preserves_intentional_stop(self):
         _, state, worker, config, ask = self.relay_setup()

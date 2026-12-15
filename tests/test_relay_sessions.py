@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from agy_cli_manager.manager import build_paths
 from agy_cli_manager.relay import server
+from agy_cli_manager.relay.display import ChatStream
 from agy_cli_manager.relay.sessions import Turn, TurnBlocked, acknowledge, list_sessions
 from agy_cli_manager.relay.stream import response
 from agy_cli_manager.relay.translator import encode_reply
@@ -106,6 +107,36 @@ class SessionTests(unittest.TestCase):
 
 
 class StreamingTests(unittest.TestCase):
+    def test_full_stream_shows_unknown_updates_and_large_results_as_inert_text(self):
+        sid = str(uuid4())
+        payload = "demo-" * 2500
+        events = [
+            dict(event="init", conversation_id=sid),
+            dict(event="extra", values=["one", "two"]),
+            dict(event="step_update", step_update=dict(step_type="tool", step_index=1, state="ACTIVE",
+                 conversation_id=str(uuid4()), tool_name="wrong-chat")),
+            dict(event="step_update", step_update=dict(step_type="tool", step_index=2, state="DONE",
+                 conversation_id=sid, tool_name="custom", tool_info=dict(output=payload))),
+            dict(event="step_update", step_update=dict(step_type="future", conversation_id=sid,
+                 text_delta="\x1b[2J\u202e", functionCall=dict(name="run_command"))),
+            dict(event="result", result=dict(status="SUCCESS", usage=dict(input_tokens=31),
+                                             conversation_id=sid, response="OK")),
+        ]
+        frames = []
+        chat = ChatStream(frames.append)
+        self.assertEqual(response(events, None, emit=chat.emit, on_update=chat.update), (sid, "OK"))
+        self.assertTrue(all(len(frame) <= 4096 for frame in frames))
+        text = "".join(frames)
+        self.assertNotIn("wrong-chat", text)
+        self.assertNotIn("\x1b", text)
+        self.assertNotIn("\u202e", text)
+        for part in ("one", "two", payload, "custom", "future", "run_command", "input_tokens"):
+            self.assertIn(part, text)
+        for frame in frames:
+            parts = json.loads(encode_reply(frame, final=False)[6:])["candidates"][0]["content"]["parts"]
+            self.assertEqual(parts, [{"text": frame}])
+        self.assertEqual(chat.finish("OK").strip(), "OK")
+
     def test_only_public_activity_labels_for_the_current_turn(self):
         sid = str(uuid4())
 

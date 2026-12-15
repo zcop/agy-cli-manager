@@ -94,7 +94,14 @@ class Frontend(BaseHTTPRequestHandler):
             return
         try:
             size = int(self.headers.get("Content-Length", "0"))
-            if not 0 < size <= 4_000_000:
+            # AGY echoes the displayed history with its next prompt and every
+            # picker answer. Full tool output can exceed the compact limit.
+            limit = 32 * 1024 * 1024 if getattr(self.server, "full_stream", False) else 4_000_000
+            if size > limit:
+                self.request_error("Chat history is too large for this request. Reopen AGY and resume the "
+                                   "backend chat. This request stayed local.")
+                return
+            if size <= 0:
                 raise ValueError
             raw = self.rfile.read(size)
             body = json.loads(raw)
@@ -263,6 +270,7 @@ def main():
         server.key = secrets.token_hex(32)
         server.model_ids = models
         server.interactive = interactive
+        server.full_stream = interactive and os.environ.pop("RELAY_FULL_STREAM", None) == "1"
         threading.Thread(target=server.serve_forever, daemon=True).start()
         url = f"http://127.0.0.1:{server.server_port}"
         env = dict(os.environ, DBUS_SESSION_BUS_ADDRESS="disabled:")
@@ -275,6 +283,8 @@ def main():
             # terminal, without rewriting AGY's output or touching its version.
             env["AGY_CLI_HIDE_ACCOUNT_INFO"] = "1"
             print("agy-cli-manager · Local relay · Quota  /relay usage", file=sys.stderr, flush=True)
+            if server.full_stream:
+                print("Full stream · Tool inputs and results may contain sensitive data.", file=sys.stderr, flush=True)
             if backend := env.pop("RELAY_BACKEND_DIR", None):
                 print(f"Backend project  {backend}", file=sys.stderr, flush=True)
         with frontend_logs(sys.argv[1:]) as (args, _):

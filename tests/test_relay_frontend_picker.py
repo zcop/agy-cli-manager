@@ -179,6 +179,34 @@ class FrontendPickerTests(unittest.TestCase):
             finally:
                 self.manager.close()
 
+    def test_long_full_history_is_not_resent_to_the_worker(self):
+        self.server.interactive = self.server.full_stream = True
+        self.server.pending_picker = None
+        self.answer["contents"] = [
+            {"role": "model", "parts": [{"text": "tool" * 1_000_000}]},
+            {"role": "user", "parts": [{"text": "<USER_REQUEST>\nNext\n</USER_REQUEST>"}]},
+        ]
+        data = json.dumps(self.answer).encode()
+        client, handler = socket.socketpair()
+        client.settimeout(3)
+        with (ThreadPoolExecutor(1) as pool, client, handler,
+              patch.object(socket.socket, "connect"), patch("socket.socket", return_value=self.channel)):
+            task = pool.submit(Frontend, handler, ("local", 0), self.server)
+            try:
+                client.sendall(b"POST /model:streamGenerateContent HTTP/1.0\r\nX-Goog-Api-Key: synthetic\r\n"
+                               + f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
+                message = self.manager.recv(4096)
+                self.assertEqual(json.loads(message)[:2], [self.sid, "Next"])
+                self.assertNotIn(b"tool", message)
+                self.manager.sendall(b'{"final":"Done"}\n')
+                task.result(timeout=2)
+                handler.shutdown(socket.SHUT_WR)
+                with HTTPResponse(client) as response:
+                    response.begin()
+                    self.assertEqual(response.read(), encode_reply("Done"))
+            finally:
+                self.manager.close()
+
     def test_waiting_for_terminal_confirmation_keeps_only_the_http_stream_alive(self):
         self.server.interactive = True
         data = json.dumps(self.answer).encode()

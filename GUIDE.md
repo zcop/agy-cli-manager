@@ -407,8 +407,9 @@ Run `agy-cli-manager relay status`. With one relay chat, expect `frontends 1`.
 In chat, use `/relay usage` for saved quota or `/relay usage refresh` for
 a live check. Use `/relay switch` to request a switch and `/relay help`
 to list commands.
-Tasks run without a time limit by default. Press `L` in the dashboard to
-set a [task time limit](docs/RELAY.md#task-time-limit). Approvals can wait.
+Press `L` in the dashboard to choose a [chat stream](docs/RELAY.md#chat-stream)
+or set a [task time limit](docs/RELAY.md#task-time-limit).
+Tasks and approvals can wait indefinitely by default.
 See [tool approvals](docs/RELAY.md#tool-approvals) if you need to review
 tool requests inside AGY.
 

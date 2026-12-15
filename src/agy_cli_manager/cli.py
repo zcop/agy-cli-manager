@@ -94,6 +94,11 @@ No service, firewall change, shell hook or sudo request is part of relay run."""
 IDLE_CHATS = "Idle and finished chats wait for your next message."
 TOOL_WARNING = "AGY may repeat an action. Recommended only for tasks safe to repeat."
 TASK_TIMEOUT_HELP = "Limit work per prompt in seconds. Use 0 for no limit. The clock pauses for questions and approvals."
+STREAM_COMPACT = "Compact shows replies and tool labels."
+STREAM_WARNING = "Full can expose sensitive tool inputs and outputs."
+STREAM_THINKING = "Use --decisions with Full to see thinking text when AGY provides it."
+STREAM_HELP = (f"Interactive chats only. {STREAM_COMPACT} "
+               f"{STREAM_WARNING} {STREAM_THINKING} Print and JSON output stay unchanged.")
 RESUME_HELP = """After failover
   Manual resume      You decide when to resume an interrupted chat.
   Automatic resume   The relay sends 'continue' once to each eligible chat
@@ -227,6 +232,7 @@ def build_parser() -> argparse.ArgumentParser:
                                 help="Switch on a verified AGY quota error (default off)")
     _resume_arguments(relay_settings)
     relay_settings.add_argument("--task-timeout-seconds", type=int, metavar="N", help=TASK_TIMEOUT_HELP)
+    relay_settings.add_argument("--stream", choices=("compact", "full"), help=STREAM_HELP)
     relay_settings.add_argument("--reset", action="store_true", help="Restore defaults and turn off failover")
     relay_settings.add_argument("--json", action="store_true", help="Print saved defaults as JSON")
     graceful = relay_commands.add_parser(
@@ -259,6 +265,8 @@ def build_parser() -> argparse.ArgumentParser:
                            help="Keep the backend warm between turns (default 300, 0 launches per turn)")
     relay_run.add_argument("--task-timeout-seconds", type=int, metavar="N",
                            help="Override the saved limit for this launch. " + TASK_TIMEOUT_HELP)
+    relay_run.add_argument("--stream", choices=("compact", "full"),
+                           help="Override the saved chat stream for this launch. " + STREAM_HELP)
     relay_run.add_argument("--failover", action=argparse.BooleanOptionalAction,
                            help="Override the saved failover setting for this launch (default off)")
     _resume_arguments(relay_run)
@@ -2138,16 +2146,22 @@ def _dashboard_relay_action(stdscr, paths, key) -> str:
 
     values = settings.get_settings(state)
     active = state.get("active")
+    stream = values.get("stream", settings.DEFAULT_STREAM)
     rows = [
         ("Project folder   " + str(Path.cwd()), "label"),
         ("Active account   " + active, "active") if active else
         ("No active account. Use Accounts to sign in or activate a profile before sending prompts.", "warn"),
         ("Quota failover   " + ("On, requires an eligible standby" if values["failover"] else "Off"), "info"),
         ("Task time limit  " + _task_limit_label(values.get("task_timeout_seconds", 0)), "info"),
+        ("Chat stream      " + stream.capitalize(), "info"),
         ("", "muted"),
+    ]
+    if stream == "full":
+        rows.append((STREAM_WARNING, "warn"))
+    rows.extend([
         ("Use a trusted folder. AGY can run tools, edit files and send project context to Google.", "warn"),
         ("Enter /quit in AGY to return to this dashboard.", "info"),
-    ]
+    ])
     if not dashboard_dialog.show(stdscr, "Start AGY with relay", rows, _severity_attr, action="Start chat"):
         return "Chat launch cancelled."
 
@@ -2168,7 +2182,8 @@ def _relay_settings_dashboard(stdscr, paths) -> str:
     from agy_cli_manager.relay import settings
 
     saved = settings.configure(paths)
-    original = {"task_timeout_seconds": 0, **saved}
+    original = {"task_timeout_seconds": 0, "stream": settings.DEFAULT_STREAM, **saved}
+    stream = original["stream"]
     timeout = original["task_timeout_seconds"]
     limits = sorted({0, 300, 900, 1800, 3600, 7200, 14400, timeout})
     enabled = original["failover"]
@@ -2177,7 +2192,7 @@ def _relay_settings_dashboard(stdscr, paths) -> str:
     selected = 0
     while True:
         mode = ("tools" if include_tools else "text") if automatic else "off"
-        draft = {"failover": enabled, "continuation": mode, "task_timeout_seconds": timeout}
+        draft = {"failover": enabled, "continuation": mode, "task_timeout_seconds": timeout, "stream": stream}
         height, width = stdscr.getmaxyx()
         stdscr.erase()
         title = "Relay Settings | New sessions" + (" | Unsaved" if draft != original else "")
@@ -2193,13 +2208,18 @@ def _relay_settings_dashboard(stdscr, paths) -> str:
         fields = [failover, f"After failover  {action}"]
         if automatic:
             fields.append(f"  [{'x' if include_tools else ' '}] Include tasks that used tools")
+        timeout_row = len(fields)
         fields.append("Task time limit " + _task_limit_label(timeout))
+        stream_row = len(fields)
+        fields.append("Chat stream     " + stream.capitalize())
         for i, label in enumerate(fields):
             mark = ">" if selected == i else " "
             _safe_addstr(stdscr, 2 + i, 0, f"{mark} {label}",
                          _severity_attr("selected" if selected == i else "info"))
 
-        if selected == len(fields) - 1:
+        if selected == stream_row:
+            tips = [STREAM_COMPACT, STREAM_WARNING, STREAM_THINKING, "Print and JSON output stay unchanged."]
+        elif selected == timeout_row:
             tips = ["Left/Right changes the time allowed for each prompt.",
                     "The clock pauses for questions and approvals.",
                     "At the limit, the relay stops the task. Review any tool actions before retrying."]
@@ -2214,7 +2234,7 @@ def _relay_settings_dashboard(stdscr, paths) -> str:
         buttons = (("[D Defaults]", ord("d")), ("[S Save]", ord("s")), ("[Esc Cancel]", 27))
         y = 3 + len(fields)
         for tip in tips:
-            style = "warn" if tip == TOOL_WARNING else "muted"
+            style = "warn" if tip in (TOOL_WARNING, STREAM_WARNING) else "muted"
             for line in textwrap.wrap(tip, max(1, width - 1)) or [""]:
                 if y >= height - 1:
                     break
@@ -2255,7 +2275,10 @@ def _relay_settings_dashboard(stdscr, paths) -> str:
                 enabled = not enabled
             elif selected == 1:
                 automatic = not automatic if key == ord(" ") else key == curses.KEY_RIGHT
-            elif selected == len(fields) - 1:
+            elif selected == stream_row:
+                full = stream == "compact" if key == ord(" ") else key == curses.KEY_RIGHT
+                stream = "full" if full else "compact"
+            elif selected == timeout_row:
                 step = -1 if key == curses.KEY_LEFT else 1
                 timeout = limits[(limits.index(timeout) + step) % len(limits)]
             else:
@@ -2265,6 +2288,7 @@ def _relay_settings_dashboard(stdscr, paths) -> str:
             automatic = settings.DEFAULTS["continuation"] != "off"
             include_tools = settings.DEFAULTS["continuation"] == "tools"
             timeout = 0
+            stream = settings.DEFAULT_STREAM
             selected = 0
         elif key in (ord("s"), ord("S")):
             if draft == original:
@@ -3302,6 +3326,8 @@ def main() -> int:
                     changes["failover"] = args.failover == "on"
                 if args.task_timeout_seconds is not None:
                     changes["task_timeout_seconds"] = args.task_timeout_seconds
+                if args.stream is not None:
+                    changes["stream"] = args.stream
                 mode = _resume_mode(args)
                 if mode is not None:
                     changes["continuation"] = mode
@@ -3310,7 +3336,12 @@ def main() -> int:
                     print(json.dumps(values, indent=2))
                 else:
                     mode = values["continuation"]
+                    stream = values.get("stream", settings.DEFAULT_STREAM)
                     print("Relay settings for new sessions")
+                    print("Chat stream    ", stream.capitalize())
+                    if stream == "full":
+                        print("  " + STREAM_WARNING)
+                        print("  " + STREAM_THINKING)
                     print("Task time limit", _task_limit_label(values.get("task_timeout_seconds", 0)))
                     print("  The clock pauses for questions and approvals.\n")
                     print("Failover       ", "on" if values["failover"] else "off")
@@ -3437,6 +3468,8 @@ def main() -> int:
                 options["worker_idle_seconds"] = args.worker_idle_seconds
             if args.task_timeout_seconds is not None:
                 options["task_timeout_seconds"] = args.task_timeout_seconds
+            if args.stream is not None:
+                options["stream"] = args.stream
             return run_relay(forwarded[1:] if forwarded[:1] == ["--"] else forwarded, root=paths.root, **options)
         if args.command is None:
             if not get_features(paths)["dashboard"]:

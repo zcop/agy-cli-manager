@@ -366,6 +366,32 @@ stays independent. Use `agy-cli-manager relay settings --reset` to turn
 failover off and restore the defaults. See the
 [command reference](REFERENCE.md#relay-launch-defaults) for JSON output.
 
+### Chat stream
+
+In **Relay settings → Chat stream**, choose what appears in interactive chats.
+
+- **Compact** (default) shows replies and short labels like `· Web search`.
+- **Full** adds the backend's updates as text. These include tool arguments,
+  results, command lists, chat titles, usage and any thinking text AGY emits.
+  Tool output can reveal secrets and file contents to anyone viewing the chat.
+
+Save Full for new chats, or override it for a single launch.
+
+```bash
+agy-cli-manager relay settings --stream full
+agy-cli-manager relay run --stream compact
+```
+
+Full keeps your backend and failover choices. AGY 1.5.31's standard backend
+can summarize a file read as a line count and size. In offline tests, only
+the ACP backend sent thinking text. To use ACP for one chat, run
+`agy-cli-manager relay run --decisions --stream full`. This enables
+[decision forwarding](#tool-approvals) and requires manual resume after a switch.
+
+Displaying an update cannot run or approve a tool. Print and JSON output
+keep their usual format. Long tool results and command lists can slow the
+display and fill the frontend history sooner.
+
 ### Task time limit
 
 **Unlimited** is the default. After five minutes without a backend update,
@@ -525,16 +551,12 @@ sensitive. A crash or redirect can prevent a rename from being saved.
 
 ## Tool approvals
 
-Interactive chats stream AGY's replies and short activity lines such as
-`· Web search` and `· File read`. These lines describe backend activity.
-They omit arguments and tool output. Print and JSON clients skip them.
-
 **Plan mode is unavailable.** The relay rejects `--mode`, `--sandbox`,
 `--settings`, `--agent` and permission overrides such as
 `--dangerously-skip-permissions` before launch. The active saved profile
 controls backend permissions. Already allowed operations can run without
-a picker. A headless tool request can be
-denied even when AGY returns an empty success response. Check the result.
+a picker. A headless tool request can be denied even when AGY returns an
+empty success response. Check the result.
 
 Use `agy-cli-manager relay run --decisions` for experimental approval and
 question forwarding. The frontend can display sensitive tool arguments.
@@ -553,7 +575,8 @@ An old approval cannot authorize a replacement worker.
 
 Decision mode accepts up to four inline PNG or JPEG images with a regular
 text prompt, totaling 2 MiB decoded. The complete request including history
-must fit within 4,000,000 bytes. The backend may save and send images to Google.
+must fit within 4,000,000 bytes, or 32 MiB in interactive Full mode.
+The backend may save and send images to Google.
 Interactive image paste and live Google tool approvals remain unverified.
 
 ## Recovery

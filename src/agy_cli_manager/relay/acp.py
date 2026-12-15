@@ -24,7 +24,7 @@ class ACPWorker(PersistentWorker):
         if len(data) > 4096 or write_input(self.proc, data) != len(data):
             raise ValueError("Could not deliver ACP answer")
 
-    def _exchange(self, prompt, previous, timeout, turn, emit, peer, on_activity):
+    def _exchange(self, prompt, previous, timeout, turn, emit, peer, on_activity, on_update):
         timer = TurnTimer.for_worker(timeout)
         activity = ToolActivity(on_activity)
         stop = getattr(turn, "stop", None)
@@ -34,6 +34,35 @@ class ACPWorker(PersistentWorker):
         seen = set()
         calls = {}
         denied = False
+        message = None
+
+        def display_update(update, *, live):
+            nonlocal message
+            kind = update["sessionUpdate"]
+            fields = {k: v for k, v in update.items() if k != "sessionUpdate"}
+            content = fields.get("content")
+            if (kind in ("agent_thought_chunk", "agent_message_chunk") and isinstance(content, dict)
+                    and content.get("type") == "text" and isinstance(content.get("text"), str)):
+                fields.pop("content")
+                # The same message ID is repeated on every token. Show it
+                # once before the message so text chunks stay contiguous.
+                current = (kind, fields.get("messageId"))
+                if current == message:
+                    fields.pop("messageId", None)
+                message = current
+                extra = {k: v for k, v in content.items() if k not in ("type", "text")}
+                if extra:
+                    fields["content"] = extra
+                if fields:
+                    on_update(kind, fields)
+                if kind == "agent_thought_chunk":
+                    on_update("thinking", content["text"])
+                elif not live or questions:
+                    # Normal live assistant text already goes through emit().
+                    on_update(kind, content["text"])
+                return
+            message = None
+            on_update(kind, fields)
 
         def rpc(method, **params):
             nonlocal denied
@@ -42,11 +71,14 @@ class ACPWorker(PersistentWorker):
             data = json.dumps(request).encode() + b"\n"
             missing = object()
             result = missing
+            starting = []
             for event in events(self.proc, timer, peer, input_data=data, rpc_id=self.sequence, stop=stop):
                 if "method" not in event:
                     if event.get("id") != self.sequence or result is not missing:
                         raise ValueError("Unexpected ACP reply")
                     if "error" in event:
+                        if on_update and method == "session/prompt":
+                            on_update("Error", event["error"])
                         raise WorkerFailure(classify(event["error"]))
                     result = event["result"]
                     continue
@@ -78,11 +110,21 @@ class ACPWorker(PersistentWorker):
                     timer.check()
                     decisions.check_active(peer, stop, self.proc)
                     self._respond({"id": event["id"], "result": {"outcome": outcome}})
-                elif method == "session/prompt" and event["method"] == "session/update":
+                elif event["method"] == "session/update":
+                    if method != "session/prompt":
+                        # Never interpret setup or replay events as new tool
+                        # calls or decisions. Verify the chat before display.
+                        if on_update and method == "session/new":
+                            starting.append(payload)
+                        elif on_update and sid and payload.get("sessionId") == sid:
+                            display_update(payload["update"], live=False)
+                        continue
                     if payload.get("sessionId") != sid:
                         raise ValueError("Wrong ACP session")
                     update = payload["update"]
                     kind = update["sessionUpdate"]
+                    if on_update:
+                        display_update(update, live=True)
                     if kind == "tool_call":
                         args = update.get("rawInput", update.get("args"))
                         if update["toolCallId"] in calls:
@@ -106,10 +148,19 @@ class ACPWorker(PersistentWorker):
                             text.append(chunk)
                             if emit and chunk:
                                 emit(chunk)
+                elif on_update and sid and payload.get("sessionId") == sid:
+                    on_update(event["method"], payload)
             if result is missing:
                 raise WorkerFailure("exited")
             if not isinstance(result, dict):
                 raise WorkerFailure("unknown")
+            if starting:
+                created = str(UUID(result["sessionId"]))
+                for payload in starting:
+                    if payload.get("sessionId") == created:
+                        display_update(payload["update"], live=False)
+            if on_update and method == "session/prompt":
+                on_update("Result", result)
             return result
 
         if self.sid is None:

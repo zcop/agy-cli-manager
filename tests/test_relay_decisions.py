@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from agy_cli_manager.relay import coordination, decisions, runtime, stream
 from agy_cli_manager.relay.acp import ACPWorker
+from agy_cli_manager.relay.display import ChatStream
 from agy_cli_manager.relay.quota import WorkerFailure
 
 CALL = {"name": "demo", "rawInput": {"operation": "preview"}}
@@ -143,17 +144,27 @@ for line in sys.stdin:
     request = json.loads(line)
     if phase == "eof":
         sys.exit(1)
+    if phase == "activity" and request["method"] == "session/new":
+        for owner, name in [(str(uuid4()), "wrong-chat"), (sid, "demo-command")]:
+            send(method="session/update", params=dict(sessionId=owner,
+                 update=dict(sessionUpdate="available_commands_update", availableCommands=[dict(name=name)])))
     if request["method"] != "session/prompt":
         send(id=request["id"], result=dict(sessionId=sid))
         continue
     if phase == "activity":
         def update(kind, **kwargs):
             send(method="session/update", params=dict(sessionId=sid, update=dict(sessionUpdate=kind, **kwargs)))
+        update("usage_update", used=31, size=100)
+        update("agent_thought_chunk", messageId="step-1", content=dict(type="text", text="Test "))
+        update("agent_thought_chunk", messageId="step-1", content=dict(type="text", text="marker"))
         update("tool_call", toolCallId="test", name="read_file", title="private", rawInput=dict(path="private"),
                status="in_progress")
         update("tool_call_update", toolCallId="test", status="in_progress")
         update("tool_call_update", toolCallId="test", status="completed", rawOutput="private")
-        update("agent_message_chunk", content=dict(type="text", text="Ready."))
+        update("session_info_update", title="Demo title")
+        update("future_update", value="new information")
+        update("agent_message_chunk", messageId="step-3", content=dict(type="text", text="Rea"))
+        update("agent_message_chunk", messageId="step-3", content=dict(type="text", text="dy."))
         send(id=request["id"], result=dict(stopReason="end_turn"))
         continue
     ask = phase == "question" or (phase == "review" and request["params"]["prompt"][0]["text"] != "Green")
@@ -181,8 +192,29 @@ for line in sys.stdin:
         frames = []
         _, result = worker.run([self.fake_acp()], "demo", None, {"HOME": str(self.root), "PHASE": "activity"},
                                timeout=3, emit=frames.append, on_activity=frames.append)
-        self.assertEqual(frames, ["File read", "Ready."])
+        self.assertEqual(frames, ["File read", "Rea", "dy."])
         self.assertEqual(result, "Ready.")
+
+    def test_full_stream_includes_all_acp_updates_only_for_the_selected_session(self):
+        worker = ACPWorker(self.root, idle_seconds=0)
+        self.addCleanup(worker.close)
+        frames = []
+        chat = ChatStream(frames.append)
+        _, reply = worker.run([self.fake_acp()], "demo", None, {"HOME": str(self.root), "PHASE": "activity"},
+                              timeout=3, emit=chat.emit, on_update=chat.update)
+        self.assertEqual(reply, "Ready.")
+        self.assertEqual(chat.finish(reply), "")
+        text = "".join(frames)
+        self.assertNotIn("wrong-chat", text)
+        self.assertEqual(text.count("Ready."), 1)
+        self.assertEqual(text.count("step-1"), 1)
+        self.assertEqual(text.count("step-3"), 1)
+        self.assertEqual(text.count("in_progress"), 2)
+        for value in ("demo-command", "usage_update", "31", "Thinking\nTest marker", "read_file", "rawInput",
+                      "completed", "rawOutput", "private", "Demo title", "future_update", "new information",
+                      "end_turn"):
+            self.assertIn(value, text)
+        self.assertLess(text.index("Test marker"), text.index("read_file"))
 
     def test_overnight_decisions_do_not_consume_the_active_task_limit(self):
         binary = self.fake_acp()

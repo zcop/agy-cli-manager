@@ -99,6 +99,9 @@ class RelaySettingsTests(unittest.TestCase):
             self.assertIn("Automatic resume", output)
             self.assertIn("--include-tool-work", output)
             self.assertIn("--task-timeout-seconds N", output)
+            self.assertIn("--stream {compact,full}", output)
+            self.assertIn(cli.STREAM_WARNING, " ".join(output.split()))
+            self.assertIn(cli.STREAM_THINKING, " ".join(output.split()))
             self.assertIn("Idle and finished chats wait", output)
             self.assertIn("AGY may repeat an action", output)
 
@@ -125,10 +128,52 @@ class RelaySettingsTests(unittest.TestCase):
         state = manager.load_state(self.paths)
         for invalid in ({"failover": True}, {"failover": 1, "continuation": "tools"},
                         {"failover": True, "continuation": "unknown"},
+                        {"failover": True, "continuation": "tools", "stream": True},
+                        {"failover": True, "continuation": "tools", "stream": "unknown"},
                         {"failover": True, "continuation": "tools", "task_timeout_seconds": True}):
             with self.subTest(invalid=invalid):
                 manager.save_state(self.paths, dict(state, relay_settings=invalid))
                 self.assertEqual(self.settings(), self.defaults)
+
+    def test_chat_stream_is_opt_in_and_preserves_other_settings(self):
+        saved = self.settings("--task-timeout-seconds", "75", "--failover", "on")
+        self.assertIn("Compact", self.invoke("settings"))
+        self.assertEqual(self.settings("--stream", "full"), dict(saved, stream="full"))
+        text = self.invoke("settings")
+        self.assertIn(cli.STREAM_WARNING, text)
+        self.assertIn(cli.STREAM_THINKING, text)
+        self.reject("settings", "--stream", "unknown")
+        self.reject("settings", "--reset", "--stream", "compact")
+        self.assertEqual(self.settings(), dict(saved, stream="full"))
+        self.assertEqual(self.settings("--stream", "compact"), saved)
+        state = manager.load_state(self.paths)
+        self.assertEqual(state["relay_settings"], dict(failover=True, continuation="text"))
+        self.assertEqual(state["relay_options"], dict(task_timeout_seconds=75))
+        self.settings("--stream", "full")
+        self.assertEqual(self.settings("--reset"), self.defaults)
+        self.assertNotIn("relay_options", manager.load_state(self.paths))
+
+    def test_display_options_can_never_authorize_a_switch(self):
+        for invalid in ({"failover": True}, {"stream": "unknown"}, {"stream": "full", "continuation": "tools"}):
+            state = dict(relay_options=invalid)
+            self.assertEqual(settings.get_settings(state), self.defaults)
+            state["relay_settings"] = dict(failover=True, continuation="text")
+            self.assertEqual(settings.get_settings(state), state["relay_settings"])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux relay")
+    def test_chat_stream_override_keeps_the_chosen_backend_and_saved_setting(self):
+        self.assertEqual(self.launch_worker().stream, "compact")
+        saved = self.settings("--failover", "on", "--stream", "full")
+        worker = self.launch_worker()
+        self.assertEqual(worker.stream, "full")
+        self.assertFalse(worker.decisions)
+        self.assertEqual(self.launch(), (True, "text"))
+        self.assertEqual(self.launch_worker("--stream", "compact").stream, "compact")
+        worker = self.launch_worker("--decisions", "--stream", "full")
+        self.assertTrue(worker.decisions)
+        self.assertEqual(worker.stream, "full")
+        self.reject("run", "--stream", "unknown")
+        self.assertEqual(self.settings(), saved)
 
     def test_task_limit_preserves_failover_and_zero_restores_unlimited(self):
         old = self.settings("--failover", "on", "--continuation", "tools")
@@ -265,3 +310,24 @@ class RelaySettingsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed elsewhere"):
             settings.configure(self.paths, expected=original, failover=True, continuation="off")
         self.assertEqual(self.settings(), saved)
+
+    def test_dashboard_chat_stream_save_cancel_and_defaults(self):
+        manager.update_features(self.paths, {"log-watch": False, "auto-refresh": False})
+        select = [ord("l")] + [ord("j")] * 4
+        text = self.dashboard(*select, cli.curses.KEY_RIGHT, 27, ord("q"))
+        self.assertIn("Chat stream     Compact", text)
+        self.assertIn("Chat stream     Full", text)
+        self.assertIn(cli.STREAM_WARNING, text)
+        self.assertIn(cli.STREAM_THINKING, text)
+        narrow = self.dashboard(*select, cli.curses.KEY_LEFT, 27, ord("q"), size=(14, 42))
+        self.assertIn(cli.STREAM_THINKING, " ".join(narrow.split()))
+        self.assertNotIn("Chat stream     Full", narrow)
+        self.assertEqual(self.settings(), self.defaults)
+        self.dashboard(*select, ord(" "), ord("s"), ord("q"))
+        self.assertEqual(self.settings(), dict(self.defaults, stream="full"))
+        self.settings("--continuation", "manual", "--task-timeout-seconds", "75")
+        self.dashboard(*select[:-1], cli.curses.KEY_LEFT, ord("s"), ord("q"))
+        self.assertEqual(self.settings(), dict(failover=False, continuation="off", task_timeout_seconds=75))
+        self.settings("--stream", "full")
+        self.dashboard(ord("l"), ord("d"), ord("s"), ord("q"))
+        self.assertEqual(self.settings(), self.defaults)
