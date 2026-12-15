@@ -10,6 +10,7 @@ profiles are **standbys** you can switch to.
 | I want to… | Where to go |
 | --- | --- |
 | See how much quota I have left | [Check usage](#check-usage) or [open the dashboard](#dashboard) |
+| Keep checking quota after I close the terminal | [Detach the dashboard](#keep-monitoring-in-the-background) |
 | Choose a different Google account | [Add a second account](#add-a-second-account) and [switch accounts](#switch-accounts) |
 | Switch automatically when quota runs low | [Set up failover](#set-up-failover) |
 | Keep my chat open through a switch on Linux | [Use the relay](#keep-your-chat-open-with-the-linux-relay) |
@@ -145,7 +146,8 @@ Run `agy-cli-manager` in a terminal. After the walkthrough, look for
 3. Press **Tab to open the menu**. Use ←/→ to move between menus, ↑/↓ to
    choose an action and Enter to run it. **Esc closes the menu.** If you
    opened a menu with a function key, press that key again to close it.
-4. Press `Q` on the main screen to return to your terminal.
+4. On the main screen, press `Q` to quit or `Ctrl+D` to
+   [keep monitoring in the background](#keep-monitoring-in-the-background) on Unix.
 
 **With the menu closed, Enter activates the highlighted account.**
 Close ordinary AGY sessions before switching.
@@ -167,10 +169,36 @@ These keys also work with the menu closed.
 
 </details>
 
-The dashboard redraws local data every 5, 10, 15 or 30 seconds. While open,
-it can also check usage with Google, normally every 30 minutes per account,
+The dashboard redraws local data every 5, 10, 15 or 30 seconds. The manager
+can also check usage with Google, normally every 30 minutes per account,
 even in Manual mode. To turn off **auto-refresh**, press `G`, highlight
 the feature, press Space to uncheck it and save with `S`.
+
+### Keep monitoring in the background
+
+Press **Ctrl+D** on the main screen and wait for the detached message
+before closing the terminal. The manager finishes any current usage check
+and keeps running under your user account. Run **`agy-cli-manager`** again
+to reopen the dashboard with your selection, sort order, details page and
+redraw interval. Press **Q** there to stop monitoring and quit.
+
+You can also start and check the monitor without opening the dashboard.
+
+```bash
+agy-cli-manager monitor start
+agy-cli-manager monitor status
+```
+
+To stop it from the terminal, run `agy-cli-manager monitor stop`.
+An open dashboard can take over the checks, so close it with `Q` if you
+want all scheduled checks to stop. Use the same `--root` each time if you
+chose a custom manager directory.
+
+The monitor follows your [feature settings](#optional-features) for
+`auto-refresh` and `log-watch` and your existing Manual or Auto policy.
+It works with the relay disabled. It needs no `sudo`, systemd setup or
+network listener. It stops at reboot, and some systems end user processes
+at logout. Run `agy-cli-manager monitor status` after signing back in to check.
 
 ## Add a second account
 
@@ -244,14 +272,15 @@ To allow automatic switches on future checks, run
 agy-cli-manager switch-mode auto
 ```
 
-Keep the dashboard open for scheduled checks. To apply the rule to saved
+Keep the dashboard open or [detach it](#keep-monitoring-in-the-background)
+for scheduled checks. To apply the rule to saved
 readings **now**, run `agy-cli-manager ensure-active`. After a switch, check
 `agy-cli-manager current` and restart AGY. To stop automatic switching, run
 `agy-cli-manager switch-mode manual`.
 
 ### Watch for exhaustion in standalone AGY
 
-Between quota checks, the dashboard watches for new `Individual quota reached`
+Between quota checks, the dashboard or background monitor watches for new `Individual quota reached`
 entries in AGY logs. In Auto mode these can trigger a switch. Keep
 `log-watch` and the quota policy enabled.
 

@@ -52,6 +52,28 @@ Use `switch_runtime.status` to coordinate callers after a failover.
 If `pending_relay_switch` is set, pause work until an operator confirms the
 active profile with `agy-cli-manager switch NAME`. See [relay recovery](RELAY.md).
 
+## Manage background checks
+
+On Unix, `agy-cli-manager monitor start --json` starts the
+[background monitor](../GUIDE.md#keep-monitoring-in-the-background) for this
+manager root. A second start returns the existing process. If a foreground
+dashboard owns the checks, press `Ctrl+D` there to hand them over.
+
+`agy-cli-manager monitor status --json` returns `status` and `pid`.
+`agy-cli-manager monitor stop --json` requests a graceful stop and returns
+the resulting state. Repeat the status check if a check is still finishing.
+
+| Status | Meaning |
+| --- | --- |
+| `stopped` | No scheduler owns this root. The PID is `null`. |
+| `dashboard` | A foreground dashboard owns the checks. Quit with `Q` there. |
+| `running` | The background process runs enabled checks. |
+| `stopping` | The background process is finishing its current check. |
+| `unknown` | A process holds the lock but its status is unavailable. |
+
+The PID is informational. Use `monitor stop` to stop the background process.
+An open dashboard can resume scheduling when the process exits.
+
 ## Decide where to send a request
 
 Preview from a local snapshot before applying the policy. The dashboard

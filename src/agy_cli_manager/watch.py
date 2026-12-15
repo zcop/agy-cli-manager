@@ -159,9 +159,9 @@ def _disarm_restart(state: dict, *, keep_source_logs: bool = False) -> None:
         state["restart_source_logs"] = []
 
 
-def _watch_for_profile(root: Path, profile: dict, live_dir: Path | None) -> dict:
+def _watch_for_profile(saved: dict, profile: dict, live_dir: Path | None) -> dict:
     """Associate known logs with the manager activation that observed them."""
-    state = load_log_watch_state(root)
+    state = saved.copy()
     directory = str(live_dir) if live_dir is not None else ""
     if state["live_dir"] is not None and state["live_dir"] != directory:
         # Existing logs in a different installation are history, not new sessions.
@@ -214,7 +214,7 @@ def clear_restart_required(paths: Any) -> dict:
     with manager_lock(paths):
         profile = load_state(paths)
         live_dir = get_live_dir(profile)
-        state = _watch_for_profile(paths.root, profile, live_dir)
+        state = _watch_for_profile(load_log_watch_state(paths.root), profile, live_dir)
         # Acknowledgement lets AGY reuse the same log path. Discard any
         # unread output from retired sessions before accepting new writes.
         retired = set(state["restart_source_logs"])
@@ -414,7 +414,8 @@ def poll_quota_logs(
         require_feature(state, "log-watch")
         live_dir = get_live_dir(state)
         switch_mode = get_switch_mode(state)
-        watch_state = _watch_for_profile(paths.root, state, live_dir)
+        saved = load_log_watch_state(paths.root)
+        watch_state = _watch_for_profile(saved, state, live_dir)
         cursors = dict(watch_state.get("cursors") or {})
         initialized = bool(watch_state.get("initialized"))
         next_cursors, events = consume_log_events(
@@ -488,7 +489,10 @@ def poll_quota_logs(
                     message = "quota error observed; switch-mode is manual"
 
         watch_state["cursors"] = next_cursors
-        save_log_watch_state(paths.root, watch_state)
+        # Compare against disk state before profile reconciliation. A switch
+        # can change restart tracking even when the logs have not grown.
+        if watch_state != saved:
+            save_log_watch_state(paths.root, watch_state)
         result = WatchPollResult(
             events=events,
             rotated=rotated,

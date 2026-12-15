@@ -286,6 +286,29 @@ def _cooldown_names(paths) -> list[str]:
 
 
 class LogWatchIntegrationTests(unittest.TestCase):
+    def test_idle_polls_only_write_on_cursor_or_profile_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths, _, log = _make_watch_harness(Path(tmp))
+            with patch.object(watch, "_atomic_write_json", wraps=watch._atomic_write_json) as write:
+                poll_quota_logs(paths)
+                first = load_log_watch_state(paths.root)
+                self.assertTrue(first["initialized"])
+                poll_quota_logs(paths)
+                write.assert_called_once()
+                self.assertEqual(load_log_watch_state(paths.root), first)
+
+                _append_log(log, "ordinary output")
+                self.assertFalse(poll_quota_logs(paths).events)
+                self.assertEqual(load_log_watch_state(paths.root)["cursors"][str(log)]["offset"], log.stat().st_size)
+                poll_quota_logs(paths)
+                self.assertEqual(write.call_count, 2)
+
+                manager.switch_account(paths, "account-b")
+                self.assertTrue(poll_quota_logs(paths).restart_required)
+                self.assertTrue(load_log_watch_state(paths.root)["restart_required"])
+                self.assertTrue(poll_quota_logs(paths).restart_required)
+                self.assertEqual(write.call_count, 3)
+
     def test_log_created_between_last_poll_and_switch_belongs_to_outgoing_account(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             paths, _, log = _make_watch_harness(Path(tmp))

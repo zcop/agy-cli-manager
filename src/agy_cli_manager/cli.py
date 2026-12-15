@@ -4,10 +4,12 @@ import argparse
 import curses
 import json
 import os
-import textwrap
+import shlex
 import sys
+import textwrap
 import threading
 import time
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from queue import Empty, SimpleQueue
@@ -15,6 +17,7 @@ from queue import Empty, SimpleQueue
 from agy_cli_manager import dashboard_menu
 from agy_cli_manager.manager import (
     _account_due_for_refresh,
+    _pick_auto_refresh_target,
     OPTIONAL_FEATURES,
     get_features,
     update_features,
@@ -166,6 +169,10 @@ def build_parser() -> argparse.ArgumentParser:
     features.add_argument("action", nargs="?", choices=("list", "enable", "disable"), default="list")
     features.add_argument("names", nargs="*", metavar="FEATURE", help=", ".join(OPTIONAL_FEATURES))
     features.add_argument("--json", action="store_true")
+    monitor = sub.add_parser("monitor", help="Manage background quota checks and log watching",
+                             description="Run enabled checks as your own user. No relay or system service is required.")
+    monitor.add_argument("action", nargs="?", choices=("start", "status", "stop"), default="status")
+    monitor.add_argument("--json", action="store_true", help="Print monitor status and process ID")
     relay = sub.add_parser("relay", help="Optional chat relay (experimental)",
                            description=RELAY_PERMISSIONS, formatter_class=argparse.RawDescriptionHelpFormatter)
     relay_commands = relay.add_subparsers(dest="relay_command", required=True)
@@ -1573,20 +1580,6 @@ def _format_last_switch_event(snapshot: dict, now: datetime) -> str:
     return f"{outcome} | {reason} | {trigger} | {when}"[:52]
 
 
-def _pick_auto_refresh_target(snapshot: dict, now: datetime, backoff=None) -> tuple[str | None, dict | None]:
-    if not snapshot.get("features", {}).get("auto-refresh", True):
-        return None, None
-    active_name = snapshot.get("active")
-    accounts = snapshot.get("accounts", {})
-    for name in sorted(accounts, key=lambda name: name != active_name):
-        if backoff and backoff.get(name, 0) > now.timestamp():
-            continue
-        meta = accounts[name]
-        if _account_due_for_refresh(meta, now):
-            return name, meta
-    return None, None
-
-
 SORT_MODES = [
     ("added-oldest", "Added Oldest", "created_at", False),
     ("added-newest", "Added Newest", "created_at", True),
@@ -2252,9 +2245,15 @@ def _proxy_dashboard(stdscr, paths) -> int:
             continue
 
 
-def _dashboard(stdscr, paths) -> int:
+_DETACHED = object()
+_STOP_MONITOR = object()
+
+
+def _dashboard(stdscr, paths, session=None):
     menu = None
-    overview_page = 0
+    view = session.view if session and isinstance(session.view, dict) else {}
+    overview_page = view.get("page", 0) if type(view.get("page")) is int else 0
+    restore_selection = view.get("selected")
     _init_dashboard_colors()
     curses.curs_set(0)
     stdscr.nodelay(True)
@@ -2264,10 +2263,13 @@ def _dashboard(stdscr, paths) -> int:
         curses.set_escdelay(150)
 
     refresh_options = [5, 10, 15, 30]
-    refresh_idx = 0
+    refresh_idx = refresh_options.index(view["interval"]) if view.get("interval") in refresh_options else 0
     selected_idx = 0
-    sort_idx = 0
-    message = ""
+    sort_idx = view.get("sort", 0)
+    if type(sort_idx) is not int or sort_idx not in range(len(SORT_MODES)):
+        sort_idx = 0
+    message = "Reconnected. Ctrl+D detaches. Q stops the monitor." if session and session.background else ""
+    leaving = None
     snapshot = _refresh_dashboard_snapshot(paths)
     last_refresh = 0.0
     check_due = True
@@ -2300,6 +2302,8 @@ def _dashboard(stdscr, paths) -> int:
         now = time.time()
         interval = refresh_options[refresh_idx]
         if now - last_refresh >= interval or last_refresh == 0.0:
+            if session and not session.lease:
+                session.connect()
             snapshot = _refresh_dashboard_snapshot(paths)
             last_refresh = now
             check_due = True
@@ -2315,6 +2319,9 @@ def _dashboard(stdscr, paths) -> int:
         problem_summary, problem_counts = _summarize_problem_counts(verification_accounts)
 
         _, accounts = _sorted_accounts(snapshot, sort_idx)
+        if restore_selection:
+            selected_idx = next((i for i, (name, _) in enumerate(accounts) if name == restore_selection), 0)
+            restore_selection = None
         # A refresh can change the sort order while the user is choosing an action.
         if menu and menu.account:
             for idx, (name, _meta) in enumerate(accounts):
@@ -2458,10 +2465,19 @@ def _dashboard(stdscr, paths) -> int:
             _safe_addstr(stdscr, height - 1, 0, hint, _severity_attr("info", bold=True))
         else:
             hint = "Up/Down select   Left/Right details   Tab menu" if width >= 48 else "Up/Down select   Tab menu"
+            if session:
+                hint += "   Ctrl+D detach"
+                if session.background:
+                    hint += "   Q stop"
+                if width <= len(hint):
+                    hint = "Tab menu   Ctrl+D detach   Q quit"
+            if leaving:
+                message = "Finishing usage check before exit. Esc cancels exit."
             _safe_addstr(stdscr, height - 1, 0, message or hint, _message_attr(message))
         stdscr.refresh()
 
-        if check_due and refresh_inflight_name is None:
+        schedule = not leaving and (session is None or session.lease is not None)
+        if schedule and check_due and refresh_inflight_name is None:
             check_due = False
             auto_target_name, _ = _pick_auto_refresh_target(snapshot, datetime.now(timezone.utc), refresh_backoff_until)
             if auto_target_name:
@@ -2471,7 +2487,7 @@ def _dashboard(stdscr, paths) -> int:
 
         # The native quota worker holds the profile lock. Don't block the
         # curses event loop waiting for the log watcher to acquire it too.
-        if features["log-watch"] and refresh_inflight_name is None and now - last_log_poll >= 1.0:
+        if schedule and features["log-watch"] and refresh_inflight_name is None and now - last_log_poll >= 1.0:
             last_log_poll = now
             try:
                 watch_result = poll_quota_logs(
@@ -2479,7 +2495,7 @@ def _dashboard(stdscr, paths) -> int:
                     started_at=log_watch_started_at,
                     rotate=True,
                 )
-            except ValueError as exc:
+            except (OSError, ValueError) as exc:
                 message = f"Log-watch error: {exc}"
             else:
                 if watch_result.events or watch_result.rotated:
@@ -2492,6 +2508,15 @@ def _dashboard(stdscr, paths) -> int:
         except KeyboardInterrupt:
             return 130
 
+        if leaving:
+            if key == 27:
+                leaving = None
+                message = ""
+                continue
+            if refresh_inflight_name is not None:
+                time.sleep(.1)
+                continue
+            key, leaving = leaving, None
         if key == -1:
             time.sleep(0.1)
             continue
@@ -2502,8 +2527,19 @@ def _dashboard(stdscr, paths) -> int:
         menu, key = dashboard_menu.navigate(menu, key, selection)
         if key is None or key == curses.KEY_RESIZE:
             continue
+        if session and key in (4, ord("q"), ord("Q")) and refresh_inflight_name is not None:
+            menu = None
+            leaving = key
+            continue
+        if session and key == 4:  # Ctrl+D
+            try:
+                session.detach(dict(selected=selection, sort=sort_idx, interval=interval, page=overview_page))
+            except (OSError, ValueError) as exc:
+                message = f"Cannot detach: {exc}"
+                continue
+            return _DETACHED
         if key in (ord("q"), ord("Q")):
-            return 0
+            return _STOP_MONITOR if session and session.background else 0
         if opened and opened.account != selection:
             message = "The selected account changed. Select an account and try again."
             continue
@@ -2656,7 +2692,37 @@ def run_dashboard(paths) -> int:
     require_feature(load_state(paths), "dashboard")
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise ValueError("Dashboard requires an interactive TTY.")
-    return curses.wrapper(_dashboard, paths)
+    if os.name != "posix":
+        return curses.wrapper(_dashboard, paths)
+    from agy_cli_manager import monitor
+
+    with closing(monitor.Session(paths)) as session:
+        session.connect()
+        result = curses.wrapper(_dashboard, paths, session)
+        if result is _DETACHED:
+            command = "agy-cli-manager"
+            if paths.root != default_root():
+                command += " --root " + shlex.quote(str(paths.root.resolve()))
+            print(f"Detached. Monitoring continues.\nReconnect with {command}\nStop with {command} monitor stop")
+            return 0
+        if result is _STOP_MONITOR:
+            _print_monitor(monitor.stop(paths))
+            return 0
+        return result
+
+
+def _print_monitor(result):
+    state = result["status"]
+    if state == "dashboard":
+        print("Monitoring in the dashboard. Press Q there to quit.")
+    elif state == "running":
+        print(f"Background monitor running (PID {result['pid']}).")
+    elif state == "stopping":
+        print("Monitor stopping after the current check.")
+    elif state == "stopped":
+        print("Monitor stopped.")
+    else:
+        print("Monitor status unavailable.")
 
 
 def run_proxy_dashboard(paths) -> int:
@@ -2807,6 +2873,16 @@ def main() -> int:
     paths = build_paths(args.root)
 
     try:
+        if args.command == "monitor":
+            from agy_cli_manager import monitor
+
+            operation = {"start": monitor.start, "status": monitor.status, "stop": monitor.stop}[args.action]
+            result = operation(paths)
+            if args.json:
+                print(json.dumps(result, sort_keys=True))
+            else:
+                _print_monitor(result)
+            return 0
         if args.command == "setup":
             return _setup_command(paths, args)
         if args.command == "features":
@@ -3522,7 +3598,7 @@ def main() -> int:
             else:
                 print(f"updated-meta: {args.name}")
             return 0
-    except ValueError as e:
+    except (OSError, ValueError) as e:
         parser.exit(2, f"error: {e}\n")
     except KeyboardInterrupt:
         print("\nCancelled.")

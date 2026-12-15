@@ -1627,23 +1627,25 @@ def resolve_route(
         return RouteResult(family, selected_family, previous, selected_account, selected_account, strategy, outcome)
 
 
+def _pick_auto_refresh_target(snapshot: dict, now: datetime, backoff=None) -> tuple[str | None, dict | None]:
+    """Share active-first scheduling between the dashboard and detached monitor."""
+    if not _feature_flags(snapshot)["auto-refresh"]:
+        return None, None
+    active_name = snapshot.get("active")
+    accounts = snapshot.get("accounts", {})
+    for name in sorted(accounts, key=lambda name: (name != active_name, name)):
+        if backoff and backoff.get(name, 0) > now.timestamp():
+            continue
+        meta = accounts[name]
+        if _account_due_for_refresh(meta, now):
+            return name, meta
+    return None, None
+
+
 def pick_due_refresh_account(paths: ManagerPaths) -> str | None:
     with manager_lock(paths):
         state = sync_state_from_disk(paths, load_state(paths))
-        if not _feature_flags(state)["auto-refresh"]:
-            return None
-        now = utc_now()
-        active_name = state.get("active")
-        if active_name:
-            active_meta = state["accounts"].get(active_name)
-            if isinstance(active_meta, dict) and _account_due_for_refresh(active_meta, now):
-                return active_name
-        for name, meta in sorted(state["accounts"].items()):
-            if name == active_name:
-                continue
-            if _account_due_for_refresh(meta, now):
-                return name
-    return None
+        return _pick_auto_refresh_target(state, utc_now())[0]
 
 
 def ensure_active_account(
