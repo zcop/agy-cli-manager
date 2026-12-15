@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from agy_cli_manager.relay.frontend import Frontend
 from agy_cli_manager.relay.picker import Picker
+from agy_cli_manager.relay.translator import encode_reply
 
 
 class FrontendPickerTests(unittest.TestCase):
@@ -146,6 +147,37 @@ class FrontendPickerTests(unittest.TestCase):
             self.assertIn("Relay is not running", result)
             self.assertIn("stayed local", result)
             self.assertNotIn("private-marker", result)
+
+    def test_interactive_headers_arrive_before_any_backend_output(self):
+        self.server.interactive = True
+        self.server.pending_picker = None
+        self.server.model_ids = ("gemini-4-neon-high",)
+        self.answer["contents"] = [{"role": "user", "parts": [
+            {"text": "<USER_REQUEST>\nDemo\n</USER_REQUEST>"}]}]
+        self.answer["generationConfig"] = {"thinkingConfig": {"thinkingLevel": "HIGH"}}
+        data = json.dumps(self.answer).encode()
+        client, handler = socket.socketpair()
+        client.settimeout(2)
+        with (ThreadPoolExecutor(1) as pool, client, handler,
+              patch.object(socket.socket, "connect"), patch("socket.socket", return_value=self.channel)):
+            client.sendall(b"POST /v1beta/models/gemini-4-neon:streamGenerateContent HTTP/1.0\r\n"
+                           b"Authorization: Bearer synthetic\r\n"
+                           + f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
+            task = pool.submit(Frontend, handler, ("local", 0), self.server)
+            try:
+                self.assertEqual(json.loads(self.manager.recv(4096))[:2], [self.sid, "Demo"])
+                with HTTPResponse(client) as response:
+                    # The backend cannot respond until the client has received
+                    # headers, so a regression fails without a minute-long sleep.
+                    response.begin()
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.getheader("Content-Type"), "text/event-stream")
+                    self.manager.sendall(b'{"final":"done"}\n')
+                    task.result(timeout=2)
+                    handler.shutdown(socket.SHUT_WR)
+                    self.assertEqual(response.read(), encode_reply("done"))
+            finally:
+                self.manager.close()
 
     def test_backend_exit_notice_waits_for_matching_picker_and_discards_decision(self):
         self.manager.sendall(b'{"backend_exit":true,"final":"Backend AGY stopped unexpectedly. Review first."}\n')

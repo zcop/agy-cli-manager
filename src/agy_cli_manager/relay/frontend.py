@@ -34,10 +34,14 @@ class Frontend(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def local_reply(self, message):
+    def start_stream(self):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
+        self.started = True
+
+    def local_reply(self, message):
+        self.start_stream()
         self.wfile.write(encode_reply(message))
 
     def request_error(self, message):
@@ -170,6 +174,11 @@ class Frontend(BaseHTTPRequestHandler):
                 channel.connect(self.relay_path)
                 connected = True
             channel.sendall(json.dumps(message).encode() + b"\n")
+            # AGY retries after 60s without response headers. The worker may
+            # spend longer than that on tools before it emits any visible text.
+            # Keep print mode's HTTP error status for failures before output.
+            if getattr(self.server, "interactive", False):
+                self.start_stream()
             self.forward(channel, sid)
         except (OSError, ValueError) as exc:
             # Only the sandbox can answer when the relay itself has died.
@@ -214,10 +223,7 @@ class Frontend(BaseHTTPRequestHandler):
                     # the reason and presenting an already expired picker.
                     continue
                 if not self.started:
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream")
-                    self.end_headers()
-                    self.started = True
+                    self.start_stream()
                 if "picker" in event:
                     picker = Picker(sid, event["picker"], call_id=event["id"])
                     candidate = {"index": 0, "finishReason": "STOP", "content": {
