@@ -115,6 +115,8 @@ Use Tab or → for the next menu and Shift+Tab or ← for the previous one.
 Use ↑/↓ or `k`/`j` to highlight an action and Enter to run it. Tab works
 even when a narrow terminal hides the function keys.
 
+![Settings dropdown over the account list with Manage features highlighted and the CLI-only proxy option dimmed](docs/dashboard-settings.svg)
+
 The shortcuts below also work with the menu closed.
 
 | Menu | Direct shortcuts |

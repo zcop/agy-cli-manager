@@ -1,2 +1,3 @@
 include GUIDE.md CHANGELOG.md
-include docs/RELAY.md docs/REFERENCE.md docs/dashboard-screenshot.svg
+include docs/RELAY.md docs/REFERENCE.md
+include docs/dashboard-screenshot.svg docs/dashboard-settings.svg

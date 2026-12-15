@@ -30,7 +30,7 @@ uv tool update-shell
 Open a new terminal and run `agy-cli-manager` to launch the dashboard.
 See [first account setup](GUIDE.md#save-your-first-account) or [other installation options](GUIDE.md#installation).
 
-![Terminal dashboard showing the active account, standby profiles and remaining quota](docs/dashboard-screenshot.svg)
+[![Dashboard showing six sample accounts, the active profile and remaining Gemini and Claude/GPT quotas](docs/dashboard-screenshot.svg)](GUIDE.md#dashboard)
 
 ## Documentation
 

@@ -12,8 +12,14 @@
   <meta property="og:title" content="agy-cli-manager | Antigravity CLI Account Manager">
   <meta property="og:description" content="Manage multiple Antigravity CLI accounts with multi-account auth storage, active-standby failover, quota-aware switching, coordinated runtime failover, and automation APIs.">
   <meta property="og:url" content="https://zcop.github.io/agy-cli-manager/">
-  <meta property="og:image" content="https://zcop.github.io/agy-cli-manager/dashboard-screenshot.svg">
+  <meta property="og:image" content="https://zcop.github.io/agy-cli-manager/dashboard-screenshot.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta property="og:image:alt" content="AGY CLI Manager showing six sample accounts and their remaining Gemini and Claude/GPT quotas.">
   <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="https://zcop.github.io/agy-cli-manager/dashboard-screenshot.png">
+  <meta name="twitter:image:alt" content="AGY CLI Manager showing six sample accounts and their remaining Gemini and Claude/GPT quotas.">
   <meta name="twitter:title" content="agy-cli-manager | Antigravity CLI Account Manager">
   <meta name="twitter:description" content="Multi-account auth, failover, quota-aware switching, and automation for Antigravity CLI.">
   <script type="application/ld+json">
@@ -133,6 +139,15 @@
       margin: 12px 0 0;
       padding-left: 18px;
     }
+    .dashboard-preview {
+      display: block;
+      margin-top: 32px;
+    }
+    .dashboard-preview img {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
     .section {
       margin-top: 42px;
       padding-top: 18px;
@@ -194,6 +209,11 @@
         </ul>
       </aside>
     </section>
+
+    <a class="dashboard-preview" href="dashboard-screenshot.png">
+      <img src="dashboard-screenshot.svg" width="1280" height="640"
+           alt="Dashboard with six sample accounts, primary active and backup selected. View full-size quota table.">
+    </a>
 
     <section class="section">
       <h2>Install</h2>

@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1325 668" width="1325" height="668" role="img" aria-labelledby="title desc">
+  <title id="title">AGY CLI Manager with the Settings menu open</title>
+  <desc id="desc">The Settings menu drops over the account list. Manage features is selected. Account proxies is dimmed and labeled CLI only. Esc closes the menu.</desc>
+  <style>
+    text { font-family: "DejaVu Sans Mono", Menlo, "Liberation Mono", monospace; font-size: 24.9px; }
+    .bold { font-weight: bold; }
+    .underline { text-decoration: underline; }
+  </style>
+  <rect width="1325" height="668" fill="#0d1624" rx="16"/>
+  <text y="48" xml:space="preserve"><tspan x="40" fill="#f6f9ff" class="bold">AGY CLI Manager   Accounts: 6   Active:</tspan><tspan x="640" fill="#73d7fc" class="bold">primary</tspan><tspan x="1105" fill="#d3a8ff" class="bold">Switch: auto</tspan></text>
+  <text y="76" xml:space="preserve"><tspan x="40" fill="#dbe5f2">Sort: Added Oldest</tspan><tspan x="355" fill="#dbe5f2">Redraw: 5s</tspan><tspan x="550" fill="#dbe5f2">Usage checks: auto</tspan><tspan x="865" fill="#dbe5f2">Log watch: off</tspan></text>
+  <rect x="40" y="82" width="810" height="28" fill="#244da4"/>
+  <rect x="1045" y="82" width="240" height="28" fill="#244da4"/>
+  <text y="104" xml:space="preserve"><tspan x="40" fill="#ffe398" class="bold">[Esc]</tspan><tspan x="130" fill="#ffffff">Close</tspan><tspan x="220" fill="#ffe398" class="bold">[F2]</tspan><tspan x="295" fill="#ffffff">Accounts</tspan><tspan x="445" fill="#ffe398" class="bold">[F3]</tspan><tspan x="520" fill="#ffffff">Quota</tspan><tspan x="625" fill="#ffe398" class="bold">[F4]</tspan><tspan x="700" fill="#ffffff">Failover</tspan><tspan x="850" fill="#f8fafc" class="bold underline">[F5] Settings</tspan><tspan x="1165" fill="#ffe398" class="bold">[Q]</tspan><tspan x="1225" fill="#ffffff">Quit</tspan></text>
+  <rect x="745" y="110" width="540" height="28" fill="#244da4"/>
+  <text y="132" xml:space="preserve"><tspan x="40" fill="#7bd5fa" class="bold">Enter</tspan><tspan x="130" fill="#dbe5f2">Activate</tspan><tspan x="295" fill="#7bd5fa" class="bold">U</tspan><tspan x="325" fill="#dbe5f2">Refresh usage</tspan><tspan x="565" fill="#7bd5fa" class="bold">V</tspan><tspan x="595" fill="#dbe5f2">Pools</tspan><tspan x="715" fill="#7bd5fa" class="bold">1</tspan><tspan x="745" fill="#ffffff" class="bold">+ Settings ------------------------+</tspan></text>
+  <rect x="745" y="138" width="15" height="28" fill="#244da4"/>
+  <rect x="760" y="138" width="510" height="28" fill="#e0ebfc"/>
+  <rect x="1270" y="138" width="15" height="28" fill="#244da4"/>
+  <text y="160" xml:space="preserve"><tspan x="40" fill="#7b8ba4">-----------------------------------------------</tspan><tspan x="745" fill="#ffffff" class="bold">|</tspan><tspan x="760" fill="#0d1624" class="bold">&gt; Manage features               G</tspan><tspan x="1270" fill="#ffffff" class="bold">|</tspan></text>
+  <rect x="745" y="166" width="540" height="28" fill="#244da4"/>
+  <text y="188" xml:space="preserve"><tspan x="40" fill="#d3a8ff" class="bold">Accounts | Quota policy: ANY | &lt;= 10% | [5h/wk]</tspan><tspan x="745" fill="#ffffff" class="bold">|</tspan><tspan x="790" fill="#b5c4dd">Account proxies (CLI only)    P</tspan><tspan x="1270" fill="#ffffff" class="bold">|</tspan></text>
+  <rect x="745" y="194" width="540" height="28" fill="#244da4"/>
+  <text y="216" xml:space="preserve"><tspan x="55" fill="#d3a8ff" class="bold underline">Sel</tspan><tspan x="130" fill="#d3a8ff" class="bold underline">Name</tspan><tspan x="490" fill="#d3a8ff" class="bold underline">State</tspan><tspan x="640" fill="#d3a8ff" class="bold underline">Issue</tspan><tspan x="745" fill="#ffffff" class="bold">|</tspan><tspan x="790" fill="#ffffff">Change sort order</tspan><tspan x="1240" fill="#ffe398" class="bold">S</tspan><tspan x="1270" fill="#ffffff" class="bold">|</tspan></text>
+  <rect x="745" y="222" width="540" height="28" fill="#244da4"/>
+  <text y="244" xml:space="preserve"><tspan x="85" fill="#dbe5f2">*</tspan><tspan x="130" fill="#73d7fc" class="bold">primary</tspan><tspan x="490" fill="#73d7fc" class="bold">active</tspan><tspan x="640" fill="#78e0aa" class="bold">OK</tspan><tspan x="745" fill="#ffffff" class="bold">|</tspan><tspan x="790" fill="#ffffff">Change redraw interval</tspan><tspan x="1240" fill="#ffe398" class="bold">T</tspan><tspan x="1270" fill="#ffffff" class="bold">|</tspan></text>
+  <rect x="745" y="250" width="540" height="28" fill="#244da4"/>
+  <text y="272" xml:space="preserve"><tspan x="85" fill="#fafcff" class="bold">&gt;</tspan><tspan x="130" fill="#fafcff" class="bold">backup</tspan><tspan x="490" fill="#dbe5f2" class="bold">standby</tspan><tspan x="640" fill="#78e0aa" class="bold">OK</tspan><tspan x="745" fill="#ffffff" class="bold">|</tspan><tspan x="790" fill="#ffffff">Acknowledge AGY restart</tspan><tspan x="1240" fill="#ffe398" class="bold">Y</tspan><tspan x="1270" fill="#ffffff" class="bold">|</tspan></text>
+  <rect x="745" y="278" width="540" height="28" fill="#244da4"/>
+  <text y="300" xml:space="preserve"><tspan x="85" fill="#dbe5f2">.</tspan><tspan x="130" fill="#dbe5f2">studio</tspan><tspan x="490" fill="#dbe5f2">standby</tspan><tspan x="640" fill="#78e0aa" class="bold">OK</tspan><tspan x="745" fill="#ffffff">|----------------------------------|</tspan></text>
+  <rect x="745" y="306" width="540" height="28" fill="#244da4"/>
+  <text y="328" xml:space="preserve"><tspan x="85" fill="#dbe5f2">.</tspan><tspan x="130" fill="#dbe5f2">research</tspan><tspan x="490" fill="#dbe5f2">standby</tspan><tspan x="640" fill="#78e0aa" class="bold">OK</tspan><tspan x="745" fill="#ffffff">| Turn optional features on or     |</tspan></text>
+  <rect x="745" y="334" width="540" height="28" fill="#244da4"/>
+  <text y="356" xml:space="preserve"><tspan x="85" fill="#dbe5f2">.</tspan><tspan x="130" fill="#dbe5f2">lab</tspan><tspan x="490" fill="#dbe5f2">standby</tspan><tspan x="640" fill="#78e0aa" class="bold">OK</tspan><tspan x="745" fill="#ffffff">| off, including the relay and     |</tspan></text>
+  <rect x="745" y="362" width="540" height="28" fill="#244da4"/>
+  <text y="384" xml:space="preserve"><tspan x="85" fill="#dbe5f2">.</tspan><tspan x="130" fill="#dbe5f2">sandbox</tspan><tspan x="490" fill="#dbe5f2">standby</tspan><tspan x="640" fill="#78e0aa" class="bold">OK</tspan><tspan x="745" fill="#ffffff">| scheduled usage checks.          |</tspan></text>
+  <rect x="745" y="390" width="540" height="28" fill="#244da4"/>
+  <text y="412" xml:space="preserve"><tspan x="745" fill="#ffffff" class="bold">+----------------------------------+</tspan></text>
+  <text y="440" xml:space="preserve"><tspan x="40" fill="#7b8ba4">===================================================================================</tspan></text>
+  <text y="468" xml:space="preserve"><tspan x="40" fill="#d3a8ff" class="bold">Overview | Details 1/2</tspan></text>
+  <text y="496" xml:space="preserve"><tspan x="40" fill="#d3a8ff" class="bold">Account              :</tspan><tspan x="385" fill="#fafcff" class="bold">backup</tspan></text>
+  <text y="524" xml:space="preserve"><tspan x="40" fill="#73d7fc" class="bold">Gemini Models</tspan><tspan x="355" fill="#d3a8ff" class="bold">:</tspan><tspan x="385" fill="#7bd5fa">5h 97% | wk 91%</tspan></text>
+  <text y="552" xml:space="preserve"><tspan x="40" fill="#d3a8ff" class="bold">Claude and GPT models</tspan><tspan x="355" fill="#d3a8ff" class="bold">:</tspan><tspan x="385" fill="#7bd5fa">5h 90% | wk 78%</tspan></text>
+  <text y="580" xml:space="preserve"><tspan x="40" fill="#d3a8ff" class="bold">Problem              :</tspan><tspan x="385" fill="#7bd5fa">ok | none</tspan></text>
+  <text y="608" xml:space="preserve"><tspan x="40" fill="#78e0aa" class="bold">All accounts: 6 OK</tspan><tspan x="325" fill="#7b8ba4">================================================================</tspan></text>
+  <text y="636" xml:space="preserve"><tspan x="40" fill="#7bd5fa" class="bold">Esc close   Tab or Left/Right menu   Up/Down choose   Enter run</tspan></text>
+</svg>
