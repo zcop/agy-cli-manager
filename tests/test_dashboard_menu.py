@@ -1,0 +1,164 @@
+"""Navigate the manager's menus on a fake screen with disposable accounts."""
+import curses
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import ANY, Mock, call, patch
+
+from agy_cli_manager import cli, dashboard_menu, manager
+
+
+class DashboardMenuTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.paths = manager.build_paths(Path(tmp.name) / "manager")
+        for name in ("a", "b"):
+            token = manager.account_dir(self.paths, name) / ".gemini" / manager.MANAGED_PROFILE_FILES[0]
+            token.parent.mkdir(parents=True)
+            token.write_text('{"token":{"access_token":"synthetic"}}')
+        manager.save_state(self.paths, dict(
+            active="a", accounts={"a": {"enabled": True}, "b": {"enabled": True}},
+            live_dir=str(Path(tmp.name) / "live/.gemini"), credential_backend="file",
+            features={"auto-refresh": False, "log-watch": False},
+        ))
+        self.activate = Mock(return_value="a")
+
+    def dashboard(self, *keys, size=(24, 80)):
+        screen = Mock()
+        screen.getmaxyx.return_value = size
+        screen.getch.side_effect = [*keys, ord("q")]
+        with (patch.object(cli, "_init_dashboard_colors"), patch.object(curses, "curs_set"),
+              patch.object(cli, "_color_attr", return_value=0),
+              patch.object(cli, "switch_account", self.activate),
+              patch.object(cli, "_run_dashboard_terminal_action", side_effect=lambda _, action: action()),
+              patch("subprocess.Popen", side_effect=AssertionError("Unexpected subprocess"))):
+            self.assertEqual(cli._dashboard(screen, self.paths), 0)
+        return "\n".join(c.args[2] for c in screen.addstr.call_args_list)
+
+    def test_tab_and_arrows_navigate_groups_and_dispatch_existing_commands(self):
+        with (patch.object(cli, "_dashboard_import", return_value="Imported") as imported,
+              patch.object(cli, "_failover_preview_dashboard") as preview,
+              patch.object(cli, "_setup_dashboard", return_value="Cancelled") as setup):
+            self.dashboard(ord("\t"), ord("\t"), curses.KEY_BTAB, curses.KEY_DOWN, 10,
+                           ord("\t"), curses.KEY_RIGHT, curses.KEY_RIGHT, ord("j"), 13,
+                           curses.KEY_F5, curses.KEY_LEFT, curses.KEY_ENTER)
+        imported.assert_called_once_with(self.paths)
+        preview.assert_called_once_with(ANY, self.paths)
+        setup.assert_called_once_with(ANY, self.paths)
+        self.activate.assert_not_called()
+
+    def test_bar_keeps_complete_labels_on_one_line(self):
+        for width in range(20, 180):
+            for group in range(4):
+                menu = dashboard_menu.Menu(group, "a")
+                items = list(dashboard_menu.bar(width, menu))
+                self.assertEqual(items[0][1], "[Tab] ")
+                self.assertEqual(items[-1][1], "[Q] ")
+                end = 0
+                for x, key, label, _ in items:
+                    self.assertGreaterEqual(x, end)
+                    end = x + len(key) + len(label)
+                    self.assertLessEqual(end, width)
+                if width >= 79:
+                    self.assertEqual([item[2] for item in items[1:-1]],
+                                     ["Accounts", "Quota", "Failover", "Settings"])
+                    self.assertTrue(all(item[1] for item in items))
+
+    def test_each_visible_shortcut_dispatches_its_own_key(self):
+        keys = []
+        for index, (_, items) in enumerate(dashboard_menu.GROUPS):
+            for row, (shortcut, _, _) in enumerate(items):
+                menu = dashboard_menu.Menu(index, "a", row)
+                self.assertEqual(dashboard_menu.navigate(menu, 10, "a"), (None, ord(shortcut)))
+                keys.append(shortcut)
+        self.assertCountEqual(keys, "NIAREMCDVUFB1?WLGPSTY")
+
+    def test_selected_action_and_help_fit_when_scrolling_or_resizing(self):
+        wide = self.dashboard(curses.KEY_F3, curses.KEY_DOWN)
+        self.assertIn("Contact Google", wide)
+        narrow = self.dashboard(curses.KEY_F2, curses.KEY_UP, curses.KEY_RESIZE, size=(10, 42))
+        self.assertIn("> Remove account...", narrow)
+        self.assertIn("8/8", narrow)
+        self.assertIn("Esc close", narrow)
+        with patch.object(cli, "_confirm_remove_account") as confirm:
+            small = self.dashboard(curses.KEY_F2, curses.KEY_UP, 10, 27, size=(8, 20))
+            self.assertIn("Esc close", small)
+            confirm.assert_not_called()
+
+    def test_quota_menu_and_hotkey_use_the_same_selected_account(self):
+        with patch.object(cli, "_quota_pools_dashboard") as pools:
+            self.dashboard(curses.KEY_DOWN, curses.KEY_F3, ord("j"), ord("k"), 10, ord("v"))
+        self.assertEqual(pools.call_args_list, [call(ANY, self.paths, "b")] * 2)
+        self.activate.assert_not_called()
+
+    def test_escape_closes_the_menu_without_moving_or_activating_an_account(self):
+        self.dashboard(ord("\t"), curses.KEY_DOWN, curses.KEY_DOWN, 27)
+        self.activate.assert_not_called()
+        self.dashboard(curses.KEY_DOWN, curses.KEY_F2, curses.KEY_DOWN, curses.KEY_UP, 27, 10)
+        self.activate.assert_called_once_with(self.paths, "b")
+
+    def test_removal_still_requests_confirmation_for_the_selected_standby(self):
+        with patch.object(cli, "_confirm_remove_account", return_value=None) as confirm:
+            self.dashboard(ord("j"), curses.KEY_F2, *[curses.KEY_DOWN] * 7, 10)
+        confirm.assert_called_once_with(self.paths, "b")
+        self.assertIn("b", manager.load_state(self.paths)["accounts"])
+        self.activate.assert_not_called()
+
+    def test_empty_manager_and_disabled_relay_keep_their_guards(self):
+        self.paths = manager.build_paths(self.paths.root.parent / "empty")
+        manager.save_state(self.paths, dict(live_dir=str(self.paths.root / "live/.gemini"),
+                                            features={"relay": False, "auto-refresh": False, "log-watch": False}))
+        with (patch.object(cli, "_dashboard_login", return_value="Cancelled") as login,
+              patch.object(cli, "_relay_settings_dashboard") as relay,
+              patch.object(cli, "_quota_pools_dashboard") as pools):
+            text = self.dashboard(ord("\t"), 10, curses.KEY_F3, 10, curses.KEY_F4, *[ord("j")] * 3, 10)
+        login.assert_called_once_with(self.paths)
+        self.assertIn("No accounts available", text)
+        self.assertIn("Relay is disabled", text)
+        relay.assert_not_called()
+        pools.assert_not_called()
+
+    def test_menu_respects_an_in_progress_usage_refresh(self):
+        with (patch.object(cli, "_start_usage_refresh_worker") as refresh,
+              patch.object(cli, "_setup_dashboard") as setup):
+            text = self.dashboard(ord("u"), curses.KEY_F4, 10)
+        refresh.assert_called_once_with(self.paths, "a", ANY)
+        setup.assert_not_called()
+        self.assertIn("Refresh in progress for a", text)
+
+    def test_refresh_cannot_redirect_a_menu_action_to_a_different_account(self):
+        for removed in (False, True):
+            # The refresh completes between opening Quota on a and pressing Enter.
+            initial = manager.get_status_snapshot(self.paths)
+            updated = manager.get_status_snapshot(self.paths)
+            if removed:
+                updated["accounts"].pop("a")
+                updated["active"] = None
+            else:
+                updated["accounts"]["a"]["created_at"] = "2026-06-01T00:00:00Z"
+                updated["accounts"]["b"]["created_at"] = "2026-01-01T00:00:00Z"
+
+            def complete(paths, name, queue):
+                queue.put({"account": name, "ok": True})
+
+            with (self.subTest(removed=removed),
+                  patch.object(cli, "_pick_auto_refresh_target", side_effect=[("a", None), (None, None)]),
+                  patch.object(cli, "_start_usage_refresh_worker", side_effect=complete) as refresh,
+                  patch.object(cli, "_refresh_dashboard_snapshot",
+                               side_effect=lambda _: updated if refresh.called else initial),
+                  patch.object(cli, "_quota_pools_dashboard") as pools):
+                self.dashboard(curses.KEY_F3, 10)
+                refresh.assert_called_once()
+                if removed:
+                    pools.assert_not_called()
+                else:
+                    pools.assert_called_once_with(ANY, self.paths, "a")
+                self.activate.assert_not_called()
+
+    def test_proxy_exit_returns_to_the_main_dashboard(self):
+        for close in (ord("q"), 27):
+            with self.subTest(close=close), patch.object(cli, "_failover_preview_dashboard") as preview:
+                text = self.dashboard(curses.KEY_F5, curses.KEY_DOWN, 10, close, ord("?"))
+                self.assertIn("Proxy Dashboard", text)
+                preview.assert_called_once_with(ANY, self.paths)

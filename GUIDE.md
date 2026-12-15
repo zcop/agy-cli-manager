@@ -103,25 +103,26 @@ that chat so the relay can coordinate all workers.
 
 ## Dashboard
 
-Run `agy-cli-manager` or `agy-cli-manager dashboard`. Moving the highlight
-only changes the selection on screen. Press Enter to make it active.
+Run `agy-cli-manager` or `agy-cli-manager dashboard`. Use ↑/↓ or `k`/`j` to
+highlight an account and ←/→ to page through its details. Press **Enter**
+to activate the highlighted account. Press `Q` to quit the dashboard.
 
-| Keys | Action |
+**Press Tab to open Accounts.** Use Tab or → for the next menu and
+Shift+Tab or ← for the previous one. Use ↑/↓ or `k`/`j` to highlight an
+action, Enter to run it, or Esc to close the menu. Tab works even when a
+narrow terminal hides the function keys.
+
+The shortcuts below also work with the menu closed.
+
+| Menu | Direct shortcuts |
 | --- | --- |
-| ↑ ↓ or `k` `j`, ← → | Select an account or page through details. |
-| `S`, `T` | Change sorting or the local redraw interval. |
-| `N`, `I` | Sign in to a new account or import the live profile. |
-| Enter or `A`, `R` | Activate the selected account or rotate to a standby. |
-| `1` | [Set up failover](#set-up-failover) with a preset. |
-| `W` | Toggle manual and automatic switching. |
-| `U`, `V` | Request a live usage check or view cached quota pools. |
-| `F`, `B` | Edit the quota policy or toggle it on and off. |
-| `L` | Open [Relay Settings](docs/RELAY.md#save-relay-settings) to choose whether to switch accounts and when to resume interrupted work. |
-| `?` | Preview the next `ensure-active` decision using local data. |
-| `M`, `C` | Mark an account bad with a one-hour cooldown or clear its failure state. |
-| `E`, `D` | Enable or disable an account, or remove a standby with confirmation. |
-| `P`, `G` | Open the proxy dashboard or feature settings. |
-| `Y`, `Q` | Acknowledge an AGY restart or quit the dashboard. |
+| `F2` Accounts | `N` Sign in · `I` Import the live profile · `A` Activate · `R` Switch to a standby |
+| | `E` Enable or disable · `M` Mark bad with a one-hour cooldown · `C` Clear failure state · `D` Remove a standby with confirmation |
+| `F3` Quota | `V` View cached pools · `U` Check live usage · `F` Edit quota policy · `B` Turn the policy on or off |
+| `F4` Failover | `1` [Set up failover](#set-up-failover) · `?` Preview the next switch using cached data · `W` Toggle manual or automatic switching · `L` [Relay settings](docs/RELAY.md#save-relay-settings) |
+| `F5` Settings | `G` Features · `P` Proxies · `S` Change sort order · `T` Change local redraw interval · `Y` Acknowledge an AGY restart |
+
+From the proxy screen, press Esc or `Q` to return to the dashboard.
 
 ## Set up failover
 

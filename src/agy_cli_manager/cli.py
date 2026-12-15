@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from queue import Empty, SimpleQueue
 
+from agy_cli_manager import dashboard_menu
 from agy_cli_manager.manager import (
     _account_due_for_refresh,
     OPTIONAL_FEATURES,
@@ -634,6 +635,8 @@ COLOR_INFO = 9
 COLOR_SELECTED = 10
 COLOR_LABEL = 11
 COLOR_POOL_BLUE = 12
+COLOR_MENU = 13
+COLOR_MENU_KEY = 14
 
 
 def _init_dashboard_colors() -> None:
@@ -644,7 +647,10 @@ def _init_dashboard_colors() -> None:
         curses.use_default_colors()
     except curses.error:
         pass
-    if getattr(curses, "COLORS", 0) >= 16:
+    bright = getattr(curses, "COLORS", 0) >= 16
+    curses.init_pair(COLOR_MENU, 15 if bright else curses.COLOR_WHITE, curses.COLOR_BLUE)
+    curses.init_pair(COLOR_MENU_KEY, 11 if bright else curses.COLOR_YELLOW, curses.COLOR_BLUE)
+    if bright:
         palette = {
             COLOR_HEADER: 15,
             COLOR_ACTIONS: 14,
@@ -955,83 +961,132 @@ def _draw_labeled_value_cell(
     )
 
 
-def _draw_legend(stdscr, y: int) -> int:
-    height, _width = stdscr.getmaxyx()
-    if y >= height:
-        return 0
-    _draw_segments(
-        stdscr,
-        y,
-        [
-            ("Legend ", _severity_attr("label")),
-            ("> selected", _severity_attr("selected", bold=True)),
-            ("  ", 0),
-            ("* active", _severity_attr("active", bold=True)),
-            ("  ", 0),
-            ("green ready", _severity_attr("good")),
-            ("  ", 0),
-            ("yellow expiring", _severity_attr("warn")),
-            ("  ", 0),
-            ("red failed", _severity_attr("bad")),
-        ],
-    )
-    return 1
-
-
-def _draw_action_bar(stdscr, y: int) -> int:
-    actions = [
-        ("1", "Setup"),
-        ("N", "Login"),
-        ("I", "Import"),
-        ("P", "Proxies"),
-        ("Enter/A", "Activate"),
-        ("R", "Rotate"),
-        ("E", "Enable/Disable"),
-        ("D", "Remove"),
-        ("C", "ClearBad"),
-        ("M", "MarkBad"),
-        ("W", "Mode"),
-        ("Y", "AckRestart"),
-        ("S", "Sort"),
-        ("U", "Live Usage"),
-        ("V", "Quota Pools"),
-        ("B", "Quota On/Off"),
-        ("F", "Quota Policy"),
-        ("?", "Preview Switch"),
-        ("L", "Relay Settings"),
-        ("G", "Features"),
-        ("T", "UI Refresh"),
-        ("Q", "Quit"),
-    ]
+def _draw_dashboard_header(stdscr, snapshot, sort_label, interval, watch_label):
+    """Reserve a predictable amount of space even for a long account name."""
     height, width = stdscr.getmaxyx()
-    if y >= height:
-        return 0
+    width -= 1
+    active = snapshot.get("active") or "-"
+    switch = f"Switch: {snapshot.get('switch_mode') or 'auto'}"
+    count = f"Accounts: {len(snapshot['accounts'])}"
+    prefix = "AGY CLI Manager   " if width >= 60 else "AGY  "
+    if width >= 68:
+        prefix += count + "   "
+    prefix += "Active: "
+    room = width - len(prefix) - len(switch) - 2
+    if room > 0:
+        _safe_addstr(stdscr, 0, 0, prefix, _color_attr(COLOR_HEADER, curses.A_BOLD))
+        _safe_addstr(stdscr, 0, len(prefix), _clip_text(active, room), _severity_attr("active", bold=True))
+    else:
+        _safe_addstr(stdscr, 0, 0, "AGY", _color_attr(COLOR_HEADER, curses.A_BOLD))
+    _safe_addstr(stdscr, 0, max(4, width - len(switch)), switch, _severity_attr("label", bold=True))
+
+    if height < 17 and watch_label != "restart agy":
+        return 1
+    live = "auto" if snapshot["features"]["auto-refresh"] else "manual"
+    fields = [f"Sort: {sort_label}", f"Redraw: {interval}s", f"Usage checks: {live}", f"Log watch: {watch_label}"]
+    if watch_label == "restart agy":
+        fields.insert(0, fields.pop())
     x = 0
-    row = 0
-    prefix = "Actions: "
-    _safe_addstr(stdscr, y, x, prefix, _color_attr(COLOR_ACTIONS, curses.A_BOLD))
-    x += len(prefix)
+    for field in fields:
+        if x + len(field) <= width:
+            color = "warn" if field.endswith("restart agy") else "muted"
+            _safe_addstr(stdscr, 1, x, field, _severity_attr(color))
+            x += len(field) + 3
+    return 2
+
+
+def _draw_action_bar(stdscr, y, menu):
+    """Keep the group selectors on a single row, even over a narrow SSH connection."""
+    width = stdscr.getmaxyx()[1] - 1
+    bar = _color_attr(COLOR_MENU) or curses.A_REVERSE
+    hotkey = (_color_attr(COLOR_MENU_KEY) or bar) | curses.A_BOLD
+    _safe_addstr(stdscr, y, 0, " " * width, bar)
+    for x, key, title, group in dashboard_menu.bar(width, menu):
+        if menu and group == menu.group:
+            _safe_addstr(stdscr, y, x, key + title, curses.A_UNDERLINE | curses.A_BOLD)
+        else:
+            _draw_segments(stdscr, y, [(key, hotkey), (title, bar)], x=x)
+
+
+def _draw_menu_panel(stdscr, y, menu, snapshot):
+    height, width = stdscr.getmaxyx()
+    # Keep the highlighted row and the help line visible on short terminals.
+    capacity = min(len(menu.items), height - y - 3)
+    if capacity < 1 or width < 24:
+        return False
+    first = min(max(0, menu.row - capacity + 1), len(menu.items) - capacity)
+    inner = width - 3
+    split = width >= 72 and capacity >= 4
+    action_width = 34 if split else inner
+    title = dashboard_menu.GROUPS[menu.group][0]
+    if menu.account and menu.group in (0, 1):
+        title += " / " + menu.account
+    border = _severity_attr("info")
+    heading = _clip_text(" " + title + " ", inner)
+    _safe_addstr(stdscr, y, 0, "+" + heading.ljust(inner, "-") + "+", border)
+    account = snapshot["accounts"].get(menu.account)
+    toggle = {
+        "B": "Turn quota policy " + ("off" if snapshot["quota_policy"]["enabled"] else "on"),
+        "W": "Use manual switching" if snapshot.get("switch_mode", "auto") == "auto" else "Use automatic switching",
+    }
+    if account:
+        toggle["E"] = ("Disable" if account.get("enabled", True) else "Enable") + " account"
+    unavailable = {}
+    if account is None:
+        unavailable.update(dict.fromkeys("AREMCDVUW", "Sign in or import an account first."))
+    if not snapshot["features"]["relay"]:
+        unavailable["L"] = "Relay is disabled. Open Settings, then Manage features to enable it."
+    shortcut, _, description = menu.items[menu.row]
+    notes = []
+    if split:
+        notes = textwrap.wrap(unavailable.get(shortcut, description), min(65, inner - action_width - 5))
+    for i in range(first, first + capacity):
+        key, label, _ = menu.items[i]
+        selected = menu.row == i
+        marker = "> " if selected else "  "
+        text = marker + _fit_cell(toggle.get(key, label), action_width - 5)
+        attr = _severity_attr("bad" if key == "D" else "muted")
+        if key in unavailable:
+            attr |= curses.A_DIM
+        if selected:
+            attr = curses.A_REVERSE | curses.A_BOLD
+        key_attr = attr if selected or key in unavailable else _severity_attr("info", bold=True)
+        segments = [("|", border), (text, attr), (f" {key} ", key_attr), ("|", border)]
+        if split:
+            note = notes[i - first] if i - first < len(notes) else ""
+            style = "warn" if shortcut in unavailable else "muted"
+            segments.extend([(("  " + note).ljust(inner - action_width - 1), _severity_attr(style)), ("|", border)])
+        _draw_segments(stdscr, y + 1 + i - first, segments)
+    progress = f" {menu.row + 1}/{len(menu.items)} " if capacity < len(menu.items) else ""
+    _safe_addstr(stdscr, y + capacity + 1, 0, "+" + progress.rjust(inner, "-") + "+", border)
+    return True
+
+
+def _draw_quick_actions(stdscr, y, has_accounts):
+    width = stdscr.getmaxyx()[1] - 1
+    actions = [("Enter", "Activate"), ("U", "Refresh usage"), ("V", "Pools")] if has_accounts else [
+        ("N", "Sign in"), ("I", "Import profile")]
+    actions.extend([("1", "Setup"), ("?", "Preview Switch")])
+    x = 0
     for key, label in actions:
-        parts = [
-            ("[", _color_attr(COLOR_MUTED)),
-            (key, _severity_attr("selected", bold=True)),
-            ("]", _color_attr(COLOR_MUTED)),
-            (" ", _color_attr(COLOR_MUTED)),
-            (label, _color_attr(COLOR_ACTIONS, curses.A_BOLD)),
-            ("  ", _color_attr(COLOR_MUTED)),
-        ]
-        needed = sum(len(text) for text, _attr in parts)
-        if x + needed >= max(0, width - 1):
-            row += 1
-            if y + row >= height:
-                break
-            x = 0
-        for text, attr in parts:
-            clipped = text[: max(0, width - x - 1)]
-            if clipped:
-                _safe_addstr(stdscr, y + row, x, clipped, attr)
-            x += len(clipped)
-    return row + 1
+        shortcut = f"{key} "
+        if x + len(shortcut) + len(label) <= width:
+            _draw_segments(stdscr, y, [(shortcut, _severity_attr("info", bold=True)),
+                                       (label, _severity_attr("muted"))], x=x)
+            x += len(shortcut) + len(label) + 3
+
+
+def _draw_legend(stdscr, y, title):
+    width = stdscr.getmaxyx()[1] - 1
+    legend = [("> selected", "selected"), ("* active", "active"), ("ready", "good"),
+              ("expiring", "warn"), ("failed", "bad")]
+    for size in (5, 2):
+        x = width - sum(len(label) + 2 for label, _ in legend[:size]) + 2
+        if x >= len(title) + 3:
+            for label, color in legend[:size]:
+                _safe_addstr(stdscr, y, x, label, _severity_attr(color))
+                x += len(label) + 2
+            break
 
 
 def _detail_value_attr(selected_meta: dict, label: str, now_dt: datetime) -> int:
@@ -2118,7 +2173,7 @@ def _proxy_dashboard(stdscr, paths) -> int:
                 ("Keys: ", _severity_attr("label")),
                 ("Up/Down", _severity_attr("selected", bold=True)),
                 (" move  ", 0),
-                ("Q", _severity_attr("selected", bold=True)),
+                ("Esc/Q", _severity_attr("selected", bold=True)),
                 (" back", 0),
             ],
         )
@@ -2170,7 +2225,7 @@ def _proxy_dashboard(stdscr, paths) -> int:
         if key == -1:
             time.sleep(0.1)
             continue
-        if key in (ord("q"), ord("Q")):
+        if key in (27, ord("q"), ord("Q")):
             return 0
         if key in (curses.KEY_UP, ord("k"), ord("K")) and selected_idx > 0:
             selected_idx -= 1
@@ -2181,6 +2236,7 @@ def _proxy_dashboard(stdscr, paths) -> int:
 
 
 def _dashboard(stdscr, paths) -> int:
+    menu = None
     overview_page = 0
     _init_dashboard_colors()
     curses.curs_set(0)
@@ -2191,7 +2247,7 @@ def _dashboard(stdscr, paths) -> int:
     refresh_idx = 0
     selected_idx = 0
     sort_idx = 0
-    message = "Press 1 for failover setup, G for features or U to check usage."
+    message = ""
     snapshot = _refresh_dashboard_snapshot(paths)
     last_refresh = 0.0
     check_due = True
@@ -2238,42 +2294,32 @@ def _dashboard(stdscr, paths) -> int:
         verification_accounts = verification_snapshot.get("accounts", {}) if isinstance(verification_snapshot, dict) else {}
         problem_summary, problem_counts = _summarize_problem_counts(verification_accounts)
 
-        selected_name_hint = None
-        if snapshot["accounts"]:
-            raw_accounts = _sorted_accounts(snapshot, sort_idx)[1]
-            if 0 <= selected_idx < len(raw_accounts):
-                selected_name_hint = raw_accounts[selected_idx][0]
-        sort_mode_name, accounts = _sorted_accounts(snapshot, sort_idx)
-        if selected_name_hint:
+        _, accounts = _sorted_accounts(snapshot, sort_idx)
+        # A refresh can change the sort order while the user is choosing an action.
+        if menu and menu.account:
             for idx, (name, _meta) in enumerate(accounts):
-                if name == selected_name_hint:
+                if name == menu.account:
                     selected_idx = idx
                     break
         if selected_idx >= len(accounts):
             selected_idx = max(0, len(accounts) - 1)
+        selection = accounts[selected_idx][0] if accounts else None
 
         stdscr.erase()
         height, width = stdscr.getmaxyx()
 
-        top = (
-            "AGY CLI Manager"
-            f" | Active: {snapshot.get('active') or '-'}"
-            f" | Accounts: {len(accounts)}"
-            f" | UI Refresh: {interval}s"
-            f" | Sort: {sort_mode_name}"
-            f" | Switch: {snapshot.get('switch_mode') or 'auto'}"
-            f" | LogWatch: {watch_label}"
-            f" | Live Status: {'Auto+Manual' if features['auto-refresh'] else 'Manual'}"
-        )
-        top_lines = _draw_wrapped_lines(stdscr, 0, top, _color_attr(COLOR_HEADER, curses.A_BOLD))
-        action_y = top_lines
-        action_lines = _draw_action_bar(stdscr, action_y)
-        legend_y = action_y + action_lines
-        legend_lines = _draw_legend(stdscr, legend_y)
-        divider_y = legend_y + legend_lines
-        _draw_hline(stdscr, divider_y, "=")
-
-        header_y = divider_y + 1
+        action_y = _draw_dashboard_header(stdscr, snapshot, SORT_MODES[sort_idx][1], interval, watch_label)
+        _draw_action_bar(stdscr, action_y, menu)
+        if menu:
+            # Reflow the table below the menu so the selected row remains in view.
+            header_y = action_y + len(menu.items) + 3
+        else:
+            divider_y = action_y + 1
+            if height >= 17:
+                _draw_quick_actions(stdscr, divider_y, bool(accounts))
+                divider_y += 1
+            _draw_hline(stdscr, divider_y)
+            header_y = divider_y + 1
         pools = _table_pools(snapshot)
         policy = snapshot["quota_policy"]
         account_layout = _account_table_layout(width, pools)
@@ -2286,8 +2332,10 @@ def _dashboard(stdscr, paths) -> int:
             hidden = len(pools) - sum("index" in col for col in account_layout)
             if hidden:
                 title += f" | +{hidden} more (V)"
-        _safe_addstr(stdscr, header_y, 0, title, _color_attr(COLOR_SECTION, curses.A_BOLD))
-        _draw_account_table_header(stdscr, header_y + 1, account_layout)
+        if header_y <= height - 7:
+            _safe_addstr(stdscr, header_y, 0, title, _color_attr(COLOR_SECTION, curses.A_BOLD))
+            _draw_legend(stdscr, header_y, title)
+            _draw_account_table_header(stdscr, header_y + 1, account_layout)
 
         compact_detail_mode = height <= 26
         now_dt = datetime.now(timezone.utc)
@@ -2322,12 +2370,13 @@ def _dashboard(stdscr, paths) -> int:
         else:
             overview_rows = [
                 ("Status", "No saved accounts.", _severity_attr("muted")),
-                ("Hint", "Add one with login/import-current.", _severity_attr("info")),
+                ("Hint", "Press N to sign in or I to import.", _severity_attr("info")),
             ]
         overview_rows.append(("Quota B/F", _quota_policy_summary(snapshot["quota_policy"]), _severity_attr("info")))
         overview_layout = _overview_layout(height, width, header_y, len(overview_rows), overview_page,
                                            account_count=len(accounts))
-        overview_page = overview_layout['page']
+        if not menu:
+            overview_page = overview_layout['page']
         overview_top = overview_layout['top']
         max_list_rows = overview_layout['list_rows']
         scroll_offset = 0
@@ -2352,10 +2401,15 @@ def _dashboard(stdscr, paths) -> int:
                 policy,
             )
 
-        _draw_hline(stdscr, overview_top - 1, "=")
         title = "Overview"
+        if overview_layout["rows"]:
+            _draw_hline(stdscr, overview_top - 1, "=")
+        else:
+            title = f"Selected: {selection}" if selection else "No saved accounts."
         if overview_layout["pages"] > 1:
-            title += f" | Details {overview_page + 1}/{overview_layout['pages']} | Left/Right: page"
+            title += f" | Details {overview_layout['page'] + 1}/{overview_layout['pages']}"
+            if not menu:
+                title += " | Left/Right: page"
         _safe_addstr(stdscr, overview_top, 0, title, _color_attr(COLOR_SECTION, curses.A_BOLD))
         overview_y = overview_top + 1
         start = overview_layout['start']
@@ -2377,7 +2431,17 @@ def _dashboard(stdscr, paths) -> int:
 
         _draw_hline(stdscr, height - 2, "=")
         _safe_addstr(stdscr, height - 2, 0, f"{problem_summary} ", _problem_summary_attr(problem_counts))
-        _safe_addstr(stdscr, height - 1, 0, f"Status: {message}"[: max(0, width - 1)], _message_attr(message))
+        menu_visible = menu and _draw_menu_panel(stdscr, action_y + 1, menu, snapshot)
+        if menu:
+            hint = "Left/Right menu   Up/Down choose   Enter run   Esc close"
+            if width <= len(hint):
+                hint = "Tab next   Enter run   Esc close"
+            if not menu_visible:
+                hint = "Esc close | Resize for menu"
+            _safe_addstr(stdscr, height - 1, 0, hint, _severity_attr("info", bold=True))
+        else:
+            hint = "Up/Down select   Left/Right details   Tab menu" if width >= 48 else "Up/Down select   Tab menu"
+            _safe_addstr(stdscr, height - 1, 0, message or hint, _message_attr(message))
         stdscr.refresh()
 
         if check_due and refresh_inflight_name is None:
@@ -2415,8 +2479,17 @@ def _dashboard(stdscr, paths) -> int:
             time.sleep(0.1)
             continue
 
+        if menu and not menu_visible and key in (10, 13, curses.KEY_ENTER):
+            continue  # Never run a hidden choice after a terminal resize.
+        opened = menu
+        menu, key = dashboard_menu.navigate(menu, key, selection)
+        if key is None or key == curses.KEY_RESIZE:
+            continue
         if key in (ord("q"), ord("Q")):
             return 0
+        if opened and opened.account != selection:
+            message = "The selected account changed. Select an account and try again."
+            continue
         if key in (curses.KEY_LEFT, curses.KEY_RIGHT, curses.KEY_PPAGE, curses.KEY_NPAGE):
             direction = -1 if key in (curses.KEY_LEFT, curses.KEY_PPAGE) else 1
             overview_page = (overview_page + direction) % overview_layout['pages']
@@ -2457,7 +2530,11 @@ def _dashboard(stdscr, paths) -> int:
             last_refresh = time.time()
             continue
         if key in (ord("p"), ord("P")):
-            return _proxy_dashboard(stdscr, paths)
+            if _proxy_dashboard(stdscr, paths) == 130:
+                return 130
+            snapshot = _refresh_dashboard_snapshot(paths)
+            message = "Returned from proxies."
+            continue
         if refresh_inflight_name is not None and key in map(ord, "1?bBfFlL"):
             message = f"Refresh in progress for {refresh_inflight_name}. Press {chr(key)} again when it finishes."
             continue

@@ -1,86 +1,45 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="980" viewBox="0 0 1600 980" role="img" aria-labelledby="title desc">
-  <title id="title">agy-cli-manager terminal screenshot</title>
-  <desc id="desc">Sanitized terminal-style screenshot matching the real agy-cli-manager dashboard layout, including separate Gemini and Claude/GPT model-family quota windows.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1188 668" role="img" aria-labelledby="title desc">
+  <title id="title">AGY CLI Manager dashboard with the Failover menu open</title>
+  <desc id="desc">Sample terminal output. Tab opens grouped menus for Accounts, Quota, Failover and Settings. Set up failover is highlighted above a list of five example accounts.</desc>
   <style>
-    .mono { font-family: "DejaVu Sans Mono", "SFMono-Regular", Consolas, monospace; }
-    .fg { fill: #f2f6fb; }
-    .muted { fill: #f2f6fb; }
-    .green { fill: #5fd75f; }
-    .yellow { fill: #ffd75f; }
-    .red { fill: #ff5f5f; }
-    .cyan { fill: #5fd7ff; }
-    .blue { fill: #5f87ff; }
-    .magenta { fill: #d787ff; }
-    .title { font-size: 26px; }
-    .line { font-size: 24px; }
-    .small { font-size: 22px; }
+    text { font-family: "DejaVu Sans Mono", Consolas, monospace; font-size: 19.9px; }
+    .bold { font-weight: bold; }
+    .underline { text-decoration: underline; }
   </style>
-
-  <rect width="1600" height="980" fill="#0b0f14"/>
-  <rect x="34" y="28" width="1532" height="924" rx="16" fill="#10151c"/>
-  <rect x="34" y="28" width="1532" height="36" rx="16" fill="#1a2028"/>
-  <circle cx="62" cy="46" r="6" fill="#ff605c"/>
-  <circle cx="82" cy="46" r="6" fill="#ffbd44"/>
-  <circle cx="102" cy="46" r="6" fill="#00ca4e"/>
-  <text x="130" y="53" class="mono small muted">ubuntu@remote-host: ~/agy-cli-manager</text>
-
-  <text x="52" y="102" class="mono title fg">AGY CLI Manager | Active: acct-primary | Accounts: 2 | UI Refresh: 5s | Sort: added-oldest | Live Status:</text>
-  <text x="52" y="136" class="mono line cyan">Auto+Manual</text>
-  <text x="52" y="170" class="mono line blue">Actions: <tspan class="muted">[</tspan><tspan class="yellow">N</tspan><tspan class="muted">]</tspan> Login  <tspan class="muted">[</tspan><tspan class="yellow">I</tspan><tspan class="muted">]</tspan> Import  <tspan class="muted">[</tspan><tspan class="yellow">Enter/A</tspan><tspan class="muted">]</tspan> Activate  <tspan class="muted">[</tspan><tspan class="yellow">R</tspan><tspan class="muted">]</tspan> Rotate  <tspan class="muted">[</tspan><tspan class="yellow">E</tspan><tspan class="muted">]</tspan> Enable/Disable  <tspan class="muted">[</tspan><tspan class="yellow">C</tspan><tspan class="muted">]</tspan> ClearBad  <tspan class="muted">[</tspan><tspan class="yellow">M</tspan><tspan class="muted">]</tspan> MarkBad</text>
-  <text x="52" y="204" class="mono line blue"><tspan class="muted">[</tspan><tspan class="yellow">S</tspan><tspan class="muted">]</tspan> Sort  <tspan class="muted">[</tspan><tspan class="yellow">U</tspan><tspan class="muted">]</tspan> Live Usage Refresh  <tspan class="muted">[</tspan><tspan class="yellow">T</tspan><tspan class="muted">]</tspan> UI Refresh  <tspan class="muted">[</tspan><tspan class="yellow">Q</tspan><tspan class="muted">]</tspan> Quit</text>
-  <text x="52" y="238" class="mono line fg">Legend <tspan class="yellow">&gt;</tspan> selected  <tspan class="cyan">*</tspan> active  <tspan class="green">green ready</tspan>  <tspan class="yellow">yellow expiring</tspan>  <tspan class="red">red failed</tspan></text>
-
-  <text x="52" y="278" class="mono line muted">===============================================================================================================================</text>
-
-  <text x="52" y="316" class="mono line magenta">Accounts</text>
-  <text x="52" y="350" class="mono small magenta">Sel</text>
-  <text x="124" y="350" class="mono small magenta">Name</text>
-  <text x="520" y="350" class="mono small magenta">State</text>
-  <text x="690" y="350" class="mono small magenta">Usage</text>
-  <text x="860" y="350" class="mono small magenta">Reset In</text>
-  <text x="1040" y="350" class="mono small magenta">Next Ref</text>
-  <text x="1210" y="350" class="mono small magenta">Fail</text>
-  <text x="1310" y="350" class="mono small magenta">Last Error</text>
-
-  <text x="52" y="388" class="mono line fg">
-    <tspan class="yellow">&gt;</tspan>
-    <tspan x="124" class="cyan">acct-primary</tspan>
-    <tspan x="520" class="cyan">active</tspan>
-    <tspan x="690" class="green">100%/99%</tspan>
-    <tspan x="860" class="green">4h/118h</tspan>
-    <tspan x="1040" class="green">25m42s</tspan>
-    <tspan x="1210">0</tspan>
-    <tspan x="1310">-</tspan>
-  </text>
-
-  <text x="52" y="422" class="mono line fg">
-    <tspan>.</tspan>
-    <tspan x="124">acct-standby</tspan>
-    <tspan x="520">standby</tspan>
-    <tspan x="690" class="green">100%/99%</tspan>
-    <tspan x="860" class="green">4h/118h</tspan>
-    <tspan x="1040" class="green">25m58s</tspan>
-    <tspan x="1210">0</tspan>
-    <tspan x="1310">-</tspan>
-  </text>
-
-  <text x="52" y="476" class="mono line muted"> </text>
-  <text x="52" y="510" class="mono line muted"> </text>
-  <text x="52" y="544" class="mono line muted"> </text>
-
-  <text x="52" y="584" class="mono line muted">===============================================================================================================================</text>
-
-  <text x="52" y="622" class="mono line magenta">Overview</text>
-  <text x="52" y="656" class="mono line fg">Account: <tspan class="cyan">acct-primary</tspan>              Mode: <tspan class="cyan">active</tspan> | enabled      Health: <tspan class="green">healthy</tspan>           Usage: <tspan class="green">100%/99%</tspan></text>
-
-  <text x="52" y="706" class="mono line fg">Account                                                    Model-family quota</text>
-  <text x="52" y="740" class="mono line fg">Identity: [masked]                                           Gemini 5h: <tspan class="green">99.87</tspan> | <tspan class="green">4h55m</tspan></text>
-  <text x="52" y="774" class="mono line fg">Failures: 0                                                  Gemini Week: <tspan class="yellow">58.34</tspan> | <tspan class="yellow">39h29m</tspan></text>
-  <text x="52" y="808" class="mono line fg">Cooldown: -                                                  Other 5h: <tspan class="green">100.00</tspan> | <tspan class="green">4h59m</tspan></text>
-  <text x="52" y="842" class="mono line fg">Added: 2026-06-29T10:15:27.613507+00:00                      Other Week: <tspan class="green">100.00</tspan> | <tspan class="green">167h59m</tspan></text>
-  <text x="52" y="876" class="mono line fg">Last Check: <tspan class="blue">4m ago</tspan>                                           Policy: <tspan class="blue">auto on due + manual refresh</tspan></text>
-  <text x="52" y="910" class="mono line fg">Next Refresh: <tspan class="green">25m42s</tspan> | 1800s policy                     Other: Claude/GPT</text>
-
-  <text x="52" y="948" class="mono line muted">===============================================================================================================================</text>
-  <text x="52" y="978" class="mono line yellow">Status: Background refreshed acct-standby: Gemini 99.87% | Other 100.00%</text>
+  <rect width="1188" height="668" fill="#0e1722" rx="12"/>
+  <text y="42" xml:space="preserve"><tspan x="24" fill="#f8fafc" class="bold">AGY CLI Manager   Accounts: 5   Active:</tspan><tspan x="504" fill="#71d6ff" class="bold">primary</tspan><tspan x="996" fill="#dba4ff" class="bold">Switch: manual</tspan></text>
+  <text y="68" xml:space="preserve"><tspan x="24" fill="#dbe5ee">Sort: Added Oldest</tspan><tspan x="276" fill="#dbe5ee">Redraw: 5s</tspan><tspan x="432" fill="#dbe5ee">Usage checks: manual</tspan><tspan x="708" fill="#dbe5ee">Log watch: off</tspan></text>
+  <rect x="24" y="74" width="72" height="26" fill="#234ca5"/>
+  <rect x="96" y="74" width="72" height="26" fill="#234ca5"/>
+  <rect x="168" y="74" width="60" height="26" fill="#234ca5"/>
+  <rect x="228" y="74" width="120" height="26" fill="#234ca5"/>
+  <rect x="348" y="74" width="60" height="26" fill="#234ca5"/>
+  <rect x="408" y="74" width="84" height="26" fill="#234ca5"/>
+  <rect x="648" y="74" width="24" height="26" fill="#234ca5"/>
+  <rect x="672" y="74" width="60" height="26" fill="#234ca5"/>
+  <rect x="732" y="74" width="336" height="26" fill="#234ca5"/>
+  <rect x="1068" y="74" width="48" height="26" fill="#234ca5"/>
+  <rect x="1116" y="74" width="48" height="26" fill="#234ca5"/>
+  <text y="94" xml:space="preserve"><tspan x="24" fill="#ffe288" class="bold">[Tab]</tspan><tspan x="96" fill="#ffffff">Menu</tspan><tspan x="168" fill="#ffe288" class="bold">[F2]</tspan><tspan x="228" fill="#ffffff">Accounts</tspan><tspan x="348" fill="#ffe288" class="bold">[F3]</tspan><tspan x="408" fill="#ffffff">Quota</tspan><tspan x="492" fill="#e5edf5" class="bold underline">[F4] Failover</tspan><tspan x="672" fill="#ffe288" class="bold">[F5]</tspan><tspan x="732" fill="#ffffff">Settings</tspan><tspan x="1068" fill="#ffe288" class="bold">[Q]</tspan><tspan x="1116" fill="#ffffff">Quit</tspan></text>
+  <text y="120" xml:space="preserve"><tspan x="24" fill="#71d6ff">+ Failover -----------------------------------------------------------------------------------+</tspan></text>
+  <rect x="36" y="126" width="408" height="26" fill="#f2f6fb"/>
+  <text y="146" xml:space="preserve"><tspan x="24" fill="#71d6ff">|</tspan><tspan x="36" fill="#0e1722" class="bold">&gt; Set up failover               1</tspan><tspan x="444" fill="#71d6ff">|</tspan><tspan x="480" fill="#dbe5ee">Choose a preset or customize when to switch and how</tspan><tspan x="1152" fill="#71d6ff">|</tspan></text>
+  <text y="172" xml:space="preserve"><tspan x="24" fill="#71d6ff">|</tspan><tspan x="60" fill="#dbe5ee">Preview next switch</tspan><tspan x="420" fill="#71d6ff" class="bold">?</tspan><tspan x="444" fill="#71d6ff">|</tspan><tspan x="480" fill="#dbe5ee">interrupted chats resume.</tspan><tspan x="1152" fill="#71d6ff">|</tspan></text>
+  <text y="198" xml:space="preserve"><tspan x="24" fill="#71d6ff">|</tspan><tspan x="60" fill="#dbe5ee">Use automatic switching</tspan><tspan x="420" fill="#71d6ff" class="bold">W</tspan><tspan x="444" fill="#71d6ff">|</tspan><tspan x="1152" fill="#71d6ff">|</tspan></text>
+  <text y="224" xml:space="preserve"><tspan x="24" fill="#71d6ff">|</tspan><tspan x="60" fill="#dbe5ee">Relay settings</tspan><tspan x="420" fill="#71d6ff" class="bold">L</tspan><tspan x="444" fill="#71d6ff">|</tspan><tspan x="1152" fill="#71d6ff">|</tspan></text>
+  <text y="250" xml:space="preserve"><tspan x="24" fill="#71d6ff">+---------------------------------------------------------------------------------------------+</tspan></text>
+  <text y="276" xml:space="preserve"><tspan x="24" fill="#dba4ff" class="bold">Accounts</tspan><tspan x="624" fill="#ffffff" class="bold">&gt; selected</tspan><tspan x="768" fill="#71d6ff">* active</tspan><tspan x="888" fill="#8de4a2">ready</tspan><tspan x="972" fill="#ffda7b">expiring</tspan><tspan x="1092" fill="#ff777d">failed</tspan></text>
+  <text y="302" xml:space="preserve"><tspan x="36" fill="#dba4ff" class="bold underline">Sel</tspan><tspan x="96" fill="#dba4ff" class="bold underline">Name</tspan><tspan x="408" fill="#dba4ff" class="bold underline">State</tspan><tspan x="552" fill="#dba4ff" class="bold underline">Issue</tspan><tspan x="660" fill="#dba4ff" class="bold underline">Gem 5h/wk</tspan><tspan x="816" fill="#dba4ff" class="bold underline">Reset In</tspan><tspan x="960" fill="#dba4ff" class="bold underline">Next</tspan><tspan x="1080" fill="#dba4ff" class="bold underline">Fail</tspan></text>
+  <text y="328" xml:space="preserve"><tspan x="60" fill="#dbe5ee">*</tspan><tspan x="96" fill="#71d6ff" class="bold">primary</tspan><tspan x="408" fill="#71d6ff" class="bold">active</tspan><tspan x="552" fill="#8de4a2" class="bold">OK</tspan><tspan x="660" fill="#8de4a2" class="bold">84%/42%</tspan><tspan x="816" fill="#8de4a2">5h/102h</tspan><tspan x="960" fill="#8de4a2">27m59s</tspan><tspan x="1116" fill="#dbe5ee">0</tspan></text>
+  <text y="354" xml:space="preserve"><tspan x="60" fill="#ffffff" class="bold">&gt;</tspan><tspan x="96" fill="#ffffff" class="bold">backup</tspan><tspan x="408" fill="#dbe5ee" class="bold">standby</tspan><tspan x="552" fill="#8de4a2" class="bold">OK</tspan><tspan x="660" fill="#8de4a2" class="bold">92%/46%</tspan><tspan x="816" fill="#8de4a2" class="bold">3h/110h</tspan><tspan x="960" fill="#8de4a2" class="bold">29m59s</tspan><tspan x="1116" fill="#dbe5ee" class="bold">0</tspan></text>
+  <text y="380" xml:space="preserve"><tspan x="60" fill="#dbe5ee">.</tspan><tspan x="96" fill="#dbe5ee">development</tspan><tspan x="408" fill="#dbe5ee">standby</tspan><tspan x="552" fill="#8de4a2" class="bold">OK</tspan><tspan x="660" fill="#ffda7b" class="bold">45%/22%</tspan><tspan x="816" fill="#8de4a2">1h/63h</tspan><tspan x="960" fill="#8de4a2">14m59s</tspan><tspan x="1116" fill="#dbe5ee">0</tspan></text>
+  <text y="406" xml:space="preserve"><tspan x="60" fill="#dbe5ee">.</tspan><tspan x="96" fill="#dbe5ee">testing</tspan><tspan x="408" fill="#dbe5ee">standby</tspan><tspan x="552" fill="#8de4a2" class="bold">OK</tspan><tspan x="660" fill="#ff777d" class="bold">5%/2%</tspan><tspan x="816" fill="#8de4a2">1h/23h</tspan><tspan x="960" fill="#ffda7b">59s</tspan><tspan x="1116" fill="#dbe5ee">0</tspan></text>
+  <text y="432" xml:space="preserve"><tspan x="60" fill="#dbe5ee">.</tspan><tspan x="96" fill="#dbe5ee">personal</tspan><tspan x="408" fill="#dbe5ee">standby</tspan><tspan x="552" fill="#8de4a2" class="bold">OK</tspan><tspan x="660" fill="#8de4a2" class="bold">72%/36%</tspan><tspan x="816" fill="#8de4a2">3h/90h</tspan><tspan x="960" fill="#8de4a2">23m59s</tspan><tspan x="1116" fill="#dbe5ee">0</tspan></text>
+  <text y="484" xml:space="preserve"><tspan x="24" fill="#e5edf5">===============================================================================================</tspan></text>
+  <text y="510" xml:space="preserve"><tspan x="24" fill="#dba4ff" class="bold">Overview | Details 1/2</tspan></text>
+  <text y="536" xml:space="preserve"><tspan x="24" fill="#dba4ff" class="bold">Account              :</tspan><tspan x="300" fill="#ffffff" class="bold">backup</tspan></text>
+  <text y="562" xml:space="preserve"><tspan x="24" fill="#dba4ff" class="bold">Gemini Models        :</tspan><tspan x="300" fill="#71d6ff">5h 92% | wk 46%</tspan></text>
+  <text y="588" xml:space="preserve"><tspan x="24" fill="#dba4ff" class="bold">Claude and GPT models:</tspan><tspan x="300" fill="#71d6ff">5h - | wk - (no data)</tspan></text>
+  <text y="614" xml:space="preserve"><tspan x="24" fill="#8de4a2" class="bold">All accounts: 5 OK</tspan><tspan x="252" fill="#e5edf5">============================================================================</tspan></text>
+  <text y="640" xml:space="preserve"><tspan x="24" fill="#71d6ff" class="bold">Left/Right menu   Up/Down choose   Enter run   Esc close</tspan></text>
 </svg>
