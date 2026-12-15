@@ -179,6 +179,34 @@ class FrontendPickerTests(unittest.TestCase):
             finally:
                 self.manager.close()
 
+    def test_waiting_for_terminal_confirmation_keeps_only_the_http_stream_alive(self):
+        self.server.interactive = True
+        data = json.dumps(self.answer).encode()
+        client, handler = socket.socketpair()
+        client.settimeout(2)
+        with (ThreadPoolExecutor(1) as pool, client, handler, patch.object(Frontend, "keepalive_seconds", .02)):
+            client.sendall(b"POST /model:streamGenerateContent HTTP/1.0\r\nX-Goog-Api-Key: synthetic\r\n"
+                           + f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
+            task = pool.submit(Frontend, handler, ("local", 0), self.server)
+            try:
+                message = json.loads(self.manager.recv(4096))
+                self.assertEqual(message, {"picker": self.picker.call["id"], "answer": "A1: Allow once"})
+                self.manager.sendall(b'{"delta":"Confirm in another terminal"}\n')
+                with HTTPResponse(client) as response:
+                    response.begin()
+                    expected = encode_reply("Confirm in another terminal", final=False)
+                    heartbeat = b": keepalive\n\n"
+                    prefix = response.read(len(expected) + 2 * len(heartbeat))
+                    self.assertGreaterEqual(prefix.count(heartbeat), 2)
+                    self.manager.sendall(b'{"final":"done"}\n')
+                    task.result(timeout=2)
+                    handler.shutdown(socket.SHUT_WR)
+                    self.assertEqual((prefix + response.read()).replace(heartbeat, b""), expected + encode_reply("done"))
+                # No duplicate answer or synthetic input reached the worker.
+                self.assertEqual(self.manager.recv(1), b"")
+            finally:
+                self.manager.close()
+
     def test_backend_exit_notice_waits_for_matching_picker_and_discards_decision(self):
         self.manager.sendall(b'{"backend_exit":true,"final":"Backend AGY stopped unexpectedly. Review first."}\n')
         self.manager.shutdown(socket.SHUT_WR)

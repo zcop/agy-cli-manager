@@ -173,7 +173,8 @@ def _plan(paths, state, preset, changes):
                     threshold_percent=threshold, wait=WAIT[timing])
         proposed["relay_graceful"] = rules.validate(rule)
         mode = "tools" if values["include_tool_work"] else "text"
-        proposed["relay_settings"] = dict(failover=failover, continuation=mode if values["resume"] == "automatic" else "off")
+        proposed["relay_settings"] = dict(current["relay_settings"], failover=failover,
+                                            continuation=mode if values["resume"] == "automatic" else "off")
         if rule != current["relay_rule"] or policy != current["quota_policy"]:
             proposed.pop("relay_graceful_suppressed", None)
             pending = state.get("relay_graceful_pending")

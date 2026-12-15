@@ -30,6 +30,7 @@ else:  # Direct script execution inside the frontend sandbox.
 
 class Frontend(BaseHTTPRequestHandler):
     relay_path = "/app/relay.sock"
+    keepalive_seconds = 30
 
     def log_message(self, *args):
         pass
@@ -202,10 +203,17 @@ class Frontend(BaseHTTPRequestHandler):
 
     def forward(self, channel, sid):
         pending = bytearray()
+        # AGY's gateway has its own five-minute stream idle timeout. Keep it
+        # alive even while the worker is waiting for terminal confirmation.
+        interval = self.keepalive_seconds if getattr(self.server, "interactive", False) else None
         while True:
-            readable, _, _ = select.select([channel, self.connection], [], [])
+            readable, _, _ = select.select([channel, self.connection], [], [], interval)
             if self.connection in readable:
                 return  # HTTP client left. Closing the IPC socket cancels the worker.
+            if not readable:
+                self.wfile.write(b": keepalive\n\n")
+                self.wfile.flush()
+                continue
             data = channel.recv(65536)
             if not data:
                 raise ConnectionError("Incomplete relay stream")

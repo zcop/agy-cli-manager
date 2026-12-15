@@ -263,6 +263,20 @@ for line in sys.stdin:
             self.assertEqual(resumed["conversation_id"], back)
             self.assertEqual(resumed["completed_turns"], 2)
 
+    def test_saved_task_limit_reaches_the_relay_child_and_leaves_a_pending_turn(self):
+        _, state, worker, config, ask = self.relay_setup()
+        worker.task_timeout_seconds = 1
+        request = str(uuid4())
+        with closing(server._relay_hosts(self.root, worker, **config)) as hosts:
+            next(hosts)
+            final, = ask("hang", request)
+            self.assertIn("timed out", final["final"])
+            self.assertIn("acknowledge " + request, final["final"])
+            self.assertFalse(runtime.workers(state))
+        row, = sessions.list_sessions(state / "sessions.sqlite")
+        self.assertEqual(row["pending_request"], request)
+        self.assertEqual(row["completed_turns"], 0)
+
     def test_replacement_preserves_intentional_stop(self):
         _, state, worker, config, ask = self.relay_setup()
         with closing(server._relay_hosts(self.root, worker, **config)) as hosts:
@@ -372,7 +386,7 @@ for line in sys.stdin:
                 turn.initialized.side_effect = lambda sid: runtime.cancel(self.root, request)
                 with self.assertRaises(ValueError):
                     runtime.cancel(self.root, request)
-                future = pool.submit(self.send, "hang", peer=reader, turn=turn, timeout=3)
+                future = pool.submit(self.send, "hang", peer=reader, turn=turn)
                 with self.assertRaises(ConnectionAbortedError):
                     future.result(timeout=2)
                 reader.sendall(b"review")

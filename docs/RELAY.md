@@ -346,7 +346,7 @@ failover also satisfies any pending graceful request.
 ### Save relay settings
 
 Choose **Relay → Relay settings** in the [dashboard](../GUIDE.md#dashboard) or press `L`.
-Use Up/Down or `j`/`k` to select **Failover** or **After failover**.
+Use Up/Down or `j`/`k` to select a setting.
 Press Space or Left/Right to change the value. With **Automatic resume**
 selected, move down to **Include tasks that used tools** to change the
 checkbox. Press `D` to restore the defaults in the draft. Save with `S`
@@ -363,8 +363,26 @@ agy-cli-manager relay run
 Changes apply to future launches in every workspace using this manager
 root. Open frontends keep their settings. The [threshold rule](#build-an-automatic-rule)
 stays independent. Use `agy-cli-manager relay settings --reset` to turn
-failover off and restore the default choice below. See the
+failover off and restore the defaults. See the
 [command reference](REFERENCE.md#relay-launch-defaults) for JSON output.
+
+### Task time limit
+
+**Unlimited** is the default. After five minutes without a backend update,
+interactive chats show one reminder and keep waiting. The idle worker
+timer starts only after a reply finishes.
+
+To limit work per prompt, change **Task time limit** in Relay settings.
+Questions, approvals and terminal confirmations pause the clock.
+If AGY resumes automatically after a switch, it uses the remaining time.
+At the limit, the relay stops the worker and asks you to review the turn.
+
+Save a one-hour limit for new chats or remove it for one launch.
+
+```bash
+agy-cli-manager relay settings --task-timeout-seconds 3600
+agy-cli-manager relay run --task-timeout-seconds 0
+```
 
 ### Choose when AGY continues
 
@@ -517,6 +535,10 @@ denied even when AGY returns an empty success response. Check the result.
 Use `agy-cli-manager relay run --decisions` for experimental approval and
 question forwarding. The frontend can display sensitive tool arguments.
 
+You can leave a decision open. A graceful switch waits for it. Cancellation,
+a disconnect, worker failure or an immediate switch invalidates the request.
+An old approval cannot authorize a replacement worker.
+
 - **Deny** rejects once. Skipping a permission cancels it.
 - **Allow once** displays an `agy-cli-manager relay confirm REQUEST_ID`
   command. Run it as the same user in a second terminal. Review the exact
@@ -586,7 +608,7 @@ return to the account that saved it or start a fresh chat with `/relay new`.
 Run `agy-cli-manager switch NAME` to reapply the intended account.
 Cancellation and frontend restarts cannot clear this condition.
 
-**Turn interrupted.** Generation has a 300-second timeout including approvals.
+**Turn interrupted.** Check the [task time limit](#task-time-limit) if the worker timed out.
 To interrupt a busy turn, get its request ID from `relay workers` and run
 `agy-cli-manager relay cancel REQUEST_ID`. Cancellation cannot undo tool
 effects. Once the worker has stopped, review the conversation and file changes.

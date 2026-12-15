@@ -93,6 +93,7 @@ No service, firewall change, shell hook or sudo request is part of relay run."""
 
 IDLE_CHATS = "Idle and finished chats wait for your next message."
 TOOL_WARNING = "AGY may repeat an action. Recommended only for tasks safe to repeat."
+TASK_TIMEOUT_HELP = "Limit work per prompt in seconds. Use 0 for no limit. The clock pauses for questions and approvals."
 RESUME_HELP = """After failover
   Manual resume      You decide when to resume an interrupted chat.
   Automatic resume   The relay sends 'continue' once to each eligible chat
@@ -143,6 +144,16 @@ def _resume_details(mode: str) -> list[str]:
         lines.append("If AGY already used a tool or started editing a file, it waits for you.")
     lines.append("Partial replies and pending approvals always wait for your review.")
     return lines
+
+
+def _task_limit_label(seconds: int) -> str:
+    if not seconds:
+        return "Unlimited"
+    if seconds % 3600 == 0:
+        return f"{seconds // 3600} h"
+    if seconds % 60 == 0:
+        return f"{seconds // 60} min"
+    return f"{seconds} s"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -208,13 +219,14 @@ def build_parser() -> argparse.ArgumentParser:
     startup.add_argument("--preview", action="store_true", help="Show the proposed change without editing ~/.bashrc")
     startup.add_argument("--json", action="store_true", help="Print routing and manager status as JSON")
     relay_settings = relay_commands.add_parser(
-        "settings", help="Show or save failover defaults for new relay sessions",
+        "settings", help="Show or save defaults for new relay sessions",
         formatter_class=argparse.RawDescriptionHelpFormatter, epilog=RESUME_HELP,
         description="Set defaults for future relay launches under this manager root.\n"
                     "Open sessions and graceful switch rules keep their current settings.")
     relay_settings.add_argument("--failover", choices=("on", "off"),
                                 help="Switch on a verified AGY quota error (default off)")
     _resume_arguments(relay_settings)
+    relay_settings.add_argument("--task-timeout-seconds", type=int, metavar="N", help=TASK_TIMEOUT_HELP)
     relay_settings.add_argument("--reset", action="store_true", help="Restore defaults and turn off failover")
     relay_settings.add_argument("--json", action="store_true", help="Print saved defaults as JSON")
     graceful = relay_commands.add_parser(
@@ -245,6 +257,8 @@ def build_parser() -> argparse.ArgumentParser:
     relay_run.add_argument("--decisions", action="store_true", help="Use experimental ACP decisions and inline PNG/JPEG forwarding")
     relay_run.add_argument("--worker-idle-seconds", type=int, default=None,
                            help="Keep the backend warm between turns (default 300, 0 launches per turn)")
+    relay_run.add_argument("--task-timeout-seconds", type=int, metavar="N",
+                           help="Override the saved limit for this launch. " + TASK_TIMEOUT_HELP)
     relay_run.add_argument("--failover", action=argparse.BooleanOptionalAction,
                            help="Override the saved failover setting for this launch (default off)")
     _resume_arguments(relay_run)
@@ -2129,6 +2143,7 @@ def _dashboard_relay_action(stdscr, paths, key) -> str:
         ("Active account   " + active, "active") if active else
         ("No active account. Use Accounts to sign in or activate a profile before sending prompts.", "warn"),
         ("Quota failover   " + ("On, requires an eligible standby" if values["failover"] else "Off"), "info"),
+        ("Task time limit  " + _task_limit_label(values.get("task_timeout_seconds", 0)), "info"),
         ("", "muted"),
         ("Use a trusted folder. AGY can run tools, edit files and send project context to Google.", "warn"),
         ("Enter /quit in AGY to return to this dashboard.", "info"),
@@ -2152,14 +2167,17 @@ def _dashboard_relay_action(stdscr, paths, key) -> str:
 def _relay_settings_dashboard(stdscr, paths) -> str:
     from agy_cli_manager.relay import settings
 
-    original = settings.configure(paths)
+    saved = settings.configure(paths)
+    original = {"task_timeout_seconds": 0, **saved}
+    timeout = original["task_timeout_seconds"]
+    limits = sorted({0, 300, 900, 1800, 3600, 7200, 14400, timeout})
     enabled = original["failover"]
     automatic = original["continuation"] != "off"
     include_tools = original["continuation"] == "tools"
     selected = 0
     while True:
         mode = ("tools" if include_tools else "text") if automatic else "off"
-        draft = {"failover": enabled, "continuation": mode}
+        draft = {"failover": enabled, "continuation": mode, "task_timeout_seconds": timeout}
         height, width = stdscr.getmaxyx()
         stdscr.erase()
         title = "Relay Settings | New sessions" + (" | Unsaved" if draft != original else "")
@@ -2175,17 +2193,24 @@ def _relay_settings_dashboard(stdscr, paths) -> str:
         fields = [failover, f"After failover  {action}"]
         if automatic:
             fields.append(f"  [{'x' if include_tools else ' '}] Include tasks that used tools")
+        fields.append("Task time limit " + _task_limit_label(timeout))
         for i, label in enumerate(fields):
             mark = ">" if selected == i else " "
             _safe_addstr(stdscr, 2 + i, 0, f"{mark} {label}",
                          _severity_attr("selected" if selected == i else "info"))
 
-        tips = _resume_details(mode)
-        if not enabled:
-            tips.insert(0, "Turn on failover to use this setting.")
+        if selected == len(fields) - 1:
+            tips = ["Left/Right changes the time allowed for each prompt.",
+                    "The clock pauses for questions and approvals.",
+                    "At the limit, the relay stops the task. Review any tool actions before retrying."]
         else:
-            tips.append("A switch can interrupt work in other chats.")
-        tips.extend(["", settings.REQUIREMENTS, "Open chats keep their settings."])
+            tips = _resume_details(mode)
+            if not enabled:
+                tips.insert(0, "Resume choices apply only during failover.")
+            else:
+                tips.append("A switch can interrupt work in other chats.")
+            tips.extend(["", settings.REQUIREMENTS])
+        tips.append("Open chats keep their settings.")
         buttons = (("[D Defaults]", ord("d")), ("[S Save]", ord("s")), ("[Esc Cancel]", 27))
         y = 3 + len(fields)
         for tip in tips:
@@ -2230,17 +2255,21 @@ def _relay_settings_dashboard(stdscr, paths) -> str:
                 enabled = not enabled
             elif selected == 1:
                 automatic = not automatic if key == ord(" ") else key == curses.KEY_RIGHT
+            elif selected == len(fields) - 1:
+                step = -1 if key == curses.KEY_LEFT else 1
+                timeout = limits[(limits.index(timeout) + step) % len(limits)]
             else:
                 include_tools = not include_tools
         elif key in (ord("d"), ord("D")):
             enabled = settings.DEFAULTS["failover"]
             automatic = settings.DEFAULTS["continuation"] != "off"
             include_tools = settings.DEFAULTS["continuation"] == "tools"
+            timeout = 0
             selected = 0
         elif key in (ord("s"), ord("S")):
             if draft == original:
                 return "Relay settings unchanged."
-            settings.configure(paths, expected=original, **draft)
+            settings.configure(paths, expected=saved, **draft)
             return "Relay settings saved for new sessions."
         elif key == -1:
             time.sleep(0.1)
@@ -3271,6 +3300,8 @@ def main() -> int:
                 changes = {}
                 if args.failover is not None:
                     changes["failover"] = args.failover == "on"
+                if args.task_timeout_seconds is not None:
+                    changes["task_timeout_seconds"] = args.task_timeout_seconds
                 mode = _resume_mode(args)
                 if mode is not None:
                     changes["continuation"] = mode
@@ -3280,12 +3311,14 @@ def main() -> int:
                 else:
                     mode = values["continuation"]
                     print("Relay settings for new sessions")
+                    print("Task time limit", _task_limit_label(values.get("task_timeout_seconds", 0)))
+                    print("  The clock pauses for questions and approvals.\n")
                     print("Failover       ", "on" if values["failover"] else "off")
                     print("After failover ", "Manual resume" if mode == "off" else "Automatic resume")
                     if mode != "off":
                         print("  Include tasks that used tools   ", "yes" if mode == "tools" else "no")
                     if not values["failover"]:
-                        print("Turn on failover to use this setting.")
+                        print("Resume choices apply only during failover.")
                     for line in _resume_details(mode):
                         print(line)
                     if values["failover"]:
@@ -3402,6 +3435,8 @@ def main() -> int:
                 options["decisions"] = True
             if args.worker_idle_seconds is not None:
                 options["worker_idle_seconds"] = args.worker_idle_seconds
+            if args.task_timeout_seconds is not None:
+                options["task_timeout_seconds"] = args.task_timeout_seconds
             return run_relay(forwarded[1:] if forwarded[:1] == ["--"] else forwarded, root=paths.root, **options)
         if args.command is None:
             if not get_features(paths)["dashboard"]:

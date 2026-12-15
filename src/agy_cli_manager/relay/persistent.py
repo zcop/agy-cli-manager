@@ -214,7 +214,7 @@ class PersistentWorker:
         records = events(self.proc, timeout, peer, input_data=data, stop=getattr(turn, "stop", None))
         return response(records, previous, turn, emit)
 
-    def run(self, command, prompt, previous, env, *, timeout=300, turn=None, emit=None, peer=None):
+    def run(self, command, prompt, previous, env, *, timeout=None, turn=None, emit=None, peer=None):
         from agy_cli_manager.manager import utc_now
 
         identity = _identity(command, env)

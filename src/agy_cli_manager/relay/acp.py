@@ -1,14 +1,12 @@
 """Opt-in AGY ACP worker. One active prompt and at most one pending choice."""
 import json
 import os
-import select
-from time import monotonic
 from uuid import UUID
 
 from . import decisions
 from .persistent import PersistentWorker
 from .quota import WorkerFailure, classify
-from .stream import events, write_input
+from .stream import TurnTimer, events, write_input
 
 
 class QuestionPaused(ValueError):
@@ -27,7 +25,7 @@ class ACPWorker(PersistentWorker):
             raise ValueError("Could not deliver ACP answer")
 
     def _exchange(self, prompt, previous, timeout, turn, emit, peer):
-        deadline = monotonic() + timeout
+        timer = TurnTimer.for_worker(timeout)
         stop = getattr(turn, "stop", None)
         sid = previous
         text = []
@@ -43,7 +41,7 @@ class ACPWorker(PersistentWorker):
             data = json.dumps(request).encode() + b"\n"
             missing = object()
             result = missing
-            for event in events(self.proc, deadline - monotonic(), peer, input_data=data, rpc_id=self.sequence, stop=stop):
+            for event in events(self.proc, timer, peer, input_data=data, rpc_id=self.sequence, stop=stop):
                 if "method" not in event:
                     if event.get("id") != self.sequence or result is not missing:
                         raise ValueError("Unexpected ACP reply")
@@ -66,15 +64,18 @@ class ACPWorker(PersistentWorker):
                     decision = "cancelled"
                     if {"reject_once", "allow_once"} <= options.keys() and peer is not None:
                         self._progress("permission")
-                        decision = decisions.permission(peer, self.root, call, deadline, self._progress,
-                                                        stop=stop, proc=self.proc)
+                        # Both the picker and the separate host confirmation are
+                        # human decisions. Neither consumes the task time limit.
+                        with timer.pause():
+                            decision = decisions.permission(peer, self.root, call, None, self._progress,
+                                                            stop=stop, proc=self.proc)
                         self._progress("tool" if decision == "allow_once" else "generating")
                     denied |= decision != "allow_once"
                     outcome = {"outcome": "cancelled"}
                     if decision in ("allow_once", "reject_once") and decision in options:
                         outcome = {"outcome": "selected", "optionId": options[decision]}
-                    if monotonic() >= deadline or (peer is not None and select.select([peer], [], [], 0)[0]):
-                        raise ConnectionAbortedError("Permission expired")
+                    timer.check()
+                    decisions.check_active(peer, stop, self.proc)
                     self._respond({"id": event["id"], "result": {"outcome": outcome}})
                 elif method == "session/prompt" and event["method"] == "session/update":
                     if payload.get("sessionId") != sid:
@@ -131,7 +132,8 @@ class ACPWorker(PersistentWorker):
                 raise QuestionPaused("Unsupported ACP question")
             try:
                 self._progress("question")
-                prompt = decisions.ask(peer, questions.pop(), deadline, stop=stop, proc=self.proc)
+                with timer.pause():
+                    prompt = decisions.ask(peer, questions.pop(), None, stop=stop, proc=self.proc)
                 self._progress("generating")
             except WorkerFailure:
                 raise

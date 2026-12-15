@@ -94,6 +94,14 @@ class FailoverSetupTests(unittest.TestCase):
         manager.save_state(self.paths, state)
         return state
 
+    def test_changing_failover_preset_preserves_task_limit(self):
+        state = self.profiles()
+        state["relay_settings"] = dict(failover=False, continuation="off", task_timeout_seconds=1200)
+        manager.save_state(self.paths, state)
+        self.assertTrue(configure(self.paths, "balanced", apply=True)["applied"])
+        self.assertEqual(manager.load_state(self.paths)["relay_settings"],
+                         dict(failover=True, continuation="text", task_timeout_seconds=1200))
+
     def test_balanced_updates_all_settings_once_without_changing_profiles(self):
         state = self.profiles()
         state["features"] = {"auto-refresh": False, "dashboard": False, "future": False}

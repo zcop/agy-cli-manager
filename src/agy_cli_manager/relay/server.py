@@ -33,7 +33,7 @@ from .runtime import Registration
 from .translator import image_blocks
 from .persistent import PersistentWorker, retire_idle
 from .acp import ACPWorker, QuestionPaused
-from .stream import events, response
+from .stream import TurnTimer, events, response
 from .history import CONVERSATIONS, catalog, history_selection, resolve_resume_args, snapshot_history
 
 MAX_REQUEST_BYTES = 8_000_000
@@ -200,6 +200,7 @@ class ManagedWorker:
     continuation_mode: str | None = None
     catalog_account: str | None = None
     model_ids: tuple[str, ...] = ()
+    task_timeout_seconds: int = 0
 
     def check_model(self, paths, home, proxy, model):
         # An open frontend keeps its launch menu across a profile switch.
@@ -220,7 +221,8 @@ class ManagedWorker:
         if self.catalog_account:
             options["check_model"] = self.check_model
         return backend(self.binary, prompt, previous, root=self.root, failover=self.failover,
-                       persistent=self.persistent, continuation_mode=self.continuation_mode, **options)
+                       persistent=self.persistent, continuation_mode=self.continuation_mode,
+                       task_timeout_seconds=self.task_timeout_seconds, **options)
 
 
 def _validate_choices(choices):
@@ -230,7 +232,8 @@ def _validate_choices(choices):
 
 
 def backend(binary, prompt, previous, *, root=None, turn=None, emit=None, peer=None, failover=False, registration=None,
-            choices=None, persistent=None, images=None, continuation_mode=None, check_model=None):
+            choices=None, persistent=None, images=None, continuation_mode=None, check_model=None,
+            task_timeout_seconds=0, on_quiet=None):
     _validate_choices(choices)
     mode = continuation.effective_mode(failover, continuation_mode, decisions=isinstance(persistent, ACPWorker))
     content = prompt
@@ -283,8 +286,9 @@ def backend(binary, prompt, previous, *, root=None, turn=None, emit=None, peer=N
             control = (registration.cancellable(turn.request, peer)
                        if registration and turn and peer is not None else nullcontext())
             with control:
+                timer = TurnTimer(task_timeout_seconds, on_quiet=on_quiet)
                 options = dict(turn=turn, emit=emit, peer=peer, registration=registration,
-                               choices=choices, persistent=persistent)
+                               choices=choices, persistent=persistent, timeout=timer)
                 try:
                     with group.running(turn) if turn else nullcontext():
                         back, reply = worker_turn(binary, content, previous, env, **options)
@@ -326,6 +330,7 @@ def backend(binary, prompt, previous, *, root=None, turn=None, emit=None, peer=N
                         raise AccountError(message + " Could not verify saved progress. Review history.") from exc
                     if peer is not None and select.select([peer], [], [], 0)[0]:
                         raise ConnectionAbortedError
+                    timer.check()
                     turn.transfer(home.name, replacement.name)
                     try:
                         with group.running(turn):
@@ -379,7 +384,7 @@ def worker_turn(binary, prompt, previous, env, *, choices=None, persistent=None,
     return back, "Backend conversation compacted." if compact else reply
 
 
-def execute_worker(command, prompt, previous, env, *, timeout=300, turn=None, emit=None, peer=None, registration=None):
+def execute_worker(command, prompt, previous, env, *, timeout=None, turn=None, emit=None, peer=None, registration=None):
     cmd = [*command, "--output-format", "stream-json"]
     if previous:
         cmd.extend(["--conversation", previous])
@@ -417,6 +422,11 @@ class Request(socketserver.StreamRequestHandler):
             # Keep this separate from the streamed text used to deduplicate replies.
             notice = "Backend AGY stopped unexpectedly while idle. No turn was interrupted.\n\n"
             self.wfile.write(json.dumps({"delta": notice}).encode() + b"\n")
+
+    def _quiet_notice(self):
+        # Keep relay notices out of backend text and response deduplication.
+        notice = "\n\nNo update from AGY for 5 minutes. Still waiting. Press Ctrl+C to interrupt.\n\n"
+        self.wfile.write(json.dumps({"delta": notice}).encode() + b"\n")
 
     def _with_notice(self, reply, turn):
         if not getattr(self.server, "show_notices", False) or not isinstance(self.server.worker, ManagedWorker):
@@ -500,7 +510,9 @@ class Request(socketserver.StreamRequestHandler):
                 if isinstance(worker, ManagedWorker):
                     if not resumed:
                         self._save_routes(first_turn=(front, request))
+                    notices = streaming and getattr(self.server, "show_notices", False)
                     back, reply = worker(prompt, None, turn=turn, images=images, emit=emit if streaming else None,
+                                         on_quiet=self._quiet_notice if notices else None,
                                          peer=getattr(self, "connection", None),
                                          registration=getattr(self.server, "registration", None),
                                          choices=router.effective_choices(sid) if router else None)
@@ -661,6 +673,7 @@ def _relay_process(root, worker, **config):
     # backend workers. A replacement receives the listener, never active IPC.
     config.update(root=str(root), binary=str(worker.binary), options=dict(
         failover=worker.failover, idle_seconds=worker.idle_seconds, decisions=worker.decisions,
+        task_timeout_seconds=worker.task_timeout_seconds,
         continuation_mode=worker.continuation_mode, catalog_account=worker.catalog_account,
         model_ids=worker.model_ids))
     command = [sys.executable, "-I", "-S", "-B", "-c",
@@ -867,7 +880,7 @@ def run(binary, root, args, worker, *, keep_titles=False):
 
 
 def main(args, *, root=None, failover=None, worker_idle_seconds=300, decisions=False, keep_titles=False,
-         continuation_mode=None):
+         continuation_mode=None, task_timeout_seconds=None):
     # Reject unsupported options before reading any profile or resolving AGY.
     # Direct callers of run() also enter through the same argument check.
     commands.launch_choices(args)
@@ -875,6 +888,9 @@ def main(args, *, root=None, failover=None, worker_idle_seconds=300, decisions=F
     paths = build_paths(root)
     # Snapshot once per frontend. Existing sessions keep the consent they launched with.
     defaults = settings.get_settings(load_state(paths))
+    if task_timeout_seconds is None:
+        task_timeout_seconds = defaults.get("task_timeout_seconds", 0)
+    settings.validate_task_timeout(task_timeout_seconds)
     if failover is None:
         failover = defaults["failover"]
     if continuation_mode is None and failover and not decisions:
@@ -900,7 +916,7 @@ def main(args, *, root=None, failover=None, worker_idle_seconds=300, decisions=F
         if any(name in ("p", "print", "prompt") for name, _ in commands.launch_options(args)):
             worker_idle_seconds = 0
         worker = ManagedWorker(binary, root, failover, worker_idle_seconds, decisions=decisions,
-                               continuation_mode=continuation_mode)
+                               continuation_mode=continuation_mode, task_timeout_seconds=task_timeout_seconds)
         return run(binary, root, args, worker, keep_titles=keep_titles)
     finally:
         os.umask(previous_mask)

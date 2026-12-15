@@ -38,13 +38,17 @@ class RelaySettingsTests(unittest.TestCase):
         self.assertEqual(error.exception.code, 2)
         launch.assert_not_called()
 
-    def launch(self, *flags):
+    def launch_worker(self, *flags):
         with (patch.object(server, "resolve_agy_binary", return_value="fake-agy"),
               patch.object(server, "active_profile"), patch.object(server, "run", return_value=0) as run):
             self.invoke("run", *flags)
         run.assert_called_once()
         worker = run.call_args.args[-1]
         self.assertIsInstance(worker, server.ManagedWorker)
+        return worker
+
+    def launch(self, *flags):
+        worker = self.launch_worker(*flags)
         mode = continuation.effective_mode(worker.failover, worker.continuation_mode, decisions=worker.decisions)
         return worker.failover, mode
 
@@ -94,6 +98,7 @@ class RelaySettingsTests(unittest.TestCase):
             self.assertIn("Manual resume", output)
             self.assertIn("Automatic resume", output)
             self.assertIn("--include-tool-work", output)
+            self.assertIn("--task-timeout-seconds N", output)
             self.assertIn("Idle and finished chats wait", output)
             self.assertIn("AGY may repeat an action", output)
 
@@ -119,10 +124,36 @@ class RelaySettingsTests(unittest.TestCase):
     def test_incomplete_or_invalid_records_cannot_enable_failover(self):
         state = manager.load_state(self.paths)
         for invalid in ({"failover": True}, {"failover": 1, "continuation": "tools"},
-                        {"failover": True, "continuation": "unknown"}):
+                        {"failover": True, "continuation": "unknown"},
+                        {"failover": True, "continuation": "tools", "task_timeout_seconds": True}):
             with self.subTest(invalid=invalid):
                 manager.save_state(self.paths, dict(state, relay_settings=invalid))
                 self.assertEqual(self.settings(), self.defaults)
+
+    def test_task_limit_preserves_failover_and_zero_restores_unlimited(self):
+        old = self.settings("--failover", "on", "--continuation", "tools")
+        self.assertIn("Unlimited", self.invoke("settings"))
+        saved = self.settings("--task-timeout-seconds", "120")
+        self.assertEqual(saved, dict(old, task_timeout_seconds=120))
+        self.assertIn("2 min", self.invoke("settings"))
+        for value in ("-1", "0.5", "99999999999999999999999999999"):
+            self.reject("settings", "--task-timeout-seconds", value)
+        self.reject("settings", "--reset", "--task-timeout-seconds", "0")
+        self.assertEqual(self.settings(), saved)
+        self.assertEqual(self.settings("--task-timeout-seconds", "0"), old)
+        self.settings("--task-timeout-seconds", "30")
+        self.assertEqual(self.settings("--reset"), self.defaults)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux relay")
+    def test_run_uses_saved_task_limit_and_allows_per_launch_override(self):
+        self.assertEqual(self.launch_worker().task_timeout_seconds, 0)
+        saved = self.settings("--task-timeout-seconds", "75")
+        self.assertEqual(self.launch_worker("--decisions").task_timeout_seconds, 75)
+        self.assertEqual(self.launch_worker("--task-timeout-seconds", "0").task_timeout_seconds, 0)
+        worker = self.launch_worker("--task-timeout-seconds", "42", "--worker-idle-seconds", "13")
+        self.assertEqual((worker.task_timeout_seconds, worker.idle_seconds), (42, 13))
+        self.reject("run", "--task-timeout-seconds", "-1")
+        self.assertEqual(self.settings(), saved)
 
     def test_invalid_or_disabled_edits_preserve_saved_settings(self):
         self.settings("--failover", "on", "--continuation", "tools")
@@ -212,6 +243,21 @@ class RelaySettingsTests(unittest.TestCase):
         with patch.object(cli, "_relay_settings_dashboard", side_effect=AssertionError("unexpected settings")):
             text = self.dashboard(ord("l"), ord("q"))
         self.assertIn("Relay is disabled", text)
+
+    def test_dashboard_changes_task_limit_independently_of_failover(self):
+        manager.update_features(self.paths, {"log-watch": False, "auto-refresh": False})
+        select = [ord("l"), ord("j"), ord("j"), ord("j")]
+        text = self.dashboard(*select, cli.curses.KEY_RIGHT, 27, ord("q"))
+        self.assertIn("Task time limit Unlimited", text)
+        self.assertIn("clock pauses for questions and approvals", text)
+        self.assertIn("Task time limit 5 min", text)
+        self.assertEqual(self.settings(), self.defaults)
+        self.dashboard(*select, ord(" "), ord("s"), ord("q"))
+        self.assertEqual(self.settings(), dict(self.defaults, task_timeout_seconds=300))
+        self.settings("--task-timeout-seconds", "75", "--continuation", "manual")
+        text = self.dashboard(*select[:-1], cli.curses.KEY_LEFT, ord("s"), ord("q"))
+        self.assertIn("Task time limit 75 s", text)
+        self.assertEqual(self.settings(), dict(failover=False, continuation="off"))
 
     def test_stale_dashboard_cannot_overwrite_a_cli_change(self):
         original = settings.configure(self.paths)

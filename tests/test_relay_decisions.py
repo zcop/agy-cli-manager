@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
-from agy_cli_manager.relay import coordination, decisions, runtime
+from agy_cli_manager.relay import coordination, decisions, runtime, stream
 from agy_cli_manager.relay.acp import ACPWorker
 from agy_cli_manager.relay.quota import WorkerFailure
 
@@ -81,7 +81,7 @@ class DecisionTests(unittest.TestCase):
             peer, front = socket.socketpair()
             with runtime.Registration(self.root).active() as reg, peer, front:
                 with reg.cancellable(request, peer), reg.worker(123, request):
-                    future = self.pool.submit(decisions.permission, peer, self.root, CALL, monotonic() + 3)
+                    future = self.pool.submit(decisions.permission, peer, self.root, CALL, None)
                     question = decisions._line(front, monotonic() + 2)
                     if confirm:
                         decisions._send(front, {"picker": question["id"], "answer": "A1: Allow once"})
@@ -104,14 +104,17 @@ class DecisionTests(unittest.TestCase):
         self.assertFalse(list((self.root / "relay/confirm").iterdir()))
 
     def test_switch_aborts_pending_picker_and_confirmation(self):
-        for confirm in (False, True):
+        for phase in ("picker", "confirmation", "connected"):
             stop, trigger = socket.socketpair()
-            with stop, trigger:
-                future = self.pool.submit(decisions.permission, self.peer, self.root, CALL, monotonic() + 3, stop=stop)
+            with stop, trigger, socket.socket(socket.AF_UNIX) as host:
+                future = self.pool.submit(decisions.permission, self.peer, self.root, CALL, None, stop=stop)
                 question = json.loads(self.reader.readline())
-                if confirm:
+                if phase != "picker":
                     decisions._send(self.front, {"picker": question["id"], "answer": "A1: Allow once"})
-                    self.assertIn("relay confirm", json.loads(self.reader.readline())["delta"])
+                    key = json.loads(self.reader.readline())["delta"].split()[-1]
+                    if phase == "connected":
+                        host.connect(str(self.root / "relay/confirm" / key))
+                        self.assertEqual(decisions._line(host, monotonic() + 2)["id"], key)
                 trigger.sendall(b"switch")
                 with self.assertRaises(coordination.SwitchInterrupted):
                     future.result(timeout=1)
@@ -127,7 +130,7 @@ class DecisionTests(unittest.TestCase):
                 decisions.ask(self.peer, ARGS, monotonic() + 1, stop=stop, proc=worker)
             self.assertIn("picker", json.loads(self.reader.readline()))
 
-    def test_worker_exit_while_waiting_for_a_decision(self):
+    def fake_acp(self):
         binary = self.root / "fake-acp"
         binary.write_text(f"""#!{sys.executable}
 import json, os, sys
@@ -143,23 +146,71 @@ for line in sys.stdin:
     if request["method"] != "session/prompt":
         send(id=request["id"], result=dict(sessionId=sid))
         continue
-    call = dict(toolCallId="test", name="ask_question", rawInput={ARGS!r}) if phase == "question" else dict(toolCallId="test", **{CALL!r})
+    ask = phase == "question" or (phase == "review" and request["params"]["prompt"][0]["text"] != "Green")
+    call = dict(toolCallId="color", name="ask_question", rawInput={ARGS!r}) if ask else dict(toolCallId="test", **{CALL!r})
     send(method="session/update", params=dict(sessionId=sid, update=dict(sessionUpdate="tool_call", **call)))
-    if phase == "question":
+    if ask:
         send(id=request["id"], result=dict(stopReason="end_turn"))
+        if phase == "review":
+            continue
     else:
         options = [dict(kind=k, optionId=k) for k in ("reject_once", "allow_once")]
         send(id=99, method="session/request_permission", params=dict(sessionId=sid, toolCall=call, options=options))
-    sys.stdin.readline()
+    answer = json.loads(sys.stdin.readline())
+    if phase == "review" and answer["result"]["outcome"] == dict(outcome="selected", optionId="allow_once"):
+        send(id=request["id"], result=dict(stopReason="end_turn"))
+        continue
     sys.exit(1)
 """)
         binary.chmod(0o700)
+        return binary
+
+    def test_overnight_decisions_do_not_consume_the_active_task_limit(self):
+        binary = self.fake_acp()
+        worker = ACPWorker(self.root, idle_seconds=0)
+        self.addCleanup(worker.close)
+        with (patch.object(stream, "monotonic", return_value=10) as clock,
+              patch.object(decisions, "monotonic", clock), socket.socket(socket.AF_UNIX) as host):
+            future = self.pool.submit(worker.run, [binary], "demo", None,
+                                      {"HOME": str(self.root), "PHASE": "review"}, timeout=30, peer=self.peer)
+            for answer in ("Green", "Allow once"):
+                picker = json.loads(self.reader.readline())
+                clock.return_value += 43200
+                decisions._send(self.front, {"picker": picker["id"], "answer": "A1: " + answer})
+            key = json.loads(self.reader.readline())["delta"].split()[-1]
+            clock.return_value += 43200
+            host.connect(str(self.root / "relay/confirm" / key))
+            self.assertEqual(decisions._line(host, clock() + 2)["id"], key)
+            clock.return_value += 43200
+            decisions._send(host, {"allow": key})
+            self.assertEqual(future.result(timeout=2)[1], "Turn complete.")
+        self.assertFalse(list((self.root / "relay/confirm").iterdir()))
+
+    def test_switch_after_confirmation_prevents_delivery_to_the_old_worker(self):
+        worker = ACPWorker(self.root)
+        self.addCleanup(worker.close)
+        stop, trigger = socket.socketpair()
+
+        def confirmed(*args, **kwargs):
+            trigger.sendall(b"switch")
+            return "allow_once"
+
+        with (stop, trigger, patch.object(decisions, "permission", side_effect=confirmed),
+              patch.object(worker, "_respond") as respond):
+            with self.assertRaises(coordination.SwitchInterrupted):
+                worker.run([self.fake_acp()], "demo", None, {"HOME": str(self.root), "PHASE": "permission"},
+                           timeout=3, peer=self.peer, turn=Mock(stop=stop))
+            respond.assert_not_called()
+            self.assertIsNone(worker.proc)
+
+    def test_worker_exit_while_waiting_for_a_decision(self):
+        binary = self.fake_acp()
         for phase in ("eof", "question", "permission", "confirmation", "connected"):
             with self.subTest(phase=phase), socket.socket(socket.AF_UNIX) as host:
                 worker = ACPWorker(self.root)
                 self.addCleanup(worker.close)
                 future = self.pool.submit(worker.run, [binary], "private prompt", None,
-                                          {"HOME": str(self.root), "PHASE": phase}, timeout=6, peer=self.peer)
+                                          {"HOME": str(self.root), "PHASE": phase}, peer=self.peer)
                 if phase != "eof":
                     picker = json.loads(self.reader.readline())
                     self.assertIn("picker", picker)

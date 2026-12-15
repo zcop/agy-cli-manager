@@ -280,6 +280,12 @@ With no settings saved, the command returns
 {"failover": false, "continuation": "text"}
 ```
 
+Use `relay settings --task-timeout-seconds N` to save a
+[task time limit](RELAY.md#task-time-limit) or `relay run --task-timeout-seconds N`
+to override it for one launch. A positive whole number limits each prompt
+in seconds, excluding user decisions. Zero removes the limit. The JSON
+field `task_timeout_seconds` is omitted when unlimited.
+
 Use `relay settings --failover on` or `--failover off` to enable or disable
 automatic switches when quota runs out. Both `relay settings` and `relay run`
 accept `--continuation manual` or `--continuation automatic`. The choice
@@ -301,7 +307,7 @@ See [what happens to an interrupted task](RELAY.md#choose-when-agy-continues)
 for examples of each choice.
 
 `relay settings` leaves omitted values unchanged. Use `--reset` alone or with
-`--json` to restore both defaults. Combining `--reset` with an update is an error.
+`--json` to restore all defaults. Combining `--reset` with an update is an error.
 
 These [relay settings](RELAY.md#save-relay-settings) apply to future
 relay chats under the same manager root. Use `relay status --json`

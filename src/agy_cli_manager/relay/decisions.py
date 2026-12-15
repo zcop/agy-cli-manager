@@ -22,16 +22,25 @@ def _wait(reads, deadline, stop, proc):
     if stop is not None:
         reads.append(stop)
     while True:
-        remaining = max(0, deadline - monotonic())
-        wait = min(.5, remaining) if proc is not None else remaining
+        # None lets the user take as long as needed. Keep checking the
+        # worker even when the user has left the picker open overnight.
+        wait = None if deadline is None else max(0, deadline - monotonic())
+        if proc is not None:
+            wait = .5 if wait is None else min(.5, wait)
         ready = select.select(reads, [], [], wait)[0]
         # The ACP stream is suspended while a picker or confirmation is open.
         # A worker exit takes precedence over a switch or a late answer.
         _check_worker(proc)
         if stop in ready:
             raise SwitchInterrupted
-        if ready or monotonic() >= deadline:
+        if ready or (deadline is not None and monotonic() >= deadline):
             return ready
+
+
+def check_active(peer, stop, proc):
+    """Reject a decision if the worker, frontend or profile changed before delivery."""
+    if peer in _wait([peer] if peer is not None else [], 0, stop, proc):
+        raise ConnectionAbortedError("Frontend closed")
 
 
 def _line(channel, deadline, peer=None, *, stop=None, proc=None):

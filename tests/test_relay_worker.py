@@ -6,10 +6,49 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
-from agy_cli_manager.relay import server
+from agy_cli_manager.relay import server, stream
+
+
+class TurnTimerTests(unittest.TestCase):
+    def test_silent_worker_warns_once_and_can_finish_hours_later(self):
+        proc = Mock()
+        proc.poll.return_value = None
+        ready = [(Mock(fileobj=proc.stdout), 1)]
+        with (patch.object(stream, "monotonic", return_value=0) as clock,
+              patch.object(stream.selectors, "DefaultSelector") as select,
+              patch.object(stream.os, "read", side_effect=[b'{"event":"step_update"}\n',
+                                                         b'{"event":"result"}\n', b""])):
+            ticks = iter([(240, ready), (301, []), (540, []), (890, []), (7200, ready), (7201, ready)])
+            warnings = []
+
+            def advance(wait):
+                self.assertLessEqual(wait, .5)
+                clock.return_value, result = next(ticks)
+                return result
+
+            select.return_value.__enter__.return_value.select.side_effect = advance
+            timer = stream.TurnTimer(on_quiet=lambda: warnings.append(clock()))
+            records = list(stream.events(proc, timer))
+        self.assertEqual(warnings, [540])
+        self.assertEqual(records, [{"event": "step_update"}, {"event": "result"}])
+
+    def test_user_input_pauses_but_does_not_reset_the_task_limit(self):
+        warn = Mock()
+        with patch.object(stream, "monotonic", return_value=0) as clock:
+            timer = stream.TurnTimer(120, on_quiet=warn)
+            clock.return_value = 90
+            with timer.pause():
+                clock.return_value += 43200
+            clock.return_value += 29
+            timer.check()
+            timer.check_quiet()
+            warn.assert_not_called()
+            clock.return_value += 1
+            with self.assertRaises(subprocess.TimeoutExpired):
+                timer.check()
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "Linux relay")

@@ -184,6 +184,28 @@ else:
         self.assertEqual(self.db.execute(idle_query, (idle_front,)).fetchall(), saved_turns)
         self.assertEqual(idle_history.read_bytes(), saved_history)
 
+    def test_automatic_continuation_keeps_the_original_task_limit(self):
+        front, sid = self.mapped_chat()
+        calls = []
+
+        def worker(binary, prompt, previous, env, *, turn, timeout, **kwargs):
+            calls.append((Path(env["HOME"]).name, prompt))
+            if prompt == "task":
+                clock.return_value += 25
+                return response(self.quota_events(sid, turn), sid, turn)
+            clock.return_value += 5
+            timeout.check()
+            self.fail("Continuation received a fresh time limit")
+
+        with (patch("agy_cli_manager.relay.stream.monotonic", return_value=10) as clock,
+              patch.object(server, "worker_turn", worker),
+              self.assertRaisesRegex(server.AccountError, "timed out")):
+            self.send(front, task_timeout_seconds=30)
+        self.assertEqual(calls, [("a", "task"), ("b", "continue")])
+        row, = list_sessions(self.database)
+        self.assertTrue(row["pending_request"])
+        self.assertEqual(row["account"], "b")
+
     def test_continuation_off_switches_without_continuing_saved_text(self):
         front, sid = self.mapped_chat()
 
