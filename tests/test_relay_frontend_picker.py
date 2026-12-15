@@ -6,6 +6,7 @@ import json
 import socket
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock
 from uuid import uuid4
 
 from agy_cli_manager.relay.frontend import Frontend
@@ -111,6 +112,36 @@ class FrontendPickerTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("expired", result)
         self.assertIsNone(self.server.pending_picker)
+
+    def test_lost_relay_while_forwarding_does_not_resend_a_decision(self):
+        for error in (BrokenPipeError, ConnectionResetError):
+            channel, manager = socket.socketpair()
+            with self.subTest(error=error), channel, manager:
+                broken = Mock(wraps=channel)
+                broken.sendall.side_effect = error
+                picker = Picker(self.sid, self.picker.call["args"], call_id=self.picker.call["id"])
+                self.server.pending_picker = (broken, picker)
+                status, result = self.post(self.answer)
+                self.assertEqual(status, 400)
+                self.assertIn("relay sessions", result)
+                self.assertNotIn("Allow once", result)
+                self.assertIsNone(self.server.pending_picker)
+                broken.sendall.assert_called_once()
+                self.assertEqual(manager.recv(1), b"")
+
+    def test_relay_eof_after_streamed_text_ends_with_recovery_instructions(self):
+        with ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(self.post, self.answer)
+            try:
+                self.assertIn(b"Allow once", self.manager.recv(4096))
+                self.manager.sendall(b'{"delta":"Partial reply"}\n')
+            finally:
+                self.manager.shutdown(socket.SHUT_WR)
+            status, result = pending.result()
+        self.assertEqual(status, 200)
+        self.assertEqual(result.count("Partial reply"), 1)
+        self.assertIn("relay sessions", result)
+        self.assertIn("STOP", result)
 
     def test_altered_question_fails_closed_with_local_reason(self):
         self.answer["contents"][0]["parts"][0]["functionCall"]["args"] = {"private": "secret"}

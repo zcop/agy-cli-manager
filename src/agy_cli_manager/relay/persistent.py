@@ -11,6 +11,7 @@ import subprocess
 import threading
 from uuid import UUID
 
+from .lifetime import start_worker
 from .stream import events, response
 
 
@@ -199,8 +200,7 @@ class PersistentWorker:
             if previous:
                 retire_idle(self.root, previous)
             args = self._arguments(command, previous)
-            self.proc = subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                         stderr=subprocess.DEVNULL, start_new_session=True, bufsize=0)
+            self.proc = start_worker(args, env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
             self.started_at = utc_now().isoformat()
         try:
             if self.registration:

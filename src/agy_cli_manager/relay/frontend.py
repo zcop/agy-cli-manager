@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -126,13 +127,15 @@ class Frontend(BaseHTTPRequestHandler):
                 channel.connect(self.relay_path)
             channel.sendall(json.dumps(message).encode() + b"\n")
             self.forward(channel, sid)
-        except (BrokenPipeError, ConnectionResetError):
-            return
         except (OSError, ValueError):
-            if self.started:
-                self.wfile.write(encode_reply("\nRelay interrupted. Review history before retrying."))
-            else:
-                self.request_error("Manager worker failed")
+            # A reset can come from either end. Never let a lost relay look
+            # like a transient HTTP failure that AGY could silently retry.
+            notice = "Relay interrupted. Check agy-cli-manager relay sessions before retrying."
+            with suppress(OSError):
+                if self.started:
+                    self.wfile.write(encode_reply("\n" + notice))
+                else:
+                    self.request_error(notice)
         finally:
             if not getattr(self.server, "pending_picker", None):
                 channel.close()

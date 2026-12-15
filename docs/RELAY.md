@@ -52,7 +52,8 @@ agy-cli-manager relay run
 ```
 
 Enter `/relay help` in the chat. Exit with `/quit`. The relay runs only for
-this launch. Installation leaves the ordinary `agy` command, shell startup
+this launch. Closing the dashboard or stopping the background monitor
+leaves relay chats open. Installation leaves the ordinary `agy` command, shell startup
 files, firewall and certificate store unchanged. It starts no service.
 
 ### What can access your data
@@ -423,6 +424,12 @@ agy-cli-manager relay status
 agy-cli-manager relay workers
 agy-cli-manager relay sessions
 ```
+
+**Relay crashed.** The affected frontend closes. Other chats stay open.
+The manager stops that backend's process group and removes the temporary
+frontend copy. A tool that started a separate session may still be running.
+Check `relay sessions` for a pending request. Review it before
+[resuming the chat](#resume-a-chat). The relay never resends the prompt.
 
 **Switch paused.** If no standby qualifies, current jobs can finish. The
 relay stops idle workers and refuses new prompts across all workspaces.

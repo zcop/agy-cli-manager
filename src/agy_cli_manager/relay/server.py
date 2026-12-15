@@ -22,6 +22,7 @@ from agy_cli_manager.manager import (
 )
 from agy_cli_manager.profile_history import MIGRATION, RESUME, history_home
 from .isolation import sandbox_command
+from .lifetime import RECOVERY, guard_frontend, start_worker
 from . import commands, continuation, coordination, graceful, quota, settings, switch_pause, titles
 from .quota import worker_environment
 from .sessions import Turn, TurnBlocked
@@ -283,8 +284,7 @@ def execute_worker(command, prompt, previous, env, *, timeout=300, turn=None, em
     if previous:
         cmd.extend(["--conversation", previous])
     cmd.append("--print=" + prompt)
-    with subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, start_new_session=True) as proc:
+    with start_worker(cmd, env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as proc:
         try:
             lifetime = registration.worker(proc.pid, turn.request) if registration and turn else nullcontext()
             with lifetime:
@@ -433,6 +433,30 @@ def list_history(paths):
              "title": names.get((chat.front, chat.back))} for chat in chats]
 
 
+def _run_frontend(relay, cmd):
+    """A dead request loop must not leave an interactive frontend hanging."""
+    thread = threading.Thread(target=relay.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with subprocess.Popen(cmd, env={"PATH": "/usr/bin:/bin"}) as frontend:
+            try:
+                while thread.is_alive():
+                    try:
+                        return frontend.wait(timeout=.25)
+                    except subprocess.TimeoutExpired:
+                        pass
+                print(RECOVERY, file=sys.stderr)
+                return 1
+            finally:
+                if frontend.poll() is None:
+                    frontend.kill()
+                    frontend.wait()
+    finally:
+        if thread.is_alive():
+            relay.shutdown()
+        thread.join()
+
+
 def run(binary, root, args, worker, *, keep_titles=False):
     choices = commands.launch_choices(args)
     if not binary or not Path(binary).is_file():
@@ -441,7 +465,7 @@ def run(binary, root, args, worker, *, keep_titles=False):
         raise ValueError("Relay mode requires Linux and /usr/bin/bwrap.")
     state = workspace_dir(root)
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp, guard_frontend(tmp):
         profile = Path(tmp) / "frontend"
         profile.mkdir(mode=0o700)
         (profile / CONVERSATIONS).mkdir(parents=True, mode=0o700)
@@ -506,7 +530,6 @@ def run(binary, root, args, worker, *, keep_titles=False):
                                                 choices=choices, set_stopped=set_stopped)
             args = commands.frontend_args(args)
             relay.opened = set()
-            threading.Thread(target=relay.serve_forever, daemon=True).start()
             cmd = sandbox_command(binary, ("frontend.py", "translator.py", "isolation.py",
                                            "frontend_log.py", "picker.py", "titles.py"))
             if keep_titles:
@@ -517,9 +540,8 @@ def run(binary, root, args, worker, *, keep_titles=False):
                         "--dir", "/work", "--chdir", "/work", "--", "/usr/bin/python3", "-B",
                         "/app/frontend.py", *args])
             try:
-                return subprocess.call(cmd, env={"PATH": "/usr/bin:/bin"})
+                return _run_frontend(relay, cmd)
             finally:
-                relay.shutdown()
                 if isinstance(worker, ManagedWorker) and worker.persistent:
                     worker.persistent.close()
                     worker.persistent = None
