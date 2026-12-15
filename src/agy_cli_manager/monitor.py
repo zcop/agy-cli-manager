@@ -183,7 +183,7 @@ def _tick(paths, backoff, still_running=None):
         target, _ = manager._pick_auto_refresh_target(state, manager.utc_now(), backoff)
         if target and (still_running is None or still_running()):
             try:
-                manager.refresh_account_usage(paths, target)
+                manager._refresh_usage(paths, target, scheduled=True)
                 backoff.pop(target, None)
             except (ValueError, OSError, subprocess.SubprocessError):
                 backoff[target] = time.time() + 60

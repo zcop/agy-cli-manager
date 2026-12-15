@@ -18,6 +18,7 @@ from agy_cli_manager import dashboard_menu
 from agy_cli_manager.manager import (
     _account_due_for_refresh,
     _pick_auto_refresh_target,
+    _refresh_usage,
     OPTIONAL_FEATURES,
     get_features,
     update_features,
@@ -1358,11 +1359,11 @@ def _refresh_dashboard_snapshot(paths):
     return get_status_snapshot(paths)
 
 
-def _start_usage_refresh_worker(paths, name: str, result_queue: SimpleQueue) -> threading.Thread:
+def _start_usage_refresh_worker(paths, name: str, result_queue: SimpleQueue, *, manual=False) -> threading.Thread:
     def _worker() -> None:
         try:
-            refresh_account_usage(paths, name)
-            result_queue.put({"account": name, "ok": True})
+            result = _refresh_usage(paths, name, scheduled=not manual)
+            result_queue.put({"account": name, "ok": True, "skipped": result is None})
         except Exception as exc:
             result_queue.put(
                 {
@@ -2292,7 +2293,7 @@ def _dashboard(stdscr, paths, session=None):
                 account_name = refresh_event["account"]
                 if refresh_event.get("ok"):
                     refresh_backoff_until.pop(account_name, None)
-                    message = f"Refreshed {account_name}."
+                    message = "" if refresh_event.get("skipped") else f"Refreshed {account_name}."
                 else:
                     refresh_backoff_until[account_name] = time.time() + 60
                     message = f"Background refresh failed for {account_name}: {refresh_event.get('error', 'unknown error')}"
@@ -2645,7 +2646,7 @@ def _dashboard(stdscr, paths, session=None):
                     message = f"Refresh already running for {refresh_inflight_name}."
                 else:
                     refresh_backoff_until.pop(selected_name, None)
-                    refresh_thread = _start_usage_refresh_worker(paths, selected_name, refresh_result_queue)
+                    refresh_thread = _start_usage_refresh_worker(paths, selected_name, refresh_result_queue, manual=True)
                     refresh_inflight_name = selected_name
                     message = f"Background refreshing {selected_name}..."
             elif key in (10, 13, curses.KEY_ENTER, ord("a"), ord("A")):

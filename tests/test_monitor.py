@@ -10,7 +10,8 @@ import time
 import unittest
 from unittest.mock import Mock, call, patch
 
-from agy_cli_manager import cli, manager, monitor, watch
+from agy_cli_manager import cli, manager, monitor, quota_checks, watch
+from agy_cli_manager.relay import coordination
 
 
 @unittest.skipUnless(os.name == "posix", "Detached monitoring uses Unix file locks")
@@ -152,6 +153,60 @@ class MonitorTests(unittest.TestCase):
         self.assertIsNone(self.session().lease)
         self.assertEqual(monitor.status(self.paths)["status"], "dashboard")
 
+    def test_monitor_skips_account_refreshed_by_relay_before_lock_acquisition(self):
+        token = manager.account_dir(self.paths, "work") / ".gemini" / manager.MANAGED_PROFILE_FILES[0]
+        token.parent.mkdir(parents=True)
+        token.write_text('{"token":{"access_token":"synthetic"}}')
+        state = manager.load_state(self.paths)
+        state.update(active="work", accounts={"work": {"enabled": True}},
+                     features={"auto-refresh": True, "log-watch": False, "relay": True})
+        manager.save_state(self.paths, state)
+        acquire = manager.manager_lock
+
+        def acquire_after_relay(paths):
+            # Finish the relay's check just as the monitor tries to take the
+            # manager lock. Both schedulers initially saw the same due account.
+            if lock.call_count == 1:
+                with coordination.admission(paths):
+                    fresh = quota_checks.refresh_due_locked(paths, manager.load_state(paths), "/fake/relay")
+                    self.assertFalse(manager._account_due_for_refresh(fresh["accounts"]["work"]))
+            return acquire(paths)
+
+        def native(argv, **kwargs):
+            usage = "Gemini Models\tWeekly Limit Remaining\t80%\t2099-01-01T00:00:00Z"
+            return subprocess.CompletedProcess(argv, 0, stdout="1.5.30" if argv[1] == "--version" else usage)
+
+        with (patch.object(manager, "resolve_agy_binary", return_value="/fake/monitor"),
+              patch.object(manager, "manager_lock", side_effect=acquire_after_relay) as lock,
+              patch.object(subprocess, "run", side_effect=native) as run):
+            monitor._tick(self.paths, {})
+        probes = [c.args[0] for c in run.call_args_list if c.args[0][1] != "--version"]
+        self.assertEqual(probes, [["/fake/relay", "usage", "--json"]])
+
+    def test_scheduled_checks_recheck_eligibility_without_blocking_manual_refresh(self):
+        manager.account_dir(self.paths, "work").mkdir()
+        state = manager.load_state(self.paths)
+        for enabled, accounts in (
+            (False, {"work": {"enabled": True}}),
+            (True, {"work": {"enabled": False}}),
+            (True, {"work": {"next_live_check_at": "2099-01-01T00:00:00Z"}}),
+        ):
+            state["features"]["auto-refresh"] = enabled
+            state["accounts"] = accounts
+            manager.save_state(self.paths, state)
+            with (self.subTest(enabled=enabled, accounts=accounts),
+                  patch.object(manager, "_refresh_native_locked") as native,
+                  patch.object(manager, "_extract_access_token") as token):
+                self.assertIsNone(manager._refresh_usage(self.paths, "work", scheduled=True, agy_binary="/fake"))
+                with patch.object(manager, "resolve_agy_binary", side_effect=ValueError("no CLI")):
+                    self.assertIsNone(manager._refresh_usage(self.paths, "work", scheduled=True))
+                native.assert_not_called()
+                token.assert_not_called()
+        with patch.object(manager, "_refresh_native_locked") as native:
+            result = manager.refresh_account_usage(self.paths, "work", agy_binary="/fake")
+            self.assertIs(result, native.return_value)
+            native.assert_called_once()
+
     def test_tick_obeys_feature_changes_and_refresh_backoff_by_account(self):
         state = manager.load_state(self.paths)
         state["active"] = "work"
@@ -166,7 +221,7 @@ class MonitorTests(unittest.TestCase):
         manager.save_state(self.paths, state)
         backoff = {}
         with (patch.object(watch, "poll_quota_logs") as poll,
-              patch.object(manager, "refresh_account_usage", side_effect=[ValueError("offline"), None, None]) as refresh):
+              patch.object(manager, "_refresh_usage", side_effect=[ValueError("offline"), None, None]) as refresh):
             monitor._tick(self.paths, backoff)
             poll.assert_called_once_with(self.paths, rotate=True)
             refresh.assert_not_called()
@@ -180,7 +235,8 @@ class MonitorTests(unittest.TestCase):
             manager.update_features(self.paths, {"auto-refresh": False})
             monitor._tick(self.paths, backoff)
             self.assertEqual(refresh.call_args_list, [
-                call(self.paths, "work"), call(self.paths, "backup"), call(self.paths, "work"),
+                call(self.paths, "work", scheduled=True), call(self.paths, "backup", scheduled=True),
+                call(self.paths, "work", scheduled=True),
             ])
             poll.assert_called_once()
 
@@ -188,8 +244,8 @@ class MonitorTests(unittest.TestCase):
         manager.account_dir(self.paths, "work").mkdir()
         manager.update_features(self.paths, {"auto-refresh": True})
         with (patch.object(watch, "poll_quota_logs", side_effect=OSError("unreadable log")),
-              patch.object(manager, "refresh_account_usage") as refresh):
+              patch.object(manager, "_refresh_usage") as refresh):
             monitor._tick(self.paths, {}, lambda: False)
             refresh.assert_not_called()
             monitor._tick(self.paths, {}, lambda: True)
-            refresh.assert_called_once_with(self.paths, "work")
+            refresh.assert_called_once_with(self.paths, "work", scheduled=True)

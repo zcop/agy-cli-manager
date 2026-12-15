@@ -187,7 +187,7 @@ class DashboardMenuTests(unittest.TestCase):
         with (patch.object(cli, "_start_usage_refresh_worker") as refresh,
               patch.object(cli, "_setup_dashboard") as setup):
             text = self.dashboard(ord("u"), curses.KEY_F4, 10)
-        refresh.assert_called_once_with(self.paths, "a", ANY)
+        refresh.assert_called_once_with(self.paths, "a", ANY, manual=True)
         setup.assert_not_called()
         self.assertIn("Refresh in progress for a", text)
 

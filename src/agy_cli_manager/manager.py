@@ -1715,9 +1715,10 @@ def refresh_due_account(
     target = pick_due_refresh_account(paths)
     if target is None:
         return None
-    return refresh_account_usage(
+    return _refresh_usage(
         paths,
         target,
+        scheduled=True,
         agy_binary=agy_binary,
         warmup_timeout_seconds=warmup_timeout_seconds,
     )
@@ -1770,14 +1771,33 @@ def refresh_account_usage(
     agy_binary: str | None = None,
     warmup_timeout_seconds: int = 45,
 ) -> UsageRefreshResult:
+    """An explicit refresh always runs, even when the cached result is fresh."""
+    result = _refresh_usage(paths, name, scheduled=False, agy_binary=agy_binary,
+                            warmup_timeout_seconds=warmup_timeout_seconds)
+    assert result is not None
+    return result
+
+
+def _still_due(state: dict, name: str | None) -> bool:
+    # A relay turn can update quota while a scheduler waits for manager_lock.
+    return (name in state["accounts"] and _feature_flags(state)["auto-refresh"]
+            and _account_due_for_refresh(state["accounts"][name]))
+
+
+def _refresh_usage(
+    paths: ManagerPaths, name: str | None, *, scheduled: bool,
+    agy_binary: str | None = None, warmup_timeout_seconds: int = 45,
+) -> UsageRefreshResult | None:
     try:
         binary = resolve_agy_binary(agy_binary)
     except ValueError:
         # Library users may have saved OAuth credentials but no local agy.
-        return _refresh_cloud_usage(paths, name, agy_binary=agy_binary,
+        return _refresh_cloud_usage(paths, name, scheduled=scheduled, agy_binary=agy_binary,
                                     warmup_timeout_seconds=warmup_timeout_seconds)
     with manager_lock(paths):
         state = sync_state_from_disk(paths, load_state(paths))
+        if scheduled and not _still_due(state, name):
+            return None
         account_name, _ = _resolve_usage_refresh_target(paths, state, name)
         source_home = account_dir(paths, account_name)
         live_dir = get_live_dir(state) if name is None else None
@@ -1808,12 +1828,14 @@ def refresh_account_usage(
 
 
 def _refresh_cloud_usage(
-    paths: ManagerPaths, name: str | None, *, agy_binary: str | None, warmup_timeout_seconds: int,
-) -> UsageRefreshResult:
+    paths: ManagerPaths, name: str | None, *, scheduled: bool, agy_binary: str | None, warmup_timeout_seconds: int,
+) -> UsageRefreshResult | None:
     live_home = None
     initial_live_token = None
     with manager_lock(paths):
         state = sync_state_from_disk(paths, load_state(paths))
+        if scheduled and not _still_due(state, name):
+            return None
         account_name, _ = _resolve_usage_refresh_target(paths, state, name)
         source_home = account_dir(paths, account_name)
         if name is None and state.get("active") == account_name:
