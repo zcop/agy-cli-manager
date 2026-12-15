@@ -10,22 +10,35 @@ from uuid import UUID, uuid4
 from agy_cli_manager.manager import default_root
 from .coordination import SwitchInterrupted
 from .persistent import _address
+from .quota import WorkerFailure
 
 
-def _wait(reads, deadline, stop):
+def _check_worker(proc):
+    if proc is not None and proc.poll() is not None:
+        raise WorkerFailure("exited")
+
+
+def _wait(reads, deadline, stop, proc):
     if stop is not None:
         reads.append(stop)
-    ready = select.select(reads, [], [], max(0, deadline - monotonic()))[0]
-    if stop in ready:
-        raise SwitchInterrupted
-    return ready
+    while True:
+        remaining = max(0, deadline - monotonic())
+        wait = min(.5, remaining) if proc is not None else remaining
+        ready = select.select(reads, [], [], wait)[0]
+        if stop in ready:
+            raise SwitchInterrupted
+        # The ACP stream is suspended while a picker or confirmation is open.
+        # Discard a late answer if its original worker disappeared.
+        _check_worker(proc)
+        if ready or monotonic() >= deadline:
+            return ready
 
 
-def _line(channel, deadline, peer=None, *, stop=None):
+def _line(channel, deadline, peer=None, *, stop=None, proc=None):
     data = bytearray()
     while len(data) <= 65536:
         reads = [channel] if peer is None else [channel, peer]
-        ready = _wait(reads, deadline, stop)
+        ready = _wait(reads, deadline, stop, proc)
         if peer in ready:
             raise ConnectionAbortedError("Frontend closed")
         if not ready:
@@ -45,7 +58,7 @@ def _send(channel, message):
     channel.sendall(json.dumps(message).encode() + b"\n")
 
 
-def ask(peer, args, deadline, *, stop=None):
+def ask(peer, args, deadline, *, stop=None, proc=None):
     """Only one question with a fixed set of single-select options is supported."""
     questions = args.get("questions")
     if not isinstance(questions, list) or len(questions) != 1:
@@ -61,8 +74,9 @@ def ask(peer, args, deadline, *, stop=None):
             or len(set(options)) != len(options) or len(json.dumps(args)) > 16000):
         raise ValueError("Unsupported question")
     key = str(uuid4())
+    _check_worker(proc)
     _send(peer, {"picker": args, "id": key})
-    reply = _line(peer, deadline, stop=stop)
+    reply = _line(peer, deadline, stop=stop, proc=proc)
     if not isinstance(reply, dict) or reply.get("picker") != key:
         raise ValueError("Unrelated picker response")
     for value in options:
@@ -71,7 +85,7 @@ def ask(peer, args, deadline, *, stop=None):
     return None
 
 
-def permission(peer, root, call, deadline, progress=None, *, stop=None):
+def permission(peer, root, call, deadline, progress=None, *, stop=None, proc=None):
     """Picker text alone never authorizes execution. Only an exact allow-once is supported."""
     if not isinstance(call.get("name"), str) or not isinstance(call.get("rawInput"), dict):
         return "cancelled"
@@ -91,19 +105,20 @@ def permission(peer, root, call, deadline, progress=None, *, stop=None):
             command = shlex.join([*prefix, "relay", "confirm", key])
             label = (f"Backend permission request {operation}\n"
                      "Allow once requires a separate terminal confirmation.")
-            choice = ask(peer, {"questions": [{"question": label, "options": ["Deny", "Allow once"]}]}, deadline, stop=stop)
+            choice = ask(peer, {"questions": [{"question": label, "options": ["Deny", "Allow once"]}]},
+                         deadline, stop=stop, proc=proc)
             if choice != "Allow once":
                 return "reject_once" if choice == "Deny" else "cancelled"
             if progress:
                 progress("confirmation")
             _send(peer, {"delta": f"Review in another terminal to allow once:\n{command}\n"})
-            ready = _wait([listener, peer], deadline, stop)
+            ready = _wait([listener, peer], deadline, stop, proc)
             if peer in ready or listener not in ready:
                 return "cancelled"
             client, _ = listener.accept()
             with client:
                 _send(client, {"id": key, "operation": operation})
-                if _line(client, deadline, peer, stop=stop) != {"allow": key}:
+                if _line(client, deadline, peer, stop=stop, proc=proc) != {"allow": key}:
                     return "cancelled"
                 return "allow_once"
         finally:

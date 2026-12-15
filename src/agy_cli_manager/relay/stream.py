@@ -10,6 +10,14 @@ from .coordination import SwitchInterrupted
 from .quota import WorkerFailure, classify
 
 
+def write_input(proc, data):
+    """Distinguish a closed AGY input pipe from a disconnected frontend."""
+    try:
+        return os.write(proc.stdin.fileno(), data)
+    except BrokenPipeError as exc:
+        raise WorkerFailure("exited") from exc
+
+
 def events(proc, timeout, peer=None, *, input_data=None, rpc_id=None, stop=None):
     deadline = monotonic() + timeout
     buf = bytearray()
@@ -27,7 +35,13 @@ def events(proc, timeout, peer=None, *, input_data=None, rpc_id=None, stop=None)
             remaining = deadline - monotonic()
             if remaining <= 0:
                 raise subprocess.TimeoutExpired("agy", timeout)
-            ready = selector.select(remaining)
+            ready = selector.select(min(remaining, .5))
+            # Tools may inherit stdout, keeping the pipe open after AGY
+            # exits. Give any buffered result or switch notification priority.
+            if not ready and proc.poll() is not None:
+                ready = selector.select(0)
+                if not ready:
+                    raise WorkerFailure("exited")
             # A disconnect always wins. Do not interrupt a tool or a partial
             # response and then infer from a truncated stream that it was safe.
             if any(key.fileobj is peer for key, _ in ready):
@@ -38,7 +52,7 @@ def events(proc, timeout, peer=None, *, input_data=None, rpc_id=None, stop=None)
                 raise SwitchInterrupted
             for key, _ in ready:
                 if key.fileobj is proc.stdin:
-                    count = os.write(proc.stdin.fileno(), remaining_input)
+                    count = write_input(proc, remaining_input)
                     remaining_input = remaining_input[count:]
                     if not remaining_input:
                         selector.unregister(proc.stdin)
@@ -46,7 +60,11 @@ def events(proc, timeout, peer=None, *, input_data=None, rpc_id=None, stop=None)
                 block = os.read(proc.stdout.fileno(), 65536)
                 if not block:
                     if buf.strip():
-                        yield json.loads(buf)
+                        try:
+                            last = json.loads(buf)
+                        except ValueError as exc:
+                            raise WorkerFailure("exited") from exc
+                        yield last
                     proc.wait(timeout=max(0, deadline - monotonic()))
                     return
                 buf.extend(block)
@@ -97,6 +115,8 @@ def response(events, previous, turn=None, emit=None):
             text = step.get("text_delta")
             if isinstance(text, str) and text:
                 emit(text)
+    if result is None and failure == "unknown":
+        raise WorkerFailure("exited")
     if not result or result.get("status") != "SUCCESS":
         kind = classify(result.get("error", result)) if result else "unknown"
         raise WorkerFailure(failure if kind == "unknown" else kind)

@@ -1,16 +1,19 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from agy_cli_manager import manager
-from agy_cli_manager.relay import runtime, server
+from agy_cli_manager.relay import runtime, server, sessions
 from agy_cli_manager.relay.persistent import PersistentWorker, retire_idle
 from agy_cli_manager.relay.quota import WorkerFailure
 
@@ -43,7 +46,10 @@ sid = sys.argv[sys.argv.index("--conversation")+1] if "--conversation" in sys.ar
 print(json.dumps(dict(event="init", conversation_id=sid)), flush=True)
 for line in sys.stdin:
     prompt = json.loads(line)["message"]["content"]
-    if prompt == "exit":
+    if "COUNT_PATH" in os.environ:
+        with open(os.environ["COUNT_PATH"], "ab") as counter:
+            counter.write(b".")
+    if prompt in ("exit", "exit-private-marker"):
         sys.exit(1)
     if prompt == "hang":
         time.sleep(15)
@@ -122,6 +128,7 @@ for line in sys.stdin:
         with patch.object(server, "resolve_agy_binary", return_value=str(self.binary)), \
                 patch.object(server, "run") as launch:
             for args, options, expected in [([], {}, 300), (["-p", "hello"], {}, 0),
+                                            (["-print=hello"], {}, 0),
                                             ([], {"worker_idle_seconds": 0}, 0),
                                             ([], {"worker_idle_seconds": 45}, 45)]:
                 server.main(args, root=self.root, **options)
@@ -169,9 +176,88 @@ for line in sys.stdin:
         sid, _ = self.send("idle", worker=worker)
         worker.thread.join(3)
         self.assertIsNone(worker.proc)
+        self.assertFalse(worker.take_idle_exit())
         self.send("resume", sid, worker=worker)
         manager.update_features(self.paths, {"relay": False})
         self.assertIsNone(worker.proc)
+        self.assertFalse(worker.take_idle_exit())
+
+    def test_unexpected_idle_exit_restarts_on_next_prompt_and_reports_once(self):
+        calls = self.root / "calls"
+        env = dict(self.env, COUNT_PATH=str(calls))
+        sid, _ = self.send("start", env=env)
+        old = self.worker.proc
+        old.kill()
+        self.worker.thread.join(3)
+        self.assertIsNone(self.worker.proc)
+        self.assertEqual(calls.read_bytes(), b".")
+        resumed, reply = self.send("next", sid, env=env)
+        self.assertEqual((resumed, reply), (sid, f"{self.worker.proc.pid} next"))
+        self.assertIsNot(self.worker.proc, old)
+        self.assertTrue(self.worker.take_idle_exit())
+        self.assertFalse(self.worker.take_idle_exit())
+        self.assertEqual(calls.read_bytes(), b"..")
+        retire_idle(self.root, sid)
+        self.assertFalse(self.worker.take_idle_exit())
+
+    def test_busy_exit_is_distinct_from_quota_and_never_replayed(self):
+        calls = self.root / "calls"
+        env = dict(self.env, COUNT_PATH=str(calls))
+        sid, _ = self.send("start", env=env)
+        with self.assertRaises(WorkerFailure) as failure:
+            self.send("exit-private-marker", sid, env=env)
+        self.assertEqual(str(failure.exception), "exited")
+        self.assertIsNone(self.worker.proc)
+        self.assertFalse(self.worker.take_idle_exit())
+        self.assertEqual(calls.read_bytes(), b"..")
+        with self.assertRaisesRegex(WorkerFailure, "^quota$"):
+            self.send("fail", sid, env=env)
+        self.assertFalse(self.worker.take_idle_exit())
+        self.assertEqual(calls.read_bytes(), b"...")
+
+    def test_relay_reports_idle_and_busy_exits_and_keeps_serving(self):
+        profile = manager.account_dir(self.paths, "test") / ".gemini/antigravity-cli"
+        profile.mkdir(parents=True)
+        (profile / "antigravity-oauth-token").write_text('{"token":{"access_token":"synthetic"}}')
+        manager.save_state(self.paths, dict(active="test", accounts={"test": {"enabled": True}}, live_dir=None))
+        state = server.workspace_dir(self.root)
+        path = str(self.root.parent / "relay.sock")
+        worker = server.ManagedWorker(self.binary, self.root, idle_seconds=60)
+
+        def ask(prompt, request=None):
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(5)
+                client.connect(path)
+                client.sendall(json.dumps([str(uuid4()), prompt, request or str(uuid4())]).encode() + b"\n")
+                with client.makefile("rb") as stream:
+                    return [json.loads(line) for line in stream]
+
+        with server._relay_process(self.root, worker, path=path, aliases={}, choices={},
+                                   show_notices=True, initial_titles=None) as proc:
+            self.assertTrue(ask("first")[0]["final"].endswith(" first"))
+            idle, = runtime.workers(state)
+            self.assertEqual(idle["state"], "idle")
+            os.kill(idle["pid"], signal.SIGKILL)
+            deadline = time.monotonic() + 4
+            while runtime.workers(state):
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.01)
+            notice, help_reply = ask("/relay help")
+            self.assertIn("unexpectedly while idle", notice["delta"])
+            self.assertEqual(ask("/relay help"), [help_reply])
+
+            request = str(uuid4())
+            failure, = ask("exit-private-marker", request)
+            self.assertTrue(failure["backend_exit"])
+            self.assertIn("Backend AGY stopped unexpectedly", failure["final"])
+            self.assertIn("relay acknowledge " + request, failure["final"])
+            self.assertNotIn("private-marker", failure["final"])
+            self.assertEqual(ask("/relay help"), [help_reply])
+            self.assertIsNone(proc.poll())
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(runtime.registrations(state), [])
+        rows = sessions.list_sessions(state / "sessions.sqlite")
+        self.assertEqual([row["pending_request"] for row in rows if row["pending_request"]], [request])
 
     def test_cancel_busy_worker_by_request_only(self):
         request = str(uuid4())

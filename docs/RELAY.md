@@ -60,8 +60,8 @@ files, firewall and certificate store unchanged. It starts no service.
 
 | Component | Access |
 |---|---|
-| Frontend | Runs in an empty workspace with a temporary home, local key and read-only conversation snapshots. It has no direct internet route. |
-| Relay | Uses a private Unix socket under `/tmp`. Its HTTP listener is accessible only on loopback inside the frontend namespace. |
+| Frontend | Runs in an empty workspace with a temporary home, local key and read-only conversation snapshots. Its HTTP listener is local to the sandbox. It has no direct internet route. |
+| Relay | Runs separately from the frontend. They communicate through a private Unix socket under `/tmp`. |
 | Backend | Runs on the host with your file permissions. It can edit project files, execute tools and send prompts, history, attachments and project context to Google using the account's network settings. |
 | Manager | Stores profiles under `~/.agy-cli-manager` by default. Switching can update the live profile under `~/.gemini` and the configured keyring. |
 
@@ -425,11 +425,21 @@ agy-cli-manager relay workers
 agy-cli-manager relay sessions
 ```
 
-**Relay crashed.** The affected frontend closes. Other chats stay open.
-The manager stops that backend's process group and removes the temporary
-frontend copy. A tool that started a separate session may still be running.
-Check `relay sessions` for a pending request. Review it before
-[resuming the chat](#resume-a-chat). The relay never resends the prompt.
+**Backend AGY crashed.** The chat stays open. If a task was running,
+review the pending request and any tool effects before continuing.
+If the worker was idle, the next interaction shows a notice. A new
+worker starts when needed.
+
+**Relay crashed.** The chat stays open offline. The frontend shows
+“Relay is not running” during a reply or on your next prompt or picker
+answer. It cannot reconnect or resend your prompt. Exit with `/quit`.
+Check `agy-cli-manager relay sessions` before
+[resuming the chat](#resume-a-chat). The backend process group stops.
+A tool that started a separate session may still be running.
+
+**Launcher crashed.** If the foreground `agy-cli-manager relay run`
+process dies, the sandbox closes and its temporary files are removed.
+Closing the dashboard has no effect on the chat.
 
 **Switch paused.** If no standby qualifies, current jobs can finish. The
 relay stops idle workers and refuses new prompts across all workspaces.

@@ -7,8 +7,8 @@ import subprocess
 import sys
 
 
-RECOVERY = ("Relay stopped unexpectedly. Check agy-cli-manager relay sessions "
-            "and review any tool effects before resuming.")
+RECOVERY = ("Check agy-cli-manager relay sessions and any tool effects before resuming. "
+            "Reopen with agy-cli-manager relay run.")
 
 
 @contextmanager
@@ -46,7 +46,7 @@ def _watch_frontend(fd, path):
                 shutil.rmtree(path, ignore_errors=True)
         except OSError:
             pass
-        print(RECOVERY, file=sys.stderr)
+        print("\nThe chat closed because the relay launcher stopped unexpectedly.", RECOVERY, file=sys.stderr)
 
 
 def start_worker(command, env, **options):

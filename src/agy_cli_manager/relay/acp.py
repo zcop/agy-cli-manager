@@ -8,7 +8,7 @@ from uuid import UUID
 from . import decisions
 from .persistent import PersistentWorker
 from .quota import WorkerFailure, classify
-from .stream import events
+from .stream import events, write_input
 
 
 class QuestionPaused(ValueError):
@@ -23,7 +23,7 @@ class ACPWorker(PersistentWorker):
 
     def _respond(self, message):
         data = json.dumps(dict(message, jsonrpc="2.0")).encode() + b"\n"
-        if len(data) > 4096 or os.write(self.proc.stdin.fileno(), data) != len(data):
+        if len(data) > 4096 or write_input(self.proc, data) != len(data):
             raise ValueError("Could not deliver ACP answer")
 
     def _exchange(self, prompt, previous, timeout, turn, emit, peer):
@@ -41,10 +41,11 @@ class ACPWorker(PersistentWorker):
             self.sequence += 1
             request = dict(jsonrpc="2.0", id=self.sequence, method=method, params=params)
             data = json.dumps(request).encode() + b"\n"
-            result = None
+            missing = object()
+            result = missing
             for event in events(self.proc, deadline - monotonic(), peer, input_data=data, rpc_id=self.sequence, stop=stop):
                 if "method" not in event:
-                    if event.get("id") != self.sequence or result is not None:
+                    if event.get("id") != self.sequence or result is not missing:
                         raise ValueError("Unexpected ACP reply")
                     if "error" in event:
                         raise WorkerFailure(classify(event["error"]))
@@ -65,7 +66,8 @@ class ACPWorker(PersistentWorker):
                     decision = "cancelled"
                     if {"reject_once", "allow_once"} <= options.keys() and peer is not None:
                         self._progress("permission")
-                        decision = decisions.permission(peer, self.root, call, deadline, self._progress, stop=stop)
+                        decision = decisions.permission(peer, self.root, call, deadline, self._progress,
+                                                        stop=stop, proc=self.proc)
                         self._progress("tool" if decision == "allow_once" else "generating")
                     denied |= decision != "allow_once"
                     outcome = {"outcome": "cancelled"}
@@ -98,6 +100,8 @@ class ACPWorker(PersistentWorker):
                             text.append(chunk)
                             if emit and chunk:
                                 emit(chunk)
+            if result is missing:
+                raise WorkerFailure("exited")
             if not isinstance(result, dict):
                 raise WorkerFailure("unknown")
             return result
@@ -127,8 +131,10 @@ class ACPWorker(PersistentWorker):
                 raise QuestionPaused("Unsupported ACP question")
             try:
                 self._progress("question")
-                prompt = decisions.ask(peer, questions.pop(), deadline, stop=stop)
+                prompt = decisions.ask(peer, questions.pop(), deadline, stop=stop, proc=self.proc)
                 self._progress("generating")
+            except WorkerFailure:
+                raise
             except (TypeError, ValueError, AttributeError) as exc:
                 raise QuestionPaused("Invalid question or answer") from exc
             if not prompt or prompt.startswith("/"):

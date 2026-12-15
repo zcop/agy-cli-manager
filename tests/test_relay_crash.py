@@ -1,6 +1,5 @@
 """Exercise the real relay and Bubblewrap with an offline, disposable frontend."""
-from contextlib import closing, redirect_stderr
-import io
+from contextlib import closing
 import os
 from pathlib import Path
 import select
@@ -8,11 +7,12 @@ import signal
 import subprocess
 import sys
 import tempfile
-import threading
+import time
 import unittest
 from uuid import uuid4
 
-from agy_cli_manager.relay import isolation, server, sessions
+from agy_cli_manager import manager
+from agy_cli_manager.relay import isolation, runtime, sessions
 
 SRC = str(Path(isolation.__file__).resolve().parents[2])
 
@@ -21,22 +21,60 @@ import os
 from pathlib import Path
 from agy_cli_manager.relay import server
 
-bind = server.Registration.bind_frontend
-def record_socket(self, path):
-    bind(self, path)
+run = server._run_frontend
+def record_socket(cmd, relay_process):
+    path = cmd[cmd.index("/app/relay.sock") - 1]
     Path(f"socket-{os.getpid()}").write_text(str(path))
+    return run(cmd, relay_process)
 
-server.Registration.bind_frontend = record_socket
+server._run_frontend = record_socket
 raise SystemExit(server.main([], root=Path.cwd() / "manager"))
 """
 
 # Both processes inherit stdout. The second starts a new session so stopping
-# just the relay's process group cannot make the pipe reach EOF.
+# just the launcher's process group cannot make the pipe reach EOF.
 FRONTEND = """#!/usr/bin/python3
 import subprocess, sys, time
 subprocess.Popen([sys.executable, "-c", "import time; print('ready', flush=True); time.sleep(30)"],
                  start_new_session=True)
 time.sleep(30)
+"""
+
+CHAT = r"""#!/usr/bin/python3
+from http.client import HTTPConnection
+import json, os, sys
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+if "GOOGLE_GEMINI_BASE_URL" not in os.environ:
+    # Disposable host worker. The parent test interrupts it mid-turn.
+    import time
+    assert "hello" in sys.stdin.readline()
+    print(json.dumps({"event": "init", "conversation_id": str(uuid4())}), flush=True)
+    with open("received", "a") as marker:
+        marker.write("once")
+    time.sleep(15)
+    sys.exit(1)
+
+url = urlsplit(os.environ["GOOGLE_GEMINI_BASE_URL"])
+assert url.hostname == "127.0.0.1"
+print("ready", flush=True)
+if sys.stdin.readline() != "prompt\n":
+    sys.exit(1)
+body = {"systemInstruction": {"parts": [{"text": f"Conversation ID: {uuid4()}"}]},
+        "contents": [{"role": "user", "parts": [{"text": "<USER_REQUEST>\nhello\n</USER_REQUEST>"}]}]}
+client = HTTPConnection(url.hostname, url.port, timeout=3)
+client.request("POST", "/model:streamGenerateContent", json.dumps(body),
+               {"X-Goog-Api-Key": os.environ["GEMINI_API_KEY"]})
+response = client.getresponse()
+assert response.status == 200 and response.getheader("Content-Type").startswith("text/event-stream")
+event = response.read().decode().strip()
+assert event.startswith("data: ")
+reply = json.loads(event.removeprefix("data: "))["candidates"][0]
+assert reply["finishReason"] == "STOP"
+print(json.dumps(reply["content"]["parts"][0]["text"]), flush=True)
+client.close()
+sys.exit(0 if sys.stdin.readline() == "/quit\n" else 1)
 """
 
 
@@ -89,19 +127,6 @@ subprocess.run([sys.executable, "-B", "-c", sys.argv[1]], start_new_session=True
             finally:
                 owner.kill()
             owner.communicate(timeout=3)  # Worker and guard closed the inherited pipe.
-
-    def test_unexpected_request_loop_exit_closes_the_frontend(self):
-        ready = threading.Event()
-
-        class StoppedRelay:
-            def serve_forever(self):
-                ready.set()
-
-        with redirect_stderr(io.StringIO()) as err:
-            code = server._run_frontend(StoppedRelay(), [sys.executable, "-c", "import time; time.sleep(10)"])
-        self.assertTrue(ready.is_set())
-        self.assertEqual(code, 1)
-        self.assertIn("relay sessions", err.getvalue())
 
     def test_dead_owner_stops_backend_group_and_preserves_the_journal(self):
         # This fake tool and worker ignore stdin closure. Only group shutdown
@@ -170,18 +195,79 @@ class RelayCrashTests(unittest.TestCase):
             fake.write_text(script)
             fake.chmod(0o700)
         env = dict(HOME=tmp, PATH="/usr/bin:/bin", AGY_BINARY=str(fake), PYTHONPATH=SRC)
-        relay = subprocess.Popen([sys.executable, "-B", "-c", LAUNCH], cwd=tmp, env=env,
-                                 start_new_session=True, stdin=subprocess.PIPE,
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.addCleanup(relay.__exit__, None, None, None)
-        self.addCleanup(relay.kill)
-        self.assertTrue(select.select([relay.stdout], [], [], 10)[0], "Frontend startup timed out")
-        if relay.stdout.readline() != b"ready\n":
-            self.fail(f"Frontend startup failed: {relay.communicate(timeout=5)[1]!r}")
-        channel = Path((Path(tmp) / f"socket-{relay.pid}").read_text())
+        launcher = subprocess.Popen([sys.executable, "-B", "-c", LAUNCH], cwd=tmp, env=env,
+                                    start_new_session=True, stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(launcher.__exit__, None, None, None)
+        self.addCleanup(launcher.kill)
+        self.assertTrue(select.select([launcher.stdout], [], [], 10)[0], "Frontend startup timed out")
+        if launcher.stdout.readline() != b"ready\n":
+            self.fail(f"Frontend startup failed: {launcher.communicate(timeout=5)[1]!r}")
+        channel = Path((Path(tmp) / f"socket-{launcher.pid}").read_text())
         self.assertTrue(channel.is_socket())
         self.assertTrue((channel.parent / "frontend").is_dir())
-        return relay, channel
+        return launcher, channel
+
+    def test_relay_death_keeps_frontend_open_for_local_notice_and_quit(self):
+        for sig in (signal.SIGKILL, signal.SIGTERM):
+            with self.subTest(signal=sig), tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+                launcher, channel = self.launch(tmp, CHAT)
+                running, = (Path(tmp) / "manager/relay").glob("*/running")
+                registration, = runtime.registrations(running.parent)
+                info = channel.stat()
+                self.assertEqual(registration["frontend_socket"], [info.st_dev, info.st_ino])
+                pid = registration["relay_pid"]
+                self.assertIn(f"PPid:\t{launcher.pid}", Path(f"/proc/{pid}/status").read_text().splitlines())
+                os.kill(pid, sig)
+                deadline = time.monotonic() + 5
+                while runtime.registrations(running.parent):
+                    self.assertLess(time.monotonic(), deadline, "Relay did not stop")
+                    time.sleep(.01)
+
+                launcher.stdin.write(b"prompt\n")
+                launcher.stdin.flush()
+                self.assertTrue(select.select([launcher.stdout], [], [], 5)[0], "No local reply")
+                reply = launcher.stdout.readline()
+                self.assertIn(b"Relay is not running", reply)
+                self.assertIn(b"stayed local", reply)
+                self.assertIsNone(launcher.poll())
+                self.assertTrue((channel.parent / "frontend").is_dir())
+                _, stderr = launcher.communicate(input=b"/quit\n", timeout=5)
+                self.assertEqual(launcher.returncode, 0, stderr)
+                self.assertFalse(channel.parent.exists())
+
+    def test_relay_death_during_generation_preserves_pending_request(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            root = Path(tmp)
+            paths = manager.build_paths(root / "manager")
+            manager.ensure_layout(paths)
+            profile = manager.account_dir(paths, "test") / ".gemini/antigravity-cli"
+            profile.mkdir(parents=True)
+            (profile / "antigravity-oauth-token").write_text('{"token":{"access_token":"synthetic"}}')
+            manager.save_state(paths, dict(active="test", accounts={"test": {"enabled": True}}, live_dir=None))
+            launcher, _ = self.launch(tmp, CHAT)
+            launcher.stdin.write(b"prompt\n")
+            launcher.stdin.flush()
+            deadline = time.monotonic() + 5
+            while not (root / "received").exists():
+                self.assertLess(time.monotonic(), deadline, "Backend did not receive prompt")
+                time.sleep(.01)
+            running, = (paths.root / "relay").glob("*/running")
+            registration, = runtime.registrations(running.parent)
+            request = registration["worker"]["request"]
+            os.kill(registration["relay_pid"], signal.SIGKILL)
+            self.assertTrue(select.select([launcher.stdout], [], [], 5)[0])
+            reply = launcher.stdout.readline()
+            self.assertIn(b"Relay is not running", reply)
+            self.assertIn(b"may be incomplete", reply)
+            self.assertNotIn(b"stayed local", reply)
+            self.assertIsNone(launcher.poll())
+            _, stderr = launcher.communicate(input=b"/quit\n", timeout=5)
+            self.assertEqual(launcher.returncode, 0, stderr)
+            self.assertEqual((root / "received").read_text(), "once")
+            row, = sessions.list_sessions(running.parent / "sessions.sqlite")
+            self.assertEqual(row["pending_request"], request)
+            self.assertEqual(row["completed_turns"], 0)
 
     def test_another_frontend_in_the_same_workspace_can_still_quit_normally(self):
         script = """#!/usr/bin/python3
@@ -202,12 +288,28 @@ sys.exit(0 if sys.stdin.buffer.read(1) == b"x" else 1)
             self.assertNotIn(b"relay sessions", stderr)
             self.assertFalse(right.parent.exists())
 
-    def test_relay_death_removes_frontend_and_private_files(self):
+    def test_launcher_death_removes_frontend_and_private_files(self):
         for sig in (signal.SIGKILL, signal.SIGTERM):
             with self.subTest(signal=sig), tempfile.TemporaryDirectory(dir="/tmp") as tmp:
-                relay, channel = self.launch(tmp, FRONTEND)
-                relay.send_signal(sig)
+                launcher, channel = self.launch(tmp, FRONTEND)
+                launcher.send_signal(sig)
                 # EOF must come from both frontend processes and the cleanup helper.
-                _, stderr = relay.communicate(timeout=8)
+                _, stderr = launcher.communicate(timeout=8)
                 self.assertFalse(channel.parent.exists())
+                self.assertIn(b"chat closed because the relay launcher stopped", stderr)
                 self.assertIn(b"relay sessions", stderr)
+
+    def test_frontend_failure_explains_the_exit_in_the_terminal(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            launcher, channel = self.launch(tmp, """#!/usr/bin/python3
+import sys
+print("ready", flush=True)
+sys.stdin.readline()
+sys.exit(2)
+""")
+            _, stderr = launcher.communicate(input=b"fail\n", timeout=5)
+            self.assertEqual(launcher.returncode, 2)
+            self.assertIn(b"chat window closed unexpectedly", stderr)
+            self.assertIn(b"relay sessions", stderr)
+            self.assertIn(b"relay run", stderr)
+            self.assertFalse(channel.parent.exists())

@@ -48,6 +48,32 @@ class Frontend(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    @staticmethod
+    def offline_notice(detail):
+        return ("Relay is not running. " + detail + " Exit with /quit. "
+                "Check agy-cli-manager relay sessions before retrying. "
+                "Reopen with agy-cli-manager relay run.")
+
+    def closed_picker(self, channel):
+        # Never write a late decision. The relay may have sent a final
+        # explanation while the native picker was waiting for the user.
+        expired = "Relay decision expired. No answer sent."
+        try:
+            channel.settimeout(.25)
+            with channel.makefile("rb") as reader:
+                line = reader.readline(4096)
+            if not line:
+                return self.offline_notice(expired)
+            event = json.loads(line)
+            if (isinstance(event, dict) and event.get("backend_exit") is True
+                    and isinstance(event.get("final"), str)):
+                return "No answer sent. " + event["final"].lstrip()
+        except ConnectionError:
+            return self.offline_notice(expired)
+        except (ValueError, OSError, RecursionError):
+            pass
+        return expired + " Check agy-cli-manager relay sessions."
+
     def do_POST(self):
         if self.headers.get("X-Goog-Api-Key") != self.server.key:
             self.send_error(403)
@@ -66,39 +92,41 @@ class Frontend(BaseHTTPRequestHandler):
             pending_picker = getattr(self.server, "pending_picker", None)
             if pending_picker:
                 channel, picker = pending_picker
-                if select.select([channel], [], [], 0)[0]:
-                    # The manager has timed out or closed this turn already.
-                    self.server.pending_picker = None
-                    channel.close()
-                    self.local_reply("Relay decision expired. No answer sent. Check relay sessions.")
-                    return
+                closed = bool(select.select([channel], [], [], 0)[0])
                 # Title generation, retries and unrelated requests can arrive
                 # before the actual answer. They must not claim the open IPC.
                 if not picker.addressed_by(body.get("contents")):
                     # An abandoned native picker may never send a callback. Only
                     # the same conversation can explicitly abandon its open IPC.
                     try:
-                        cancel = extract_prompt(body) == (picker.conversation, "/relay cancel", [])
+                        sid, prompt, images = extract_prompt(body)
                     except (ValueError, RecursionError):
-                        cancel = False
-                    if cancel:
-                        self.server.pending_picker = None
-                        channel.close()
-                        self.local_reply("Relay decision interrupted. No answer sent. "
-                                         "Review relay sessions and any tool effects before continuing.")
-                    else:
+                        sid, prompt, images = None, None, None
+                    cancel = (sid, prompt, images) == (picker.conversation, "/relay cancel", [])
+                    if not cancel and not (closed and sid == picker.conversation):
                         self.local_reply("A relay decision is pending. Answer the picker or send "
                                          "/relay cancel in its conversation. This request stayed local.")
-                    return
-                try:
-                    sid = conversation_id(body)
-                except ValueError:
-                    self.local_reply("Picker reply missing valid conversation metadata. No decision sent.")
-                    return
-                if sid != picker.conversation:
-                    self.local_reply("Picker reply belongs to another conversation. No decision sent.")
-                    return
+                        return
+                else:
+                    cancel = False
+                    try:
+                        sid = conversation_id(body)
+                    except ValueError:
+                        self.local_reply("Picker reply missing valid conversation metadata. No decision sent.")
+                        return
+                    if sid != picker.conversation:
+                        self.local_reply("Picker reply belongs to another conversation. No decision sent.")
+                        return
                 self.server.pending_picker = None
+                if closed:
+                    with channel:
+                        self.local_reply(self.closed_picker(channel))
+                    return
+                if cancel:
+                    channel.close()
+                    self.local_reply("Relay decision interrupted. No answer sent. "
+                                     "Review relay sessions and any tool effects before continuing.")
+                    return
                 try:
                     answer = picker.consume(sid, body["contents"])
                 except (ValueError, RecursionError) as exc:
@@ -122,18 +150,27 @@ class Frontend(BaseHTTPRequestHandler):
                                "(4 images, 2 MiB total). This request stayed local.")
             return
         self.started = False
+        connected = bool(pending_picker)
         try:
             if not pending_picker:
                 channel.connect(self.relay_path)
+                connected = True
             channel.sendall(json.dumps(message).encode() + b"\n")
             self.forward(channel, sid)
-        except (OSError, ValueError):
-            # A reset can come from either end. Never let a lost relay look
-            # like a transient HTTP failure that AGY could silently retry.
-            notice = "Relay interrupted. Check agy-cli-manager relay sessions before retrying."
+        except (OSError, ValueError) as exc:
+            # Only the sandbox can answer when the relay itself has died.
+            # Avoid transient HTTP errors that AGY could silently retry.
+            offline = isinstance(exc, (ConnectionError, FileNotFoundError))
+            if offline:
+                detail = "The last request may be incomplete." if connected else "This message stayed local."
+                notice = self.offline_notice(detail)
+            else:
+                notice = "Relay interrupted. Check agy-cli-manager relay sessions before retrying."
             with suppress(OSError):
                 if self.started:
                     self.wfile.write(encode_reply("\n" + notice))
+                elif offline and getattr(self.server, "interactive", False):
+                    self.local_reply(notice)
                 else:
                     self.request_error(notice)
         finally:
@@ -157,6 +194,11 @@ class Frontend(BaseHTTPRequestHandler):
                 text = event.get("final" if final else "delta")
                 if "picker" not in event and not isinstance(text, str):
                     raise ValueError
+                if "picker" in event and pending:
+                    # No further event is valid while awaiting an answer,
+                    # except a terminal failure. Drain it instead of losing
+                    # the reason and presenting an already expired picker.
+                    continue
                 if not self.started:
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
@@ -186,6 +228,7 @@ def main():
         settings.write_text('{"modelProvider":"gemini"}')
     with HTTPServer(("127.0.0.1", 0), Frontend) as server:
         server.key = secrets.token_hex(32)
+        server.interactive = os.getenv("RELAY_INTERACTIVE") == "1"
         threading.Thread(target=server.serve_forever, daemon=True).start()
         env = dict(os.environ, GEMINI_API_KEY=server.key,
                    GOOGLE_GEMINI_BASE_URL=f"http://127.0.0.1:{server.server_port}",

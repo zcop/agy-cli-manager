@@ -11,6 +11,8 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from agy_cli_manager.relay import coordination, decisions, runtime
+from agy_cli_manager.relay.acp import ACPWorker
+from agy_cli_manager.relay.quota import WorkerFailure
 
 CALL = {"name": "demo", "rawInput": {"operation": "preview"}}
 ARGS = {"questions": [{"question": "Color?", "options": ["Blue", "Green"]}]}
@@ -114,6 +116,55 @@ class DecisionTests(unittest.TestCase):
                 with self.assertRaises(coordination.SwitchInterrupted):
                     future.result(timeout=1)
             self.assertFalse(list((self.root / "relay/confirm").iterdir()))
+
+    def test_worker_exit_while_waiting_for_a_decision(self):
+        binary = self.root / "fake-acp"
+        binary.write_text(f"""#!{sys.executable}
+import json, os, sys
+from uuid import uuid4
+sid = str(uuid4())
+phase = os.environ["PHASE"]
+def send(**message):
+    print(json.dumps(message), flush=True)
+for line in sys.stdin:
+    request = json.loads(line)
+    if phase == "eof":
+        sys.exit(1)
+    if request["method"] != "session/prompt":
+        send(id=request["id"], result=dict(sessionId=sid))
+        continue
+    call = dict(toolCallId="test", name="ask_question", rawInput={ARGS!r}) if phase == "question" else dict(toolCallId="test", **{CALL!r})
+    send(method="session/update", params=dict(sessionId=sid, update=dict(sessionUpdate="tool_call", **call)))
+    if phase == "question":
+        send(id=request["id"], result=dict(stopReason="end_turn"))
+    else:
+        options = [dict(kind=k, optionId=k) for k in ("reject_once", "allow_once")]
+        send(id=99, method="session/request_permission", params=dict(sessionId=sid, toolCall=call, options=options))
+    sys.stdin.readline()
+    sys.exit(1)
+""")
+        binary.chmod(0o700)
+        for phase in ("eof", "question", "permission", "confirmation", "connected"):
+            with self.subTest(phase=phase), socket.socket(socket.AF_UNIX) as host:
+                worker = ACPWorker(self.root)
+                self.addCleanup(worker.close)
+                future = self.pool.submit(worker.run, [binary], "private prompt", None,
+                                          {"HOME": str(self.root), "PHASE": phase}, timeout=6, peer=self.peer)
+                if phase != "eof":
+                    picker = json.loads(self.reader.readline())
+                    self.assertIn("picker", picker)
+                    if phase in ("confirmation", "connected"):
+                        decisions._send(self.front, {"picker": picker["id"], "answer": "A1: Allow once"})
+                        key = json.loads(self.reader.readline())["delta"].split()[-1]
+                        if phase == "connected":
+                            host.connect(str(self.root / "relay/confirm" / key))
+                            self.assertEqual(decisions._line(host, monotonic() + 2)["id"], key)
+                    worker.proc.kill()
+                with self.assertRaisesRegex(WorkerFailure, "^exited$"):
+                    future.result(timeout=2)
+                self.assertIsNone(worker.proc)
+                self.assertFalse(worker.take_idle_exit())
+                self.assertFalse(list((self.root / "relay/confirm").glob("*")))
 
     def test_picker_alone_does_not_authorize(self):
         future = self.permission(timeout=.3)

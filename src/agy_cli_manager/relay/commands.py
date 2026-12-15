@@ -270,9 +270,8 @@ class Commands:
         return front, resumed or front in opened
 
 
-def launch_choices(args):
-    """Reject unsupported overrides and read selections, skipping literal option values."""
-    choices = {}
+def launch_options(args):
+    """Read AGY flags, skipping literal values even when they look like flags."""
     it = iter(args)
     for arg in it:
         if arg == "--":
@@ -282,19 +281,23 @@ def launch_choices(args):
         flag, sep, value = arg.partition("=")
         # AGY accepts Go-style single-dash long flags as well as --name.
         name = flag.lstrip("-").replace("_", "-")
+        if not sep and name in ("p", "print", "prompt", "i", "prompt-interactive", "log-file", "project",
+                                "add-dir", "json-schema", "input-format", "output-format", "print-timeout",
+                                "conversation", "resume", "r", "model", "effort"):
+            value = next(it, "")
+        yield name, value
+
+
+def launch_choices(args):
+    """Reject unsupported overrides and read selections."""
+    choices = {}
+    for name, value in launch_options(args):
         if name in UNSUPPORTED_OVERRIDES:
             raise ValueError(
                 f"Relay cannot apply --{name} to backend AGY. The active saved profile controls "
                 "tool permissions. Remove the option or use native AGY directly.")
-        if name in ("p", "print", "prompt", "i", "prompt-interactive", "log-file", "project",
-                    "add-dir", "json-schema", "input-format", "output-format", "print-timeout",
-                    "conversation", "resume", "r"):
-            if not sep:
-                next(it, None)
-        elif name in ("model", "effort"):
-            value = value if sep else next(it, "")
-            if name == "model" and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", value):
-                choices["model"] = value
-            elif name == "effort" and value in EFFORTS:
-                choices["effort"] = value
+        if name == "model" and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", value):
+            choices["model"] = value
+        elif name == "effort" and value in EFFORTS:
+            choices["effort"] = value
     return choices

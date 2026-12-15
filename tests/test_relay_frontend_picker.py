@@ -6,7 +6,7 @@ import json
 import socket
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from agy_cli_manager.relay.frontend import Frontend
@@ -111,6 +111,50 @@ class FrontendPickerTests(unittest.TestCase):
         status, result = self.post(self.answer)
         self.assertEqual(status, 200)
         self.assertIn("expired", result)
+        self.assertIn("Relay is not running", result)
+        self.assertIsNone(self.server.pending_picker)
+
+    def test_disconnected_interactive_prompt_stays_local_but_print_fails(self):
+        self.server.pending_picker = None
+        self.answer["contents"] = [{"role": "user", "parts": [
+            {"text": "<USER_REQUEST>\nprivate-marker\n</USER_REQUEST>"}]}]
+        for interactive, expected in ((True, 200), (False, 400)):
+            self.server.interactive = interactive
+            with patch.object(socket.socket, "connect", side_effect=ConnectionRefusedError) as connect:
+                status, result = self.post(self.answer)
+            connect.assert_called_once()
+            self.assertEqual(status, expected)
+            self.assertIn("Relay is not running", result)
+            self.assertIn("stayed local", result)
+            self.assertNotIn("private-marker", result)
+
+    def test_backend_exit_notice_waits_for_matching_picker_and_discards_decision(self):
+        self.manager.sendall(b'{"backend_exit":true,"final":"Backend AGY stopped unexpectedly. Review first."}\n')
+        self.manager.shutdown(socket.SHUT_WR)
+        unrelated = deepcopy(self.answer)
+        unrelated["systemInstruction"]["parts"][0]["text"] = f"Conversation ID: {uuid4()}"
+        for body in ({"contents": []}, unrelated):
+            self.assertNotIn("Review first", self.post(body)[1])
+            self.assertIsNotNone(self.server.pending_picker)
+        status, result = self.post(self.answer)
+        self.assertEqual(status, 200)
+        self.assertIn("No answer sent", result)
+        self.assertIn("Backend AGY stopped unexpectedly. Review first.", result)
+        self.assertNotIn("Relay is not running", result)
+        self.assertIsNone(self.server.pending_picker)
+        self.assertEqual(self.manager.recv(1), b"")
+
+    def test_picker_and_failure_in_one_read_do_not_offer_a_stale_choice(self):
+        with ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(self.post, self.answer)
+            self.manager.recv(4096)
+            self.manager.sendall(b'{"picker":{},"id":"expired"}\n'
+                                 b'{"backend_exit":true,"final":"Backend AGY stopped unexpectedly."}\n')
+            self.manager.shutdown(socket.SHUT_WR)
+            status, result = pending.result()
+        self.assertEqual(status, 200)
+        self.assertIn("Backend AGY stopped unexpectedly", result)
+        self.assertNotIn("functionCall", result)
         self.assertIsNone(self.server.pending_picker)
 
     def test_lost_relay_while_forwarding_does_not_resend_a_decision(self):
@@ -140,6 +184,8 @@ class FrontendPickerTests(unittest.TestCase):
             status, result = pending.result()
         self.assertEqual(status, 200)
         self.assertEqual(result.count("Partial reply"), 1)
+        self.assertIn("Relay is not running", result)
+        self.assertIn("may be incomplete", result)
         self.assertIn("relay sessions", result)
         self.assertIn("STOP", result)
 

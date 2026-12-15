@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
-from contextlib import closing, suppress, nullcontext
+from contextlib import closing, contextmanager, suppress, nullcontext
 from pathlib import Path
 from uuid import UUID, uuid4
 from dataclasses import dataclass
@@ -40,6 +40,14 @@ class AccountError(ValueError):
 
 class QuotaBlocked(AccountError):
     """A quota limit blocked the turn. Interactive clients can show the pool rule."""
+
+
+class BackendExited(AccountError):
+    """The backend closed without a usable answer. The relay is still alive."""
+
+    def __init__(self):
+        super().__init__("Backend AGY stopped unexpectedly. This turn may be incomplete. "
+                         "Check the chat and any tool results.")
 
 
 class EmptyPool(AccountError):
@@ -207,8 +215,10 @@ def backend(binary, prompt, previous, *, root=None, turn=None, emit=None, peer=N
                     else:
                         # A new log event can prompt verification and a warning.
                         # Only an explicit worker quota error can authorize continuation.
-                        if kind == "unknown" and quota.new_quota_event(home, offsets):
+                        if kind in ("unknown", "exited") and quota.new_quota_event(home, offsets):
                             kind = "quota"
+                        if kind == "exited":
+                            raise BackendExited() from exc
                         message = quota.failure_message(
                             paths, home, binary, env, kind,
                             request=turn.request if turn and failover else None, family=family,
@@ -234,6 +244,8 @@ def backend(binary, prompt, previous, *, root=None, turn=None, emit=None, peer=N
                             back, reply = worker_turn(binary, "continue", previous,
                                                       worker_environment(replacement, proxy), **options)
                     except (quota.WorkerFailure, coordination.SwitchInterrupted) as failure:
+                        if isinstance(failure, quota.WorkerFailure) and str(failure) == "exited":
+                            raise BackendExited() from failure
                         raise AccountError("Continuation failed after switching. Review history.") from failure
             if turn:
                 try:
@@ -295,11 +307,19 @@ def execute_worker(command, prompt, previous, env, *, timeout=300, turn=None, em
                 os.killpg(proc.pid, signal.SIGKILL)
             raise
         if proc.returncode:
-            raise ValueError("Backend exited unsuccessfully")
+            raise quota.WorkerFailure("exited")
     return result
 
 
 class Request(socketserver.StreamRequestHandler):
+    def _idle_notice(self):
+        worker = self.server.worker
+        if (getattr(self.server, "show_notices", False) and isinstance(worker, ManagedWorker)
+                and worker.persistent and worker.persistent.take_idle_exit()):
+            # Keep this separate from the streamed text used to deduplicate replies.
+            notice = "Backend AGY stopped unexpectedly while idle. No turn was interrupted.\n\n"
+            self.wfile.write(json.dumps({"delta": notice}).encode() + b"\n")
+
     def _with_notice(self, reply, turn):
         if not getattr(self.server, "show_notices", False) or not isinstance(self.server.worker, ManagedWorker):
             return reply
@@ -315,6 +335,7 @@ class Request(socketserver.StreamRequestHandler):
     def handle(self):
         streamed = []
         streaming = False
+        exited = False
         turn = None
 
         def emit(text):
@@ -352,6 +373,9 @@ class Request(socketserver.StreamRequestHandler):
                     raise AccountError("Images require a regular prompt in --decisions mode. Your message stayed local.")
             router = getattr(self.server, "commands", None)
             opened = getattr(self.server, "opened", set())
+            worker = self.server.worker
+            if streaming:
+                self._idle_notice()
             if router:
                 router.observe(sid, effort)
                 local = router.handle(sid, prompt, request, aliases=self.server.aliases, opened=opened)
@@ -370,12 +394,14 @@ class Request(socketserver.StreamRequestHandler):
                 if expected is None and sid in self.server.aliases and front == self.server.aliases[sid]:
                     expected = sid
                 turn = Turn(db, front, request, resumed=resumed, expected=expected)
-                worker = self.server.worker
                 if isinstance(worker, ManagedWorker):
                     back, reply = worker(prompt, None, turn=turn, images=images, emit=emit if streaming else None,
                                          peer=getattr(self, "connection", None),
                                          registration=getattr(self.server, "registration", None),
                                          choices=router.effective_choices(sid) if router else None)
+                    if streaming:
+                        # Reuse may have discovered an exit just as the prompt arrived.
+                        self._idle_notice()
                 else:
                     turn.begin(None, shared=True)
                     back, reply = worker(prompt, turn.previous)
@@ -393,6 +419,7 @@ class Request(socketserver.StreamRequestHandler):
                 reply = self._with_notice(reply, turn)
         except (AccountError, TurnBlocked) as exc:
             reply = ("\n" if streamed else "") + str(exc)
+            exited = isinstance(exc, BackendExited)
             if isinstance(exc, AccountError) and turn and turn.started:
                 reply += f" After reviewing the outcome, run agy-cli-manager relay acknowledge {turn.request}."
             if isinstance(exc, QuotaBlocked):
@@ -402,7 +429,10 @@ class Request(socketserver.StreamRequestHandler):
             print("Manager relay failed:", type(exc).__name__, file=sys.stderr)
             reply = None
         with suppress(BrokenPipeError, ConnectionResetError):
-            self.wfile.write(json.dumps({"final": reply} if streaming else reply).encode() + b"\n")
+            final = {"final": reply}
+            if exited:
+                final["backend_exit"] = True
+            self.wfile.write(json.dumps(final if streaming else reply).encode() + b"\n")
 
 
 def workspace_dir(root):
@@ -433,28 +463,117 @@ def list_history(paths):
              "title": names.get((chat.front, chat.back))} for chat in chats]
 
 
-def _run_frontend(relay, cmd):
-    """A dead request loop must not leave an interactive frontend hanging."""
-    thread = threading.Thread(target=relay.serve_forever, daemon=True)
-    thread.start()
-    try:
-        with subprocess.Popen(cmd, env={"PATH": "/usr/bin:/bin"}) as frontend:
+@contextmanager
+def _request_server(path, root, worker, aliases, choices, show_notices, initial_titles):
+    state = workspace_dir(root)
+    database = state / "sessions.sqlite"
+    if isinstance(worker, ManagedWorker):
+        mode = continuation.effective_mode(worker.failover, worker.continuation_mode, decisions=worker.decisions)
+        registration = Registration(state, failover=worker.failover, continuation_mode=mode)
+    else:
+        registration = Registration(state)
+    with socketserver.UnixStreamServer(path, Request) as relay, registration.active():
+        registration.bind_frontend(path)
+        if isinstance(worker, ManagedWorker) and worker.decisions:
+            worker.persistent = ACPWorker(root, registration, idle_seconds=worker.idle_seconds)
+        elif isinstance(worker, ManagedWorker) and worker.idle_seconds:
+            worker.persistent = PersistentWorker(root, registration, idle_seconds=worker.idle_seconds)
+        relay.registration = registration
+        relay.database = database
+        relay.aliases = aliases
+        relay.worker = worker
+        relay.initial_titles = initial_titles
+        relay.show_notices = show_notices
+        paths = build_paths(root)
+
+        def set_stopped(stopped):
+            # UnixStreamServer handles one request at a time. Only this
+            # frontend's idle worker can be present between turns.
+            if isinstance(worker, ManagedWorker) and worker.persistent:
+                worker.persistent.close()
+            registration.stopped = stopped
+            registration.publish()
+
+        relay.commands = commands.Commands(paths, lambda prefix: workspace_chats(paths, prefix),
+                                            choices=choices, set_stopped=set_stopped)
+        relay.opened = set()
+        try:
+            yield relay
+        finally:
+            if isinstance(worker, ManagedWorker) and worker.persistent:
+                worker.persistent.close()
+                worker.persistent = None
+
+
+def _serve_child():
+    config = json.loads(sys.stdin.buffer.readline())
+    root = Path(config.pop("root"))
+    worker = ManagedWorker(Path(config.pop("binary")), root, **config.pop("options"))
+    with _request_server(root=root, worker=worker, **config) as relay:
+        os.write(1, b"1")
+        # EOF on the launcher's pipe ends the session after the frontend exits.
+        while 0 not in select.select([0, relay], [], [])[0]:
+            relay.handle_request()
+
+
+@contextmanager
+def _relay_process(root, worker, **config):
+    if not isinstance(worker, ManagedWorker):
+        # In-process library callers can supply a custom Python callback.
+        with _request_server(root=root, worker=worker, **config) as relay:
+            thread = threading.Thread(target=relay.serve_forever, daemon=True)
+            thread.start()
             try:
-                while thread.is_alive():
-                    try:
-                        return frontend.wait(timeout=.25)
-                    except subprocess.TimeoutExpired:
-                        pass
-                print(RECOVERY, file=sys.stderr)
-                return 1
+                yield None
             finally:
-                if frontend.poll() is None:
-                    frontend.kill()
-                    frontend.wait()
-    finally:
-        if thread.is_alive():
-            relay.shutdown()
-        thread.join()
+                if thread.is_alive():
+                    relay.shutdown()
+                thread.join()
+        return
+
+    # The launcher owns both children. A dead relay closes only its own
+    # backend workers. The sandbox keeps its original, disconnected socket.
+    config.update(root=str(root), binary=str(worker.binary), options=dict(
+        failover=worker.failover, idle_seconds=worker.idle_seconds, decisions=worker.decisions,
+        continuation_mode=worker.continuation_mode))
+    command = [sys.executable, "-I", "-S", "-B", "-c",
+               "import sys; sys.path.insert(0, sys.argv[1]); "
+               "from agy_cli_manager.relay.server import _serve_child; _serve_child()",
+               str(Path(__file__).resolve().parents[2])]
+    with start_worker(command, os.environ, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        try:
+            try:
+                proc.stdin.write(json.dumps(config).encode() + b"\n")
+                proc.stdin.flush()
+                if not select.select([proc.stdout], [], [], 10)[0] or proc.stdout.read(1) != b"1":
+                    raise ValueError("Could not start the local relay.")
+            except BrokenPipeError as exc:
+                raise ValueError("Could not start the local relay.") from exc
+            yield proc
+        finally:
+            with suppress(BrokenPipeError):
+                proc.stdin.close()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
+def _run_frontend(cmd, relay_process):
+    with subprocess.Popen(cmd, env={"PATH": "/usr/bin:/bin"}) as frontend:
+        try:
+            # Reap an unexpectedly stopped relay without writing over the TUI.
+            while relay_process is not None and relay_process.poll() is None:
+                try:
+                    return frontend.wait(timeout=.5)
+                except subprocess.TimeoutExpired:
+                    pass
+            return frontend.wait()
+        finally:
+            if frontend.poll() is None:
+                frontend.kill()
+                frontend.wait()
 
 
 def run(binary, root, args, worker, *, keep_titles=False):
@@ -492,46 +611,22 @@ def run(binary, root, args, worker, *, keep_titles=False):
                                            "projectResources": {}}))
         args = resolve_resume_args(args, selection, aliases)
         path = tmp + "/relay.sock"
-        if isinstance(worker, ManagedWorker):
-            mode = continuation.effective_mode(worker.failover, worker.continuation_mode, decisions=worker.decisions)
-            registration = Registration(state, failover=worker.failover, continuation_mode=mode)
-        else:
-            registration = Registration(state)
-        with socketserver.UnixStreamServer(path, Request) as relay, registration.active():
-            registration.bind_frontend(path)
-            if isinstance(worker, ManagedWorker) and worker.decisions:
-                worker.persistent = ACPWorker(root, registration, idle_seconds=worker.idle_seconds)
-            elif isinstance(worker, ManagedWorker) and worker.idle_seconds:
-                worker.persistent = PersistentWorker(root, registration, idle_seconds=worker.idle_seconds)
-            relay.initial_titles = None
-            if keep_titles:
-                try:
-                    relay.initial_titles = titles.prepare((profile / CONVERSATIONS).parent, database, aliases)
-                except (OSError, sqlite3.Error) as exc:
-                    raise ValueError("Could not prepare workspace titles. Retry without --titles.") from exc
-            relay.registration = registration
-            relay.database = database
-            relay.aliases = aliases
-            relay.worker = worker
-            # Preserve exact replies for print mode and structured integrations.
-            relay.show_notices = not any(arg.partition("=")[0] in (
-                "-p", "--print", "--prompt", "--input-format", "--output-format") for arg in args)
-            paths = build_paths(root)
-
-            def set_stopped(stopped):
-                # UnixStreamServer handles one request at a time. Only this
-                # frontend's idle worker can be present between turns.
-                if isinstance(worker, ManagedWorker) and worker.persistent:
-                    worker.persistent.close()
-                registration.stopped = stopped
-                registration.publish()
-
-            relay.commands = commands.Commands(paths, lambda prefix: workspace_chats(paths, prefix),
-                                                choices=choices, set_stopped=set_stopped)
+        initial_titles = None
+        if keep_titles:
+            try:
+                initial_titles = titles.prepare((profile / CONVERSATIONS).parent, database, aliases)
+            except (OSError, sqlite3.Error) as exc:
+                raise ValueError("Could not prepare workspace titles. Retry without --titles.") from exc
+        # Preserve exact replies for print mode and structured integrations.
+        show_notices = not any(name in ("p", "print", "prompt", "input-format", "output-format")
+                               for name, _ in commands.launch_options(args))
+        with _relay_process(root, worker, path=path, aliases=aliases, choices=choices,
+                            show_notices=show_notices, initial_titles=initial_titles) as process:
             args = commands.frontend_args(args)
-            relay.opened = set()
             cmd = sandbox_command(binary, ("frontend.py", "translator.py", "isolation.py",
                                            "frontend_log.py", "picker.py", "titles.py"))
+            if show_notices:
+                cmd.extend(["--setenv", "RELAY_INTERACTIVE", "1"])
             if keep_titles:
                 cmd.extend(["--setenv", "RELAY_TITLES", "1"])
             cmd.extend(["--ro-bind", path, "/app/relay.sock", "--bind", str(profile), "/home/frontend",
@@ -539,12 +634,10 @@ def run(binary, root, args, worker, *, keep_titles=False):
                         "--setenv", "HOME", "/home/frontend", "--setenv", "TERM", os.getenv("TERM", "xterm"),
                         "--dir", "/work", "--chdir", "/work", "--", "/usr/bin/python3", "-B",
                         "/app/frontend.py", *args])
-            try:
-                return _run_frontend(relay, cmd)
-            finally:
-                if isinstance(worker, ManagedWorker) and worker.persistent:
-                    worker.persistent.close()
-                    worker.persistent = None
+            code = _run_frontend(cmd, process)
+            if show_notices and code not in (0, 130, -signal.SIGINT):
+                print("\nThe AGY chat window closed unexpectedly.", RECOVERY, file=sys.stderr)
+            return code
 
 
 def main(args, *, root=None, failover=None, worker_idle_seconds=300, decisions=False, keep_titles=False,
@@ -578,7 +671,7 @@ def main(args, *, root=None, failover=None, worker_idle_seconds=300, decisions=F
     previous_mask = os.umask(0o077)
     try:
         # Single print requests gain nothing from an idle worker.
-        if any(arg.partition("=")[0] in ("-p", "--print", "--prompt") for arg in args):
+        if any(name in ("p", "print", "prompt") for name, _ in commands.launch_options(args)):
             worker_idle_seconds = 0
         worker = ManagedWorker(binary, root, failover, worker_idle_seconds, decisions=decisions,
                                continuation_mode=continuation_mode)

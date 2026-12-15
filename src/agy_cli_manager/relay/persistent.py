@@ -9,6 +9,7 @@ import signal
 import socket
 import subprocess
 import threading
+from time import monotonic
 from uuid import UUID
 
 from .lifetime import start_worker
@@ -93,6 +94,14 @@ class PersistentWorker:
         self.idle_seconds = idle_seconds
         self.proc = self.thread = self.wake = None
         self.sid = self.identity = None
+        self._idle_exit = threading.Event()
+
+    def take_idle_exit(self):
+        """Consume an unexpected idle exit once, even after a fresh worker starts."""
+        if not self._idle_exit.is_set():
+            return False
+        self._idle_exit.clear()
+        return True
 
     def _stop(self, *, abort=False):
         proc = self.proc
@@ -118,11 +127,28 @@ class PersistentWorker:
         with listener, wake:
             client = None
             try:
-                ready, _, _ = select.select([listener, wake, self.proc.stdout], [], [], self.idle_seconds)
-                if listener in ready:
-                    client, _ = listener.accept()
-                elif wake in ready and self.proc.stdout not in ready and wake.recv(1) == b"1":
-                    return
+                deadline = monotonic() + self.idle_seconds
+                while True:
+                    # A tool may keep stdout open after its worker exits.
+                    wait = min(.5, max(0, deadline - monotonic()))
+                    ready, _, _ = select.select([listener, wake, self.proc.stdout], [], [], wait)
+                    if listener in ready:
+                        client, _ = listener.accept()
+                        break
+                    if wake in ready and wake.recv(1) != b"1":
+                        break  # Explicit close.
+                    if self.proc.poll() is not None:
+                        self._idle_exit.set()
+                        break
+                    if self.proc.stdout in ready:
+                        # Retire unexpected output, but only report EOF as an exit.
+                        if not self.proc.stdout.read(1):
+                            self._idle_exit.set()
+                        break
+                    if wake in ready:
+                        return
+                    if monotonic() >= deadline:
+                        break
                 self._stop()
             finally:
                 path.unlink(missing_ok=True)
@@ -193,8 +219,11 @@ class PersistentWorker:
 
         identity = _identity(command, env)
         self._take(reuse=True)
-        if self.proc and (not previous or self.sid != previous or self.identity != identity
-                          or self.proc.poll() is not None):
+        if self.proc and (not previous or self.sid != previous or self.identity != identity):
+            self._stop()
+        elif self.proc and self.proc.poll() is not None:
+            # Exit between the idle thread's wake-up and reuse.
+            self._idle_exit.set()
             self._stop()
         if self.proc is None:
             if previous:
