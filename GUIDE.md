@@ -123,9 +123,11 @@ The shortcuts below also work with the menu closed.
 | | `E` Enable or disable · `M` Mark bad with a one-hour cooldown · `C` Clear failure state · `D` Remove a standby with confirmation |
 | `F3` Quota | `V` View cached pools · `U` Check live usage · `F` Edit quota policy · `B` Turn the policy on or off |
 | `F4` Failover | `1` [Set up failover](#set-up-failover) · `?` Preview the next switch using cached data · `W` Toggle manual or automatic switching · `L` [Relay settings](docs/RELAY.md#save-relay-settings) |
-| `F5` Settings | `G` Features · `P` Proxies · `S` Change sort order · `T` Change local redraw interval · `Y` Acknowledge an AGY restart |
+| `F5` Settings | `G` Features · `S` Change sort order · `T` Change local redraw interval · `Y` Acknowledge an AGY restart |
 
-From the proxy screen, press Esc or `Q` to return to the dashboard.
+**Account proxies** is grayed out in the dashboard. Use `agy-cli-manager proxy-list`
+to inspect saved settings. The relay passes enabled proxies to backend workers
+and its quota checks. Standalone usage checks ignore these settings.
 
 ## Set up failover
 

@@ -82,14 +82,16 @@ class DashboardMenuTests(unittest.TestCase):
                                      ["Accounts", "Quota", "Failover", "Settings"])
                     self.assertTrue(all(item[1] for item in items))
 
-    def test_each_visible_shortcut_dispatches_its_own_key(self):
+    def test_each_enabled_shortcut_dispatches_its_own_key(self):
         keys = []
         for index, (_, items) in enumerate(dashboard_menu.GROUPS):
             for row, (shortcut, _, _) in enumerate(items):
+                if shortcut == "P":
+                    continue
                 menu = dashboard_menu.Menu(index, "a", row)
                 self.assertEqual(dashboard_menu.navigate(menu, 10, "a"), (None, ord(shortcut)))
                 keys.append(shortcut)
-        self.assertCountEqual(keys, "NIAREMCDVUFB1?WLGPSTY")
+        self.assertCountEqual(keys, "NIAREMCDVUFB1?WLGSTY")
 
     def test_dropdown_overlays_the_existing_rows_and_escape_restores_the_page(self):
         frames = []
@@ -218,9 +220,33 @@ class DashboardMenuTests(unittest.TestCase):
                     pools.assert_called_once_with(ANY, self.paths, "a")
                 self.activate.assert_not_called()
 
-    def test_proxy_exit_returns_to_the_main_dashboard(self):
-        for close in (ord("q"), 27):
-            with self.subTest(close=close), patch.object(cli, "_failover_preview_dashboard") as preview:
-                text = self.dashboard(curses.KEY_F5, curses.KEY_DOWN, 10, close, ord("?"))
-                self.assertIn("Proxy Dashboard", text)
-                preview.assert_called_once_with(ANY, self.paths)
+    def test_proxy_item_stays_dim_when_focused_and_cannot_dispatch(self):
+        menu, _ = dashboard_menu.navigate(None, curses.KEY_F5, "a")
+        focused, _ = dashboard_menu.navigate(menu, curses.KEY_DOWN, "a")
+        self.assertEqual(focused.items[focused.row][:2], ("P", "Account proxies (CLI only)"))
+        snapshot = manager.get_status_snapshot(self.paths)
+        for current in (menu, focused):
+            screen = Mock()
+            screen.getmaxyx.return_value = (24, 80)
+            with patch.object(cli, "_color_attr", return_value=0):
+                cli._draw_dropdown(screen, 3, 0, current, snapshot, 16)
+            attrs = [c.args[3] for c in screen.addstr.call_args_list
+                     if "Account proxies" in c.args[2] or c.args[2].strip() == "P"]
+            self.assertEqual(len(attrs), 2)
+            self.assertTrue(all(attr & curses.A_DIM for attr in attrs))
+            for key in (ord("P"), ord("p")):
+                self.assertEqual(dashboard_menu.navigate(current, key, "a"), (current, None))
+        for key in (10, 13, curses.KEY_ENTER):
+            self.assertEqual(dashboard_menu.navigate(focused, key, "a"), (focused, None))
+
+    def test_proxy_shortcut_keeps_saved_settings_and_points_to_cli(self):
+        manager.set_account_proxy(self.paths, "b", url="http://127.0.0.1:8080")
+        before = self.paths.state_file.read_bytes()
+        with patch.object(cli, "_proxy_dashboard") as proxy:
+            for key in (ord("P"), ord("p")):
+                text = self.dashboard(curses.KEY_DOWN, key)
+                self.assertIn("proxy-list", text)
+            self.dashboard(curses.KEY_F5, curses.KEY_DOWN, 10, ord("p"), 27)
+            proxy.assert_not_called()
+        self.activate.assert_not_called()
+        self.assertEqual(self.paths.state_file.read_bytes(), before)

@@ -638,6 +638,7 @@ COLOR_LABEL = 11
 COLOR_POOL_BLUE = 12
 COLOR_MENU = 13
 COLOR_MENU_KEY = 14
+COLOR_MENU_DISABLED = 15
 
 
 def _init_dashboard_colors() -> None:
@@ -651,6 +652,8 @@ def _init_dashboard_colors() -> None:
     bright = getattr(curses, "COLORS", 0) >= 16
     curses.init_pair(COLOR_MENU, 15 if bright else curses.COLOR_WHITE, curses.COLOR_BLUE)
     curses.init_pair(COLOR_MENU_KEY, 11 if bright else curses.COLOR_YELLOW, curses.COLOR_BLUE)
+    gray = 250 if getattr(curses, "COLORS", 0) >= 256 else curses.COLOR_WHITE
+    curses.init_pair(COLOR_MENU_DISABLED, gray, curses.COLOR_BLUE)
     if bright:
         palette = {
             COLOR_HEADER: 15,
@@ -1050,9 +1053,11 @@ def _draw_dropdown(stdscr, y, anchor, menu, snapshot, overview_top):
         attr = hotkey if key == "D" else normal
         if key in unavailable:
             attr |= curses.A_DIM
-        if selected:
+        if key in dashboard_menu.DISABLED:
+            attr = _color_attr(COLOR_MENU_DISABLED) | curses.A_DIM
+        elif selected:
             attr = curses.A_REVERSE | curses.A_BOLD
-        key_attr = attr if selected or key in unavailable else hotkey
+        key_attr = attr if selected or key in unavailable or key in dashboard_menu.DISABLED else hotkey
         segments = [("|", border), (text, attr), (f" {key} ", key_attr), ("|", border)]
         _draw_segments(stdscr, y + 1 + i - first, segments, x=x)
     bottom = y + capacity + 1
@@ -2157,7 +2162,7 @@ def _proxy_dashboard(stdscr, paths) -> int:
     stdscr.nodelay(True)
     stdscr.keypad(True)
     selected_idx = 0
-    message = "Proxy metadata only. Runtime proxy wiring is not enabled."
+    message = "Saved proxies apply to relay workers. Standalone checks ignore them."
 
     while True:
         if not get_features(paths)["dashboard"]:
@@ -2444,6 +2449,8 @@ def _dashboard(stdscr, paths) -> int:
             hint = "Esc close   Tab or Left/Right menu   Up/Down choose   Enter run"
             if width <= len(hint):
                 hint = "Esc close   Tab next   Enter run"
+            if menu.items[menu.row][0] in dashboard_menu.DISABLED:
+                hint = "Esc close   CLI only   Up/Down choose"
             if not menu_visible:
                 hint = "Esc close | Resize for menu"
             _safe_addstr(stdscr, height - 1, 0, hint, _severity_attr("info", bold=True))
@@ -2538,10 +2545,7 @@ def _dashboard(stdscr, paths) -> int:
             last_refresh = time.time()
             continue
         if key in (ord("p"), ord("P")):
-            if _proxy_dashboard(stdscr, paths) == 130:
-                return 130
-            snapshot = _refresh_dashboard_snapshot(paths)
-            message = "Returned from proxies."
+            message = dashboard_menu.PROXY_NOTICE
             continue
         if refresh_inflight_name is not None and key in map(ord, "1?bBfFlL"):
             message = f"Refresh in progress for {refresh_inflight_name}. Press {chr(key)} again when it finishes."

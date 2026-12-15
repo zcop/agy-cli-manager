@@ -3,6 +3,9 @@ import curses
 from dataclasses import dataclass, replace
 
 
+PROXY_NOTICE = "Proxy settings are CLI only. Use agy-cli-manager proxy-list."
+DISABLED = {"P"}
+
 GROUPS = (
     ("Accounts", (
         ("N", "Sign in to an account", "Start AGY sign-in and save the profile under a new name."),
@@ -28,7 +31,7 @@ GROUPS = (
     )),
     ("Settings", (
         ("G", "Manage features", "Turn optional features on or off, including the relay and scheduled usage checks."),
-        ("P", "Account proxies", "Inspect the proxy settings saved for each account."),
+        ("P", "Account proxies (CLI only)", PROXY_NOTICE),
         ("S", "Change sort order", "Cycle through account age, quota and reset time in both directions."),
         ("T", "Change redraw interval", "Cycle through 5, 10, 15 and 30 seconds. This only refreshes the local display."),
         ("Y", "Acknowledge AGY restart", "After restarting AGY, let the log watcher switch accounts again."),
@@ -69,8 +72,10 @@ def navigate(menu: Menu | None, key: int, selected: str | None) -> tuple[Menu | 
         step = 1 if key in (curses.KEY_DOWN, ord("j"), ord("J")) else -1
         return replace(menu, row=(menu.row + step) % len(menu.items)), None
     if key in (10, 13, curses.KEY_ENTER):
-        return None, ord(menu.items[menu.row][0])
+        key = ord(menu.items[menu.row][0])
     if 0 <= key < 128 and chr(key).upper() in SHORTCUTS:
+        if chr(key).upper() in DISABLED:
+            return menu, None
         return None, key
     return menu, None
 
