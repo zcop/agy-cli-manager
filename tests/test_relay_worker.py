@@ -55,7 +55,8 @@ time.sleep(15)
                 try:
                     if Path(f"/proc/{child}/stat").read_text().split()[2] == "Z":
                         break
-                except FileNotFoundError:
+                except (FileNotFoundError, ProcessLookupError):
+                    # Reaping before open gives ENOENT, during read gives ESRCH.
                     break
                 time.sleep(0.01)
             else:
