@@ -306,6 +306,10 @@ Enter to review it. The manager must verify a standby before switching.
 | **Balanced (recommended)** | Hold new prompts until running tasks finish, then switch | Switch immediately | Resume eligible tasks that haven't started a reply or used a tool. |
 | Aggressive | Interrupt running tasks and switch | Switch immediately | Also resume eligible tasks that used tools. **AGY may repeat an action.** |
 
+**A 0% reading can hide a small remaining balance.** The relay still follows
+the threshold rule. Confirmed exhaustion requires AGY to report a quota
+error and a fresh check to show zero for the affected model family.
+
 For **Custom**, use ↑/↓ to select a setting and ←/→ to change it. Press
 Enter to review. If you see **Required**, press `Q` to exit setup, fix the
 issue and reopen setup. **S applies the preset.** Esc goes back.
@@ -390,9 +394,10 @@ agy-cli-manager quota-policy --enabled on --match any --pool "Gemini Models" --t
 | A relay switch or task is paused | Check `agy-cli-manager relay status`. [Review saved work](docs/RELAY.md#recovery) before retrying. |
 | The manager lists accounts instead of opening the dashboard | Run `agy-cli-manager features enable dashboard`, then `agy-cli-manager`. |
 
-With no eligible standby, a low but nonzero reading leaves the account
-active. At zero, the default Gemini rule can clear the selection and put
-the account in cooldown. The preview warns you before you apply the rule.
+In standalone Auto mode with no eligible standby, a low but nonzero reading
+leaves the account active. At zero, the default Gemini rule can clear the
+selection and put the account in cooldown. Check the preview before applying
+the rule.
 
 ## Optional features
 

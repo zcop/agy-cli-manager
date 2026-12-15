@@ -210,7 +210,7 @@ override to save it.
 | --- | --- |
 | `--threshold` | Percentage remaining, from 0 to 100 inclusive. |
 | `--at-threshold` | `notify` waits for your request. `wait` holds new prompts until current tasks finish. `idle` accepts prompts until all chats are idle. `immediate` interrupts running chats at the next matching check. |
-| `--on-exhaustion` | `notify` reports the limit. `switch` requests an immediate switch on confirmed exhaustion. The threshold rule can still match at zero. |
+| `--on-exhaustion` | `notify` reports the limit. `switch` requests an immediate switch after an AGY quota error and fresh confirmation. A 0% reading alone follows `--at-threshold`. |
 | `--continuation` | `manual` leaves interrupted tasks for review. `automatic` lets eligible tasks resume and requires `--on-exhaustion switch`. |
 | `--include-tool-work` | Extend automatic resume to interrupted tasks that used tools. **AGY may repeat actions.** |
 

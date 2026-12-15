@@ -145,7 +145,7 @@ agy-cli-manager relay graceful --preview
 A pool is low when any fresh limit with a future reset reaches the threshold.
 Availability requires every reported limit to be fresh, unexpired and above
 the threshold. Missing or stale data cannot prove either condition. With ALL,
-one exhausted model can still block a prompt while another pool remains usable.
+AGY can reject a prompt for one model while another pool remains usable.
 Check `/relay usage` or change models with `/relay model ID`.
 
 Without a configured pool policy, the relay uses its family rule. The default
@@ -229,13 +229,19 @@ for one launch, run the following command.
 agy-cli-manager relay run --failover
 ```
 
-This requires shared history, manager Auto mode, an enabled quota policy,
-`auto-refresh` and a verified standby. An individual or weekly quota error
-can trigger verification even if cached usage looked healthy. The relay can
-also check a cached zero before sending a prompt. A generic HTTP 429 alone
-does not trigger a switch. Verification uses a 15-second timeout and a
-one-minute cooldown. Disabling `log-watch` skips the fallback scan of new
-backend log lines.
+**AGY may still accept prompts at 0%.** The reported percentage can hide
+a small remaining balance. Before sending a prompt, the relay follows
+your [threshold rule](#build-an-automatic-rule) even at 0%. For example,
+with **Notify me and wait**, your prompt goes to the active account.
+**Balanced** waits for running tasks to finish. **Aggressive** can still
+interrupt them at the configured threshold.
+
+Exhaustion failover requires a backend quota error, shared history, manager
+Auto mode, an enabled quota policy, `auto-refresh` and a verified standby.
+An individual or weekly quota error triggers a fresh usage check even if
+cached usage looked healthy. A generic HTTP 429 alone does not trigger a
+switch. Verification uses a 15-second timeout and a one-minute cooldown.
+Disabling `log-watch` skips the fallback scan of new backend log lines.
 
 With a configured pool policy, its ANY or ALL condition must also match.
 The standby must satisfy the pool policy **and** have verified quota in
@@ -426,9 +432,10 @@ and retry with `/relay switch`, or use `/relay switch cancel` to keep the curren
 account if usable. Held prompts from a failed switch are discarded. Send a
 fresh prompt after recovery.
 
-**Quota still at zero.** A cached zero can block new prompts until the limit
-resets or a live check shows available quota. Run
-`agy-cli-manager refresh-usage` to check the active account.
+**Quota still at zero.** Use `/relay switch status` to check for a pending or
+paused switch. A reading of 0% alone follows the threshold rule. If AGY
+actually rejected the prompt, review the interrupted task before retrying.
+Run `agy-cli-manager refresh-usage` to check the active account.
 
 **Chat unavailable.** If the active account has no copy of a mapped chat,
 return to the account that saved it or start a fresh chat with `/relay new`.

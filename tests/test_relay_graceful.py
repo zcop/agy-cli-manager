@@ -97,6 +97,19 @@ class GracefulTests(unittest.TestCase):
         self.assertTrue(self.started.wait(2))
         return task
 
+    def held_prompt(self, *, failover=False):
+        waiting = Event()
+        wait = graceful._wait_for_change
+
+        def holding(*args):
+            waiting.set()
+            return wait(*args)
+
+        with patch.object(graceful, "_wait_for_change", holding):
+            task = self.pool.submit(self.send, "held", failover=failover)
+            self.assertTrue(waiting.wait(2))
+        return task
+
     def test_warning_without_switch_and_manual_command(self):
         self.assertEqual(self.send("one"), "ok")
         self.assertEqual(self.state()["active"], "a")
@@ -173,7 +186,7 @@ class GracefulTests(unittest.TestCase):
             resume = self.pool.submit(start, opted_in[0], True)
             review = self.pool.submit(start, manual[0], False)
             ready.wait()
-            self.set_pools({"Gemini Models": 9, "Argon": 9}, standby)
+            self.set_pools({"Gemini Models": 0, "Argon": 9}, standby)
             # The rule is global, even when this frontend has no automatic resume.
             self.assertEqual(self.send("boundary"), "ok")
             self.assertEqual(resume.result(timeout=3), (opted_in[1], "ok"))
@@ -299,7 +312,7 @@ class GracefulTests(unittest.TestCase):
         blocked = graceful.request(self.paths)
         self.assertEqual(blocked["reason"], "no_quota")
         self.assertIn("2099-01-01", blocked["reset_at"])
-        self.assertIn("out of Gemini quota", self.local(" status"))
+        self.assertIn("report 0% Gemini quota", self.local(" status"))
         self.assertIn("cancelled", self.local(" cancel"))
         self.assertEqual(self.send("fresh"), "ok")
         self.assertEqual(self.calls, [("a", "fresh")])
@@ -320,15 +333,16 @@ class GracefulTests(unittest.TestCase):
         self.assertEqual(self.send("fresh"), "ok")
         self.assertEqual(self.calls, [("a", "fresh")])
 
-    def test_external_switch_clears_pause_but_cancel_does_not_override_zero(self):
+    def test_zero_reading_keeps_switch_paused_until_cancel_or_external_switch(self):
         state = self.state()
         for account in state["accounts"].values():
             account["usage_families"]["gemini"]["weekly"]["value"] = 0
         manager.save_state(self.paths, state)
         self.assertIn("Relay paused", self.local())
+        with self.assertRaisesRegex(TurnBlocked, "Relay paused"):
+            self.send("blocked", failover=True)
         self.assertIn("cancelled", self.local(" cancel"))
-        with self.assertRaises(server.QuotaBlocked):
-            self.send("blocked")
+        self.assertEqual(self.send("try current", failover=True), "ok")
         self.assertIn("Relay paused", self.local())
         state = self.state()
         state["accounts"]["b"]["usage_families"]["gemini"]["weekly"]["value"] = 80
@@ -336,15 +350,40 @@ class GracefulTests(unittest.TestCase):
         manager.switch_account(self.paths, "b")
         self.assertEqual(graceful.status(self.state())["status"], "idle")
         self.assertEqual(self.send("fresh"), "ok")
-        self.assertEqual(self.calls, [("b", "fresh")])
+        self.assertEqual(self.calls, [("a", "try current"), ("b", "fresh")])
+        self.refresh.assert_not_called()
 
-    def test_automatic_switch_when_already_idle(self):
+    def test_zero_while_idle_switches_by_threshold_and_delivers_prompt_once(self):
         self.configure()
-        self.assertEqual(self.send("first"), "ok")
+        self.set_pools({"Gemini Models": 0}, {"Gemini Models": 90})
+        self.assertEqual(self.send("first", failover=True), "ok")
         self.assertEqual(self.calls, [("b", "first")])
         self.assertEqual(self.state()["switch_history"][0]["reason"], "threshold")
         self.assertNotIn("relay_graceful_standby_at", self.state())
         self.refresh.assert_not_called()
+
+    def test_fresh_zero_holds_new_prompt_until_busy_chat_finishes(self):
+        running = self.busy(failover=True)
+        accounts = self.state()["accounts"]
+        accounts["a"]["quota_pools_refreshed_at"] = (manager.utc_now() - timedelta(hours=1)).isoformat()
+        self.configure("hold", accounts=accounts)
+
+        def refresh(paths, name, *args, **kwargs):
+            self.assertEqual(name, "a")
+            self.set_pools({"Gemini Models": 0}, {"Gemini Models": 90})
+
+        self.refresh.side_effect = refresh
+        with patch.object(coordination.Group, "interrupt", side_effect=AssertionError("interrupted")):
+            held = self.held_prompt(failover=True)
+            self.assertEqual(self.calls, [("a", "busy")])
+            self.assertEqual(self.state()["active"], "a")
+            self.release.set()
+            self.assertEqual(running.result(timeout=3), "ok")
+            self.assertEqual(held.result(timeout=3), "ok")
+        self.assertEqual(self.calls, [("a", "busy"), ("b", "held")])
+        switch, = self.state()["switch_history"]
+        self.assertEqual(switch["trigger"], "relay-graceful")
+        self.refresh.assert_called_once()
 
     def test_single_custom_pool_uses_manager_threshold_without_family_windows(self):
         self.configure()
@@ -403,19 +442,53 @@ class GracefulTests(unittest.TestCase):
         self.assertEqual(self.state()["switch_history"], [])
         self.refresh.assert_not_called()
 
-    def test_cached_zero_blocks_model_but_only_matching_policy_signals_switch(self):
+    def test_zero_reading_only_warns_when_selected_pool_policy_matches(self):
         manager.update_quota_policy(self.paths, pools=["Gemini Models", "Argon"], match="all")
         self.set_pools({"Gemini Models": 0, "Argon": 80}, {"Gemini Models": 90, "Argon": 60})
-        blocked = self.frontend_reply()
-        self.assertIn("Gemini quota exhausted", blocked)
-        self.assertNotIn("/relay switch", blocked)
+        self.assertEqual(self.frontend_reply(failover=True), "ok")
         manager.update_quota_policy(self.paths, match="any")
-        self.assertIn("/relay switch", self.frontend_reply())
-        self.assertEqual(self.calls, [])
+        self.assertIn("/relay switch", self.frontend_reply(failover=True))
+        self.assertEqual(self.calls, [("a", "test"), ("a", "test")])
+        self.refresh.assert_not_called()
         self.assertFalse(self.state()["switch_history"])
+
+    def test_notify_at_zero_with_exhaustion_failover_keeps_both_chats_running(self):
+        # Warn at the threshold and switch only on a backend limit.
+        rules.configure(self.paths, mode="manual")
+        running = self.busy(failover=True)
+        with coordination.admission(self.paths):
+            self.set_pools({"Gemini Models": 0}, {"Gemini Models": 90})
+        with patch.object(coordination.Group, "interrupt", side_effect=AssertionError("interrupted")):
+            reply = self.frontend_reply(failover=True)
+            self.assertIn("0%", reply)
+            self.assertIn("/relay switch", reply)
+            self.assertFalse(running.done())
+            self.release.set()
+            self.assertEqual(running.result(timeout=3), "ok")
+        self.assertEqual(self.calls, [("a", "busy"), ("a", "test")])
+        self.assertEqual(graceful.status(self.state())["status"], "idle")
+        self.assertFalse(self.state()["switch_history"])
+        self.refresh.assert_not_called()
 
     def test_backend_quota_error_warns_after_refresh_without_sending_a_second_prompt(self):
         self.check_backend_quota_warning(failover=False)
+
+    def test_fractional_balance_after_worker_error_does_not_confirm_exhaustion(self):
+        self.set_pools({"Gemini Models": 0}, {"Gemini Models": 90})
+
+        def refresh(*args, **kwargs):
+            self.set_pools({"Gemini Models": 0.25}, {"Gemini Models": 90})
+
+        self.refresh.side_effect = refresh
+        with patch.object(server, "worker_turn", side_effect=quota.WorkerFailure("quota")) as worker:
+            reply = self.frontend_reply(failover=True)
+        self.assertIn("did not confirm zero", reply)
+        self.assertIn("0.25%", reply)
+        self.assertIn("acknowledge", reply)
+        self.assertEqual(self.state()["active"], "a")
+        self.assertFalse(self.state()["switch_history"])
+        worker.assert_called_once()
+        self.refresh.assert_called_once()
 
     def test_manual_manager_warns_on_backend_exhaustion_even_with_failover(self):
         manager.set_switch_mode(self.paths, "manual")
@@ -443,16 +516,15 @@ class GracefulTests(unittest.TestCase):
         self.refresh.assert_called_once()
         self.assertFalse(self.state()["switch_history"])
 
-    def test_manual_manager_warns_on_verified_cached_zero_even_with_failover(self):
+    def test_manual_manager_warns_on_zero_but_allows_work_even_with_failover(self):
         manager.set_switch_mode(self.paths, "manual")
         manager.update_quota_policy(self.paths, pools=["Gemini Models", "Argon"], match="any")
         self.set_pools({"Gemini Models": 0, "Argon": 80}, {"Gemini Models": 90, "Argon": 60})
-        self.refresh.side_effect = None
-        blocked = self.frontend_reply(failover=True)
-        for part in ("ANY", "Gemini Models", "0%", "/relay switch"):
-            self.assertIn(part, blocked)
-        self.refresh.assert_called_once()
-        self.assertEqual(self.calls, [])
+        reply = self.frontend_reply(failover=True)
+        for part in ("ok", "ANY", "Gemini Models", "0%", "/relay switch"):
+            self.assertIn(part, reply)
+        self.refresh.assert_not_called()
+        self.assertEqual(self.calls, [("a", "test")])
         self.assertEqual(self.state()["active"], "a")
         self.assertFalse(self.state()["switch_history"])
 
@@ -468,8 +540,10 @@ class GracefulTests(unittest.TestCase):
         manager.update_quota_policy(self.paths, pools=["Gemini Models", "Argon"], match="all")
         self.set_pools({"Gemini Models": 0, "Argon": 5}, {"Gemini Models": 0, "Argon": 90})
         self.refresh.side_effect = None
-        with self.assertRaisesRegex(server.AccountError, "Relay paused"):
+        with (patch.object(server, "worker_turn", side_effect=quota.WorkerFailure("quota")) as worker,
+              self.assertRaisesRegex(server.AccountError, "Relay paused")):
             self.send("blocked", failover=True)
+        worker.assert_called_once()
         for _ in range(2):
             self.assertEqual(graceful.request(self.paths)["status"], "blocked")
             self.assertEqual(self.state()["active"], "a")
@@ -632,19 +706,11 @@ class GracefulTests(unittest.TestCase):
 
     def test_returning_to_manual_releases_held_prompts(self):
         running = self.busy()
+        self.set_pools({"Gemini Models": 0}, {"Gemini Models": 90})
         self.configure()
-        waiting = Event()
-        original = graceful._wait_for_change
-
-        def holding(*args):
-            waiting.set()
-            return original(*args)
-
-        with patch.object(graceful, "_wait_for_change", holding):
-            pending = self.pool.submit(self.send, "held")
-            self.assertTrue(waiting.wait(2))
-            rules.configure(self.paths, mode="manual")
-            self.assertEqual(pending.result(timeout=3), "ok")
+        pending = self.held_prompt(failover=True)
+        rules.configure(self.paths, mode="manual")
+        self.assertEqual(pending.result(timeout=3), "ok")
         self.release.set()
         self.assertEqual(running.result(timeout=3), "ok")
         self.assertEqual(self.calls, [("a", "busy"), ("a", "held")])
@@ -729,23 +795,15 @@ class GracefulTests(unittest.TestCase):
         manager.switch_account(self.paths, "a")
         running = self.busy()
         self.assertIn("Waiting", self.local())
-        waiting = Event()
-        wait = graceful._wait_for_change
         copy = manager._copy_account_profile
-
-        def holding(*args):
-            waiting.set()
-            return wait(*args)
 
         def fail_runtime(source, destination):
             if destination == self.paths.runtime_dir:
                 raise OSError("synthetic private detail")
             copy(source, destination)
 
-        with (patch.object(graceful, "_wait_for_change", holding),
-              patch.object(manager, "_copy_account_profile", fail_runtime)):
-            held = self.pool.submit(self.send, "held")
-            self.assertTrue(waiting.wait(2))
+        with patch.object(manager, "_copy_account_profile", fail_runtime):
+            held = self.held_prompt()
             self.release.set()
             self.assertEqual(running.result(timeout=3), "ok")
             with self.assertRaisesRegex(TurnBlocked, "Relay paused"):
@@ -911,17 +969,16 @@ class GracefulTests(unittest.TestCase):
             manager.save_state(paths, state)
 
         self.refresh.side_effect = exhausted
-        with (patch.object(server, "worker_turn", side_effect=quota.WorkerFailure("quota")),
-              patch.object(coordination.Group, "interrupt", side_effect=AssertionError("interrupted"))):
-            with self.assertRaisesRegex(server.AccountError, "Review history"):
+        with patch.object(coordination.Group, "interrupt", side_effect=AssertionError("interrupted")):
+            with (patch.object(server, "worker_turn", side_effect=quota.WorkerFailure("quota")),
+                  self.assertRaisesRegex(server.AccountError, "Review history")):
                 self.send("failed", failover=False)
             self.assertEqual(self.state()["active"], "a")
             self.assertIn(graceful.PENDING, self.state())
-            with self.assertRaises(server.QuotaBlocked):
-                self.send("preflight", failover=True)
+            self.assertEqual(self.send("another chat", failover=True), "ok")
             self.refresh.assert_called_once()
         self.release.set()
         self.assertEqual(running.result(timeout=3), "ok")
         switch, = self.state()["switch_history"]
         self.assertEqual((switch["trigger"], switch["active"]), ("relay-graceful", "b"))
-        self.assertEqual(self.calls, [("a", "busy")])
+        self.assertEqual(self.calls, [("a", "busy"), ("a", "another chat")])

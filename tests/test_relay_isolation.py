@@ -78,6 +78,7 @@ class WorkerTests(unittest.TestCase):
             profile = relay.account_dir(paths, "demo") / ".gemini/antigravity-cli"
             profile.mkdir(parents=True)
             token = profile / "antigravity-oauth-token"
+            zero = {"enabled": True, "usage_status": "known", "usage_value": 0, "reset_at": "2099-01-03T00:00:00Z"}
             cases = [
                 (None, {"demo": {}}, None, "switch NAME"),
                 ("demo", {"demo": {"enabled": False}}, None, "disabled"),
@@ -86,24 +87,10 @@ class WorkerTests(unittest.TestCase):
                 ("demo", {"demo": {"enabled": True}}, "bad-secret", "credential"),
                 ("demo", {"demo": {"enabled": True}},
                  '{"token":{"access_token":"bad-secret","expiry":"2001-01-01T00:00:00Z"}}', "credential"),
+                ("demo", {"demo": zero}, "bad-secret", "credential"),
+                ("demo", {"demo": dict(zero, family_cooldowns={"gemini": "2099-01-01T00:00:00Z"})},
+                 '{"token":{"access_token":"synthetic"}}', "cooldown"),
             ]
-            def exhausted(day):
-                return {"enabled": True, "usage_status": "known", "usage_value": 0,
-                        "reset_at": f"2099-01-{day:02d}T00:00:00Z"}
-
-            dual = {"enabled": True, "usage_windows": {
-                "short": {"status": "known", "value": 0, "reset_at": "2099-01-01T00:00:00Z"},
-                "weekly": {"status": "known", "value": 0, "reset_at": "2099-01-04T00:00:00Z"},
-            }}
-            cases.extend([
-                ("demo", {"demo": dual, "other": exhausted(3)}, None, "2099-01-03"),
-                ("demo", {"demo": exhausted(3), "other": exhausted(2),
-                          "disabled": dict(exhausted(1), enabled=False)}, None, "2099-01-02"),
-                ("demo", {"demo": exhausted(3), "other": {"enabled": True}}, None, "switch NAME"),
-                ("demo", {"demo": dict(exhausted(3), reset_at=None)}, None, "unknown"),
-                ("demo", {"demo": {"enabled": True, "family_cooldowns":
-                                    {"gemini": "2099-01-01T00:00:00Z"}}}, None, "cooldown"),
-            ])
             with patch.object(relay, "run") as launch, patch.object(relay, "worker_turn") as worker, \
                     patch.object(relay, "resolve_agy_binary", return_value="/bin/agy"):
                 def send():
@@ -131,8 +118,8 @@ class WorkerTests(unittest.TestCase):
                         worker.assert_not_called()
                 token.write_text('{"token":{"access_token":"old","refresh_token":"refresh","expiry":"2001-01-01T00:00:00Z"}}')
                 worker.side_effect = OSError("bad-secret")
-                for meta in ({"enabled": True}, dict(exhausted(3), reset_at="2001-01-01T00:00:00Z"),
-                             dict(exhausted(3), usage_value=1)):
+                for meta in ({"enabled": True}, zero, dict(zero, reset_at=None),
+                             dict(zero, reset_at="2001-01-01T00:00:00Z"), dict(zero, usage_value=0.25)):
                     save_state(paths, {"active": "demo", "accounts": {"demo": meta}})
                     worker.reset_mock()
                     reply = send()

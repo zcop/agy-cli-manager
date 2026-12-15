@@ -312,14 +312,17 @@ else:
         self.assertEqual(list(owner.directory.iterdir()), [])
         self.assertEqual(list((owner.root / "writers").iterdir()), [])
 
-    def test_cached_zero_verifies_before_any_worker_launch(self):
+    def test_cached_zero_waits_for_worker_failure_before_verifying_exhaustion(self):
         state = manager.load_state(self.paths)
         state["accounts"]["a"]["usage_value"] = 0
         manager.save_state(self.paths, state)
-        self.assertIn("stayed local", self.run_turn())
-        self.assertEqual(manager.load_state(self.paths)["active"], "b")
-        self.assertEqual(list_sessions(self.database), [])
-        self.assertEqual(self.calls.read_text().splitlines(), ["usage a", "usage b"])
+        self.assertIn("switched", self.run_turn())
+        state = manager.load_state(self.paths)
+        self.assertEqual(state["active"], "b")
+        switch, = state["switch_history"]
+        self.assertEqual(switch["reason"], "quota")
+        self.assertEqual(list_sessions(self.database)[0]["pending_request"], self.turn.request)
+        self.assertEqual(self.calls.read_text().splitlines(), ["worker a", "usage a", "usage b"])
 
     def test_no_candidate_retains_active(self):
         manager.set_enabled(self.paths, "b", False)
@@ -335,16 +338,19 @@ else:
                            turn=Turn(self.db, str(uuid4()), str(uuid4())))
         self.assertEqual(self.calls.read_text().splitlines(), ["worker a", "usage a"])
 
-    def test_cached_zero_with_no_standby_pauses_before_worker_and_does_not_poll(self):
+    def test_zero_with_no_standby_still_allows_the_active_account_to_finish(self):
         state = manager.load_state(self.paths)
         state["accounts"]["a"]["usage_value"] = 0
         state["accounts"]["b"]["enabled"] = False
         manager.save_state(self.paths, state)
-        self.assertIn("Relay paused", self.run_turn())
-        with self.assertRaisesRegex(server.TurnBlocked, "stayed local"):
-            self.run_turn()
-        self.assertEqual(list_sessions(self.database), [])
-        self.assertEqual(self.calls.read_text().splitlines(), ["usage a"])
+        with patch.object(server, "worker_turn", return_value=(str(uuid4()), "ok")) as worker:
+            _, reply = server.backend(self.bin, "task", None, root=self.paths.root, turn=self.turn, failover=True)
+        worker.assert_called_once()
+        self.assertEqual(worker.call_args.args[1], "task")
+        self.assertEqual(reply, "ok")
+        self.assertFalse(self.calls.exists())
+        self.assertEqual(graceful.status(manager.load_state(self.paths))["status"], "idle")
+        self.assertIsNone(list_sessions(self.database)[0]["pending_request"])
 
     def test_no_opt_in_no_switch(self):
         self.assertIn("no remaining", self.run_turn(enabled=False))

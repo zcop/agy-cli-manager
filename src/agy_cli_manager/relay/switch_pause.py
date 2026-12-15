@@ -22,8 +22,8 @@ def status(state):
         "no_account": "No saved accounts. Run agy-cli-manager login NAME or agy-cli-manager import-current NAME.",
         "no_selection": "No saved account selected.",
         "no_standby": "No eligible standby. Add or enable another account and check shared history.",
-        "no_quota": (f"All eligible standbys are out of {label} quota." if family else
-                     "Every eligible standby is blocked by exhausted quota in the selected pools."),
+        "no_quota": (f"All eligible standbys report 0% {label} quota." if family else
+                     "Each eligible standby reports 0% in a required pool."),
         "low_quota": (f"No eligible standby has enough {label} quota for this switch." if family else
                       "No eligible standby meets the selected pool threshold."),
         "unverified": (f"No verified {label} standby. Check quota policy and usage." if family else

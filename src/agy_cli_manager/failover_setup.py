@@ -8,7 +8,7 @@ from .profile_history import MIGRATION, RESUME, history_home
 
 PRESETS = {
     "manual": "Warn me at 10% remaining. I choose when to switch.",
-    "balanced": "At 10%, switch after tasks finish. At zero, switch immediately.",
+    "balanced": "At 10%, wait for tasks to finish. Switch immediately on a verified quota error.",
     "aggressive": "Switch at 10% even during tasks. AGY may repeat tool actions.",
     "custom": "Choose the threshold, switch timing and how to resume.",
 }
@@ -232,7 +232,8 @@ def summary(result):
     if result["relay"]:
         lines.append(f"Relay at threshold    {TIMING[values['at_threshold']]}")
         switch = values["on_exhaustion"] == "switch"
-        lines.append("At a verified limit   " + ("Switch immediately" if switch else "Notify me"))
+        lines.append("Verified quota error  " + ("Switch immediately" if switch else "Notify me"))
+        lines.append("A 0% reading alone follows the threshold rule. AGY may still accept prompts.")
         if switch and result["quota_source"] == "pools":
             lines.append("The selected pool rule must also match when a model runs out of quota.")
         resume = "Manual resume"

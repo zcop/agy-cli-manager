@@ -8,6 +8,12 @@ from agy_cli_manager.cli import _overview_layout, _draw_labeled_value_cell, _sum
 
 
 class OverviewLayoutTests(unittest.TestCase):
+    def test_sub_percent_quota_stays_distinct_from_a_reported_zero(self):
+        windows = {"short": {"value": 0.01}, "weekly": {"value": 0}}
+        self.assertEqual(cli._format_usage({"usage_windows": windows}), "<1%/0%")
+        self.assertEqual(cli._format_usage_value({"value": 0.99}), "<1%")
+        self.assertEqual(cli._format_usage_value({"value": 1}), "1%")
+
     def test_single_pool_keeps_plain_values_and_matching_resets(self):
         screen = mock.Mock()
         screen.getmaxyx.return_value = (24, 120)

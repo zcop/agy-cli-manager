@@ -77,12 +77,12 @@ def _account_error(block, family, pool_policy):
     label = "Gemini" if family == "gemini" else "Claude/GPT"
     if block.reason == "quota_exhausted":
         if pool_policy:
-            return QuotaBlocked(f"Active account {label} quota exhausted. Check /relay usage for other pools.")
-        return QuotaBlocked(f"Active account {label} quota exhausted. Check agy-cli-manager status "
+            return QuotaBlocked(f"The active account reports 0% {label} quota. Check /relay usage for other pools.")
+        return QuotaBlocked(f"The active account reports 0% {label} quota. Check agy-cli-manager status "
                             "or run agy-cli-manager switch NAME.")
     if block.reason == "all_quota_exhausted":
         timing = f"Earliest known reset is {block.reset_at.isoformat()}." if block.reset_at else "Reset time is unknown."
-        return QuotaBlocked(f"All enabled accounts have exhausted {label} quota. {timing} "
+        return QuotaBlocked(f"All enabled accounts report 0% {label} quota. {timing} "
                             "Run agy-cli-manager refresh-usage to recheck the active account.")
     return AccountError("Account unavailable. Check agy-cli-manager status.")
 
@@ -163,17 +163,9 @@ def backend(binary, prompt, previous, *, root=None, turn=None, emit=None, peer=N
                 raise AccountError("Unsupported backend slash command in decision mode. Your message stayed local.")
         model = (choices or {}).get("model")
         family = _model_quota_family(model) if model else "gemini"
-        try:
-            home, proxy = active_profile(paths, for_turn=True, family=family)
-        except QuotaBlocked as exc:
-            if persistent:
-                persistent.close()
-            if not (failover and turn) or load_state(paths).get(graceful.PENDING):
-                raise
-            home, proxy = active_profile(paths, for_turn=True, check_quota=False, family=family)
-            outcome = quota.verify_locked(paths, home, binary, worker_environment(home, proxy),
-                                          request=turn.request, family=family, before_switch=group.interrupt)
-            raise _quota_error(paths, home, f"{outcome} Your message stayed local. Resend it when ready.") from exc
+        # AGY can report 0% while requests still succeed. graceful.admit already
+        # applied the threshold rule. Only a failed turn can escalate it.
+        home, proxy = active_profile(paths, for_turn=True, check_quota=False, family=family)
         if previous:
             source = (home / CONVERSATIONS).resolve() / f"{UUID(previous)}.db"
             if not source.is_file() or source.resolve() != source:
@@ -228,6 +220,8 @@ def backend(binary, prompt, previous, *, root=None, turn=None, emit=None, peer=N
                         if kind == "quota":
                             raise _quota_error(paths, home, message) from exc
                         raise AccountError(message) from exc
+                    # The switch may have been triggered by a different model
+                    # family. Keep the stricter check for automatic continuation.
                     replacement, proxy = active_profile(paths, for_turn=True, family=family)
                     if not checkpoint.saved(replacement, prompt):
                         raise AccountError(message + " Could not verify saved progress. Review history.") from exc

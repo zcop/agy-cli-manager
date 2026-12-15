@@ -159,7 +159,7 @@ def build_parser() -> argparse.ArgumentParser:
     custom.add_argument("--threshold", dest="threshold_percent", type=float, metavar="PERCENT",
                         help="Act at or below this percentage of remaining quota")
     custom.add_argument("--at-threshold", choices=tuple(TIMING), help="How to handle low quota")
-    custom.add_argument("--on-exhaustion", choices=("notify", "switch"), help="How to handle a verified limit")
+    custom.add_argument("--on-exhaustion", choices=("notify", "switch"), help="How to handle a verified AGY quota error")
     _resume_arguments(custom)
 
     features = sub.add_parser("features", help="List or configure optional features")
@@ -192,7 +192,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Set defaults for future relay launches under this manager root.\n"
                     "Open sessions and graceful switch rules keep their current settings.")
     relay_settings.add_argument("--failover", choices=("on", "off"),
-                                help="Switch accounts when quota runs out (default off)")
+                                help="Switch on a verified AGY quota error (default off)")
     _resume_arguments(relay_settings)
     relay_settings.add_argument("--reset", action="store_true", help="Restore defaults and turn off failover")
     relay_settings.add_argument("--json", action="store_true", help="Print saved defaults as JSON")
@@ -1511,6 +1511,8 @@ def _format_usage_value(window: dict) -> str:
     value = window.get("value")
     status = window.get("status") or "unknown"
     if isinstance(value, (int, float)):
+        if 0 < value < 1:
+            return "<1%"
         return f"{round(float(value))}%"
     if status == "unknown":
         return "-"
@@ -1825,7 +1827,7 @@ def _setup_dashboard(stdscr, paths, *, standalone=False):
             values = [
                 ("Quota remaining", f"{changes['threshold_percent']:g}%"),
                 ("At threshold", setup.TIMING[changes["at_threshold"]]),
-                ("At a verified limit", "Switch immediately" if changes["on_exhaustion"] == "switch" else "Notify me"),
+                ("Verified quota error", "Switch immediately" if changes["on_exhaustion"] == "switch" else "Notify me"),
             ]
             if changes["on_exhaustion"] == "switch":
                 values.append(("After failover", changes["resume"].title() + " resume"))
@@ -1932,7 +1934,7 @@ def _relay_settings_dashboard(stdscr, paths) -> str:
         _safe_addstr(stdscr, 0, 0, title, _color_attr(COLOR_SECTION, curses.A_BOLD))
         failover = "Failover        " + ("ON" if enabled else "OFF")
         if width >= 65:
-            failover += "    Switch accounts when quota runs out"
+            failover += "    Switch on a verified AGY quota error"
         if width >= 64:
             manual, auto = ("( )", "(*)") if automatic else ("(*)", "( )")
             action = f"{manual} Manual resume    {auto} Automatic resume"
