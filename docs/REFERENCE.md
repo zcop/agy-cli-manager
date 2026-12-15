@@ -241,6 +241,36 @@ Relay [threshold rules](RELAY.md#build-an-automatic-rule) apply when a prompt
 arrives or a turn finishes. [Launch defaults](#relay-launch-defaults) apply
 to future sessions.
 
+## Automatic relay startup
+
+```text
+agy-cli-manager [--root PATH] relay auto-start [enable|disable|status] [--preview] [--json]
+```
+
+On Linux, `enable` adds an `agy` function to `~/.bashrc` for future
+interactive Bash sessions. It binds to the selected manager root and
+installation. `disable` removes only the managed block. Use `--preview`
+to review either change without writing. Omitting the action selects `status`.
+
+```bash
+agy-cli-manager relay auto-start enable --preview --json
+agy-cli-manager relay auto-start status --json
+agy-cli-manager monitor status --json
+```
+
+Read `enabled` for the managed block in `startup_file`. `current_install`
+indicates whether this installation owns that block. Compare `manager_root`
+with the [monitor](#manage-background-checks) you intend to use.
+`relay_enabled` and `monitor` report the feature and scheduler separately.
+`ready` describes launch readiness. It cannot tell whether a particular
+terminal has loaded the function. For changes, `would_change` describes
+the proposed edit and `changed` reports an actual write.
+
+Each invocation of the Bash function requires the relay feature and a
+[running manager](#manage-background-checks) for the same root. Scripts
+can launch the relay directly with `agy-cli-manager relay run -- AGY_ARGS`.
+See [Bash setup and scope](RELAY.md#automatic-startup-in-bash).
+
 ## Relay launch defaults
 
 Run `agy-cli-manager relay settings --json` to read the saved defaults.
@@ -274,7 +304,7 @@ for examples of each choice.
 `--json` to restore both defaults. Combining `--reset` with an update is an error.
 
 These [relay settings](RELAY.md#save-relay-settings) apply to future
-`relay run` launches under the same manager root. Use `relay status --json`
+relay chats under the same manager root. Use `relay status --json`
 to inspect running frontends.
 
 ## Monitor the optional relay

@@ -7,6 +7,7 @@ accounts. The chat window is the **frontend**. A separate **backend worker**
 runs AGY in your project, uses the active saved account and saves the conversation.
 
 - [Start a chat](#start-a-chat) with one account.
+- [Use `agy` for every relay chat](#automatic-startup-in-bash) in interactive Bash on Linux.
 - [Share history](#share-history-between-accounts) to resume a conversation across accounts.
 - [Choose a failover preset](../GUIDE.md#set-up-failover) or [build an automatic rule](#build-an-automatic-rule).
 - [Request a graceful switch](#graceful-switching) or [enable failover on exhaustion](#failover-on-exhaustion).
@@ -63,8 +64,52 @@ Enter `/relay help` in the chat. Exit with `/quit`. The relay runs only for
 this launch. **Relay → Active sessions** shows open chats across folders.
 Select **Refresh** for the latest activity. Closing a separate dashboard or
 stopping the background monitor leaves relay chats open.
-Installation leaves the ordinary `agy` command, shell startup
-files, firewall and certificate store unchanged. It starts no service.
+Installation alone leaves `agy`, shell startup files, firewall and certificate
+store unchanged. It starts no service.
+
+### Automatic startup in Bash
+
+Choose **Relay → Automatic startup → Enable** in the dashboard. The shortcut
+is `6`. The dialog selects **Cancel** by default. Use Tab to select **Enable**
+and press Enter. For the terminal equivalent, preview the change and then enable it.
+
+```bash
+agy-cli-manager relay auto-start enable --preview
+agy-cli-manager relay auto-start enable
+```
+
+Enabling adds a managed `agy` function to `~/.bashrc`. It uses the installation
+or checkout that enabled it and the same manager root. No `sudo` is needed.
+Keep that installation in place. Disable automatic startup before moving it.
+Check the [saved configuration](REFERENCE.md#automatic-relay-startup) with
+`agy-cli-manager relay auto-start status`.
+
+1. Leave the dashboard open, press **Ctrl+D** on the main screen to detach, or run
+   `agy-cli-manager monitor start`. A [user service](../GUIDE.md#keep-monitoring-in-the-background)
+   can start the monitor at login.
+2. Open a **new interactive Bash terminal** that reads `~/.bashrc`.
+   Run `type -t agy`. Expect `function`. If you see `file`, this shell
+   still launches the executable directly.
+3. Go to a trusted project folder and type `agy`. Check `/relay help` in chat.
+
+Each launch starts a private relay in the current project with the
+[saved defaults](#save-relay-settings). Starting the manager alone opens
+no AGY chat or relay server. Use `/quit` to close a chat and type `agy`
+to open another.
+
+**If the manager stops**, open chats stay connected. The Bash function
+refuses new launches until the dashboard or monitor is running again.
+It also stops on errors if the relay is disabled or the installation
+is missing. It never falls back to standalone AGY.
+
+**Scope.** Already open terminals keep their previous command definitions.
+Other shells, scripts, `command agy` and an explicit path to the executable
+bypass the function. These can connect directly to Google.
+
+**Undo.** Choose **Relay → Automatic startup → Disable** or run
+`agy-cli-manager relay auto-start disable`. This removes only the managed
+block. Reopen Bash. Disabling the relay feature alone leaves the function
+in place.
 
 ### What can access your data
 

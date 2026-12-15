@@ -156,7 +156,7 @@ def build_parser() -> argparse.ArgumentParser:
     setup = sub.add_parser(
         "setup", help="Choose a failover preset or customize switching and resume",
         description="Open guided setup in a terminal. --preset saves the choice for this manager root. "
-                    "Add --preview to check the changes without saving. Setup never shares history or switches profiles.",
+                    "Add --preview to check the changes without saving. History sharing needs separate confirmation.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="\n".join(f"{name:<12} {description}" for name, description in PRESETS.items()))
     setup.add_argument("--preset", choices=tuple(PRESETS), help="Balanced is recommended for most users")
@@ -197,6 +197,14 @@ def build_parser() -> argparse.ArgumentParser:
     history.add_argument("--json", action="store_true")
     doctor = relay_commands.add_parser("doctor", help="Inspect prerequisites without starting the relay")
     doctor.add_argument("--json", action="store_true")
+    startup = relay_commands.add_parser(
+        "auto-start", help="Route agy through the running manager in interactive Bash",
+        description="Enable adds a managed agy function to ~/.bashrc for new interactive Bash terminals. "
+                    "Each chat uses the current folder and your active account. It can send context to Google. "
+                    "Keep the dashboard or monitor running. No service or shell changes are made by default.")
+    startup.add_argument("action", nargs="?", choices=("status", "enable", "disable"), default="status")
+    startup.add_argument("--preview", action="store_true", help="Show the proposed change without editing ~/.bashrc")
+    startup.add_argument("--json", action="store_true", help="Print routing and manager status as JSON")
     relay_settings = relay_commands.add_parser(
         "settings", help="Show or save failover defaults for new relay sessions",
         formatter_class=argparse.RawDescriptionHelpFormatter, epilog=RESUME_HELP,
@@ -2028,8 +2036,59 @@ def _setup_dashboard(stdscr, paths, *, standalone=False):
                 return message + (" Start a new relay to use all changes." if result["relay"] else "")
 
 
+def _startup_info(result):
+    if not result["enabled"]:
+        return "Off. Bash uses your ordinary agy command."
+    if not result["current_install"]:
+        return "Another installation handles agy. Disable it first to use this one."
+    if not result["relay_enabled"]:
+        return "Paused. Enable the relay to use agy in Bash."
+    if not result["ready"]:
+        return "Waiting for the dashboard or background monitor."
+    return "On. Run agy in a new Bash terminal to open a relay chat."
+
+
+def _startup_change(action):
+    if action == "enable":
+        return [
+            ("Add an agy function to ~/.bashrc for new interactive Bash terminals.", "label"),
+            ("Open the dashboard or start the monitor. Use Ctrl+D in the dashboard to leave it running.", "info"),
+            ("Run agy in a trusted folder. The relay uses your active account and can send project context to Google.", "info"),
+            ("If the manager stops, new chats are blocked. Restart the manager and try again.", "warn"),
+            ("The original AGY executable and scripts are unchanged.", "muted"),
+        ]
+    return [
+        ("Remove the manager's agy function from ~/.bashrc.", "label"),
+        ("New Bash terminals will run AGY directly, outside the relay.", "warn"),
+        ("Open chats and your saved failover settings stay unchanged.", "info"),
+    ]
+
+
+def _startup_dashboard(stdscr, paths):
+    from agy_cli_manager.relay import autostart
+
+    result = autostart.configure(paths)
+    action = "disable" if result["enabled"] else "enable"
+    rows = [(_startup_info(result), "info"), ("", "muted")]
+    if not result["enabled"] and not result["relay_enabled"]:
+        rows.append(("Choose Enable relay in the Relay menu first.", "warn"))
+        dashboard_dialog.show(stdscr, "Automatic startup", rows, _severity_attr)
+        return ""
+    if not dashboard_dialog.show(stdscr, "Automatic startup", rows + _startup_change(action),
+                                 _severity_attr, action=action.title(), cancel_first=True):
+        return "Automatic startup unchanged."
+    result = autostart.configure(paths, action)
+    dashboard_dialog.show(stdscr, "Automatic startup", [
+        (_startup_info(result), "good"),
+        ("Open a new Bash terminal for the change to take effect.", "info"),
+    ], _severity_attr)
+    return ""
+
+
 def _dashboard_relay_action(stdscr, paths, key) -> str:
     """Run relay actions in the current workspace, using the CLI's saved defaults."""
+    if key == ord("6"):
+        return _startup_dashboard(stdscr, paths)
     from agy_cli_manager import dashboard_relay
 
     if key == ord("5"):
@@ -2040,7 +2099,8 @@ def _dashboard_relay_action(stdscr, paths, key) -> str:
                 if enabled else
                 [("Allow relay chats for all accounts in this manager.", "info"),
                  ("Start a chat from the Relay menu whenever you need one.", "info")])
-        rows.append(("The ordinary agy command stays unchanged.", "muted"))
+        if enabled:
+            rows.append(("If automatic startup is on, Bash will block new chats. Turn it off to restore direct AGY.", "warn"))
         if not dashboard_dialog.show(stdscr, f"{action} relay?", rows, _severity_attr,
                                      action=action, cancel_first=enabled):
             return "Relay settings unchanged."
@@ -2815,8 +2875,8 @@ def _dashboard(stdscr, paths, session=None):
             except (OSError, ValueError) as exc:
                 message = f"Setup failed. {exc}"
             continue
-        if key in map(ord, "2345lL"):
-            if not features["relay"] and key not in (ord("4"), ord("5")):
+        if key in map(ord, "23456lL"):
+            if not features["relay"] and key not in (ord("4"), ord("5"), ord("6")):
                 message = "Relay is disabled. Open Relay and choose Enable relay."
                 continue
             try:
@@ -3158,6 +3218,22 @@ def main() -> int:
                           "Preview only. Use --apply to let all saved accounts access these conversations.")
             return 0
         if args.command == "relay":
+            if args.relay_command == "auto-start":
+                from agy_cli_manager.relay import autostart
+
+                result = autostart.configure(paths, args.action, preview=args.preview)
+                if args.json:
+                    print(json.dumps(result, indent=2))
+                else:
+                    print("Automatic startup |", _startup_info(result))
+                    print("Manager", result["monitor"], "|", result["manager_root"])
+                    if result["preview"] and result["would_change"]:
+                        for line, _ in _startup_change(args.action):
+                            print(line)
+                        print("Preview only. No changes saved.")
+                    elif result["changed"]:
+                        print("Updated ~/.bashrc. Open a new Bash terminal.")
+                return 0
             if args.relay_command == "doctor":
                 from agy_cli_manager.relay.doctor import inspect_relay
 

@@ -94,13 +94,13 @@ class DashboardMenuTests(unittest.TestCase):
                 menu = dashboard_menu.Menu(index, "a", row)
                 self.assertEqual(dashboard_menu.navigate(menu, 10, "a"), (None, ord(shortcut)))
                 keys.append(shortcut)
-        self.assertCountEqual(keys, "NIAREMCDVUFB1?WHGSTY2L345")
+        self.assertCountEqual(keys, "NIAREMCDVUFB1?WHGSTY2L3465")
         self.assertEqual(len(keys), len(set(keys)))
 
     def test_relay_menu_is_reachable_by_function_key_and_arrow_keys(self):
         relay, action = dashboard_menu.navigate(None, curses.KEY_F6, "b")
         self.assertIsNone(action)
-        self.assertEqual([shortcut for shortcut, _, _ in relay.items], ["2", "L", "3", "4", "5"])
+        self.assertEqual([shortcut for shortcut, _, _ in relay.items], ["2", "L", "3", "4", "6", "5"])
         settings, _ = dashboard_menu.navigate(None, curses.KEY_F5, "b")
         self.assertEqual(dashboard_menu.navigate(settings, curses.KEY_RIGHT, "b"), (relay, None))
         self.assertEqual(dashboard_menu.navigate(None, curses.KEY_BTAB, "b"), (relay, None))

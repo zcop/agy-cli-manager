@@ -11,6 +11,7 @@ profiles are **standbys** you can switch to.
 | --- | --- |
 | See how much quota I have left | [Check usage](#check-usage) or [open the dashboard](#dashboard) |
 | Keep checking quota after I close the terminal | [Detach the dashboard](#keep-monitoring-in-the-background) |
+| Type `agy` to open a relay chat | [Set up automatic startup](#automatic-startup-in-bash) |
 | Choose a different Google account | [Add a second account](#add-a-second-account) and [switch accounts](#switch-accounts) |
 | Switch automatically when quota runs low | [Set up failover](#set-up-failover) |
 | Keep my chat open through a switch on Linux | [Use the relay](#keep-your-chat-open-with-the-linux-relay) |
@@ -166,7 +167,7 @@ These keys also work with the menu closed.
 | `F3` Quota | `V` View saved limits · `U` Refresh usage · `F` Edit [quota policy](#quota-policy) · `B` Toggle policy |
 | `F4` Failover | `1` [Set up failover](#set-up-failover) · `?` Preview next switch · `W` Toggle Manual/Auto · `H` Shared chat history |
 | `F5` Settings | `G` [Manage features](#optional-features) · `S` Change sort order · `T` Change redraw interval · `Y` Acknowledge AGY restart |
-| `F6` Relay | `2` Start AGY with relay · `L` [Relay settings](docs/RELAY.md#save-relay-settings) · `3` Active sessions · `4` Check requirements · `5` Enable or disable relay |
+| `F6` Relay | `2` Start AGY with relay · `L` [Relay settings](docs/RELAY.md#save-relay-settings) · `3` Active sessions · `4` Check requirements · `5` Enable or disable relay · `6` [Automatic startup](#automatic-startup-in-bash) |
 
 </details>
 
@@ -174,6 +175,24 @@ The dashboard redraws local data every 5, 10, 15 or 30 seconds. The manager
 can also check usage with Google, normally every 30 minutes per account,
 even in Manual mode. To turn off **auto-refresh**, press `G`, highlight
 the feature, press Space to uncheck it and save with `S`.
+
+### Automatic startup in Bash
+
+On Linux, set this up once to open relay chats by typing `agy`.
+
+1. Open **F6 → Automatic startup**. Tab to **Enable** and press Enter.
+   This adds an `agy` function to `~/.bashrc`.
+2. Close the dialog. Press **Ctrl+D** to leave the manager running.
+3. Open a **new Bash terminal** in a trusted project. Check that
+   `type -t agy` prints `function`. Then run `agy`.
+
+After reboot, start the dashboard or [background monitor](#keep-monitoring-in-the-background)
+again. A user service can do this at login. If the manager stops, `agy`
+reports an error. Restart the manager and retry. Open chats stay connected.
+
+To undo, choose **F6 → Automatic startup → Disable** and reopen Bash.
+See [terminal setup and limits](docs/RELAY.md#automatic-startup-in-bash).
+Missing this menu? [Install from the current checkout](#from-a-checkout-or-wheel).
 
 ### Keep monitoring in the background
 
@@ -194,7 +213,7 @@ No relay or `sudo` needed. It stops on reboot and may stop at logout.
 <details>
 <summary>Start at login with systemd (Linux, optional)</summary>
 
-Quit the dashboard. Stop any running monitor.
+Quit the dashboard. Stop any running monitor. Run the commands below in Bash.
 Create this [user service](https://www.freedesktop.org/software/systemd/man/262/systemd.service.html) once.
 For a custom folder, add `--root PATH` before each `monitor` below.
 
@@ -203,7 +222,7 @@ mkdir -p ~/.config/systemd/user
 cat > ~/.config/systemd/user/agy-cli-manager.service <<EOF
 [Service]
 Type=forking
-Environment="AGY_BINARY=$(command -v agy)"
+Environment="AGY_BINARY=$(type -P agy)"
 ExecStart="$(command -v agy-cli-manager)" monitor start
 ExecStop="$(command -v agy-cli-manager)" monitor stop
 Restart=on-failure
@@ -244,7 +263,7 @@ isn't saved.
 
 ## Switch accounts
 
-**If you started AGY with `agy`**, close it with `/quit` before switching.
+**For standalone AGY**, close it with `/quit` before switching.
 A running session can keep using the previous account from memory.
 In your terminal, run
 
@@ -269,7 +288,7 @@ choose the path that matches how you want to work.
 
 | How you start AGY | What happens after a switch |
 | --- | --- |
-| [Ordinary `agy`](#automatic-switching-in-standalone-agy) | Restart AGY yourself. No relay or shared history required. |
+| [Standalone AGY](#automatic-switching-in-standalone-agy) | Restart AGY yourself. No relay or shared history required. |
 | [Linux relay](#keep-your-chat-open-with-the-linux-relay) | The chat stays open. Switching requires sharing conversations between profiles. |
 
 ### Automatic switching in standalone AGY
@@ -363,7 +382,8 @@ Presets also set the switching mode and threshold **outside the relay**.
 They enable the quota policy and keep your pool selection or model family
 and time window. Automatic presets enable scheduled usage checks.
 
-**4. Start a relay chat.** Open the dashboard in a trusted project folder.
+**4. Start a relay chat.** With [automatic startup](#automatic-startup-in-bash),
+run `agy` in a trusted project folder. For a single launch, open the dashboard there.
 Choose **Relay → Start AGY with relay**. Check the folder and active account.
 Choose **Start chat**. Use `/quit` to return to the dashboard.
 
@@ -455,7 +475,8 @@ see the four optional features. All start enabled. In the dashboard press
   when it's off. `agy-cli-manager refresh-due` checks at most one due account,
   preferring the active account and skipping disabled profiles.
 - **log-watch** lets the manager detect new quota errors in AGY logs.
-- **relay** allows you to start relay chats. Ordinary AGY works either way.
+- **relay** allows you to start relay chats. [Automatic startup](#automatic-startup-in-bash)
+  is a separate choice. Disable it to restore standalone `agy` in new Bash terminals.
   Running `agy-cli-manager features disable relay` cancels a queued graceful
   switch. Shared history links and standalone switching settings stay in place.
   Restore the feature with `agy-cli-manager features enable relay`.
