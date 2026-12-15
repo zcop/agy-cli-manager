@@ -2992,6 +2992,10 @@ def run_dashboard(paths) -> int:
             if paths.root != default_root():
                 command += " --root " + shlex.quote(str(paths.root.resolve()))
             print(f"Detached. Monitoring continues.\nReconnect with {command}\nStop with {command} monitor stop")
+            if sys.platform.startswith("linux") and get_features(paths)["relay"]:
+                print(f"Start a relay chat here with {command} relay run")
+                print("Just enabled Bash auto-start? Run 'source ~/.bashrc' here or open a new terminal.")
+                print("Check 'type -t agy' for 'function'. If it prints 'file', agy runs directly.")
             return 0
         if result is _STOP_MONITOR:
             _print_monitor(monitor.stop(paths))

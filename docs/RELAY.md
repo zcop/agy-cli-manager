@@ -87,10 +87,19 @@ Check the [saved configuration](REFERENCE.md#automatic-relay-startup) with
 1. Leave the dashboard open, press **Ctrl+D** on the main screen to detach, or run
    `agy-cli-manager monitor start`. A [user service](../GUIDE.md#keep-monitoring-in-the-background)
    can start the monitor at login.
-2. Open a **new interactive Bash terminal** that reads `~/.bashrc`.
+2. Open a new interactive Bash terminal or run `source ~/.bashrc` once
+   in each existing Bash terminal where you want to use the relay.
    Run `type -t agy`. Expect `function`. If you see `file`, this shell
    still launches the executable directly.
-3. Go to a trusted project folder and type `agy`. Check `/relay help` in chat.
+3. Go to a trusted project folder and type `agy`. To verify routing without
+   sending a prompt, run `agy-cli-manager relay status` in another terminal
+   in the same folder. Opening the chat should increase `frontends` by one.
+   A backend worker can stay idle until the first prompt.
+
+If you see your Google sign-in and your actual project path in AGY's
+startup banner, exit with `/quit`. Standalone AGY can treat `/relay help`
+as a model prompt and run tools. Launch with `agy-cli-manager relay run`
+to use the relay from a terminal opened before setup.
 
 Each launch starts a private relay in the current project with the
 [saved defaults](#save-relay-settings). Starting the manager alone opens

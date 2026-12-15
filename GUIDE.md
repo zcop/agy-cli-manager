@@ -183,8 +183,12 @@ On Linux, set this up once to open relay chats by typing `agy`.
 1. Open **F6 → Automatic startup**. Tab to **Enable** and press Enter.
    This adds an `agy` function to `~/.bashrc`.
 2. Close the dialog. Press **Ctrl+D** to leave the manager running.
-3. Open a **new Bash terminal** in a trusted project. Check that
-   `type -t agy` prints `function`. Then run `agy`.
+3. Open a new Bash terminal or run `source ~/.bashrc` in your current one.
+   Check that `type -t agy` prints `function`. Run `agy` in a trusted project.
+
+**If it prints `file`**, use `agy-cli-manager relay run` in that terminal.
+Detaching leaves the current shell unchanged. Standalone AGY can send
+`/relay help` to the model as a prompt.
 
 After reboot, start the dashboard or [background monitor](#keep-monitoring-in-the-background)
 again. A user service can do this at login. If the manager stops, `agy`
@@ -393,7 +397,9 @@ You can also launch directly from the project folder with
 agy-cli-manager relay run
 ```
 
-Enter `/relay help` to confirm the relay is running. Use `/relay usage`
+To check before sending a prompt, open another terminal in the same folder.
+Run `agy-cli-manager relay status`. With one relay chat, expect `frontends 1`.
+Inside a relay chat, use `/relay help` for commands and `/relay usage`
 to check quota or `/relay switch` to request a switch.
 See [tool approvals](docs/RELAY.md#tool-approvals) if you need to review
 tool requests inside AGY.

@@ -60,6 +60,8 @@ class MonitorTests(unittest.TestCase):
             output, _ = self.dashboard(ord("t"), detach_during_check, -1)
         check.assert_called_once()
         self.assertIn(f"--root {self.paths.root} monitor stop", output)
+        self.assertNotIn("relay run", output)
+        self.assertNotIn("type -t agy", output)
         self.assertEqual(monitor.status(self.paths)["status"], "running")
         with (patch.object(cli, "_pick_auto_refresh_target") as select, patch.object(cli, "poll_quota_logs") as poll):
             output, text = self.dashboard(ord("Q"))
@@ -68,6 +70,17 @@ class MonitorTests(unittest.TestCase):
         self.assertIn("Redraw: 10s", text)
         self.assertIn("Monitor stopped.", output)
         self.assertEqual(monitor.status(self.paths)["status"], "stopped")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux Bash relay")
+    def test_detach_explains_how_to_check_the_calling_shell_before_launch(self):
+        self.addCleanup(monitor.stop, self.paths)
+        manager.update_features(self.paths, {"relay": True, "log-watch": False})
+        output, _ = self.dashboard(4)
+        self.assertIn(f"--root {self.paths.root} relay run", output)
+        self.assertIn("source ~/.bashrc", output)
+        self.assertIn("type -t agy", output)
+        self.assertIn("'file', agy runs directly", output)
+        self.assertNotIn("/relay help", output)
 
     def test_disabling_dashboard_leaves_background_monitor_alone(self):
         self.addCleanup(monitor.stop, self.paths)
