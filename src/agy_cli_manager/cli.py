@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import curses
 import json
+import os
 import textwrap
 import sys
 import threading
@@ -996,34 +997,39 @@ def _draw_dashboard_header(stdscr, snapshot, sort_label, interval, watch_label):
 
 
 def _draw_action_bar(stdscr, y, menu):
-    """Keep the group selectors on a single row, even over a narrow SSH connection."""
+    """Return the active tab's column for the dropdown, or zero on small screens."""
     width = stdscr.getmaxyx()[1] - 1
+    anchor = 0
     bar = _color_attr(COLOR_MENU) or curses.A_REVERSE
     hotkey = (_color_attr(COLOR_MENU_KEY) or bar) | curses.A_BOLD
     _safe_addstr(stdscr, y, 0, " " * width, bar)
     for x, key, title, group in dashboard_menu.bar(width, menu):
         if menu and group == menu.group:
+            anchor = x
             _safe_addstr(stdscr, y, x, key + title, curses.A_UNDERLINE | curses.A_BOLD)
         else:
             _draw_segments(stdscr, y, [(key, hotkey), (title, bar)], x=x)
+    return anchor
 
 
-def _draw_menu_panel(stdscr, y, menu, snapshot):
+def _draw_dropdown(stdscr, y, anchor, menu, snapshot, overview_top):
+    """Paint an opaque menu last, leaving the dashboard's geometry unchanged."""
     height, width = stdscr.getmaxyx()
     # Keep the highlighted row and the help line visible on short terminals.
     capacity = min(len(menu.items), height - y - 3)
     if capacity < 1 or width < 24:
         return False
     first = min(max(0, menu.row - capacity + 1), len(menu.items) - capacity)
-    inner = width - 3
-    split = width >= 72 and capacity >= 4
-    action_width = 34 if split else inner
+    inner = width - 3 if width < 45 else 34
+    x = min(anchor, width - inner - 3)
     title = dashboard_menu.GROUPS[menu.group][0]
     if menu.account and menu.group in (0, 1):
         title += " / " + menu.account
-    border = _severity_attr("info")
+    normal = _color_attr(COLOR_MENU)
+    hotkey = _color_attr(COLOR_MENU_KEY) | curses.A_BOLD
+    border = normal | curses.A_BOLD
     heading = _clip_text(" " + title + " ", inner)
-    _safe_addstr(stdscr, y, 0, "+" + heading.ljust(inner, "-") + "+", border)
+    _safe_addstr(stdscr, y, x, "+" + heading.ljust(inner, "-") + "+", border)
     account = snapshot["accounts"].get(menu.account)
     toggle = {
         "B": "Turn quota policy " + ("off" if snapshot["quota_policy"]["enabled"] else "on"),
@@ -1036,29 +1042,33 @@ def _draw_menu_panel(stdscr, y, menu, snapshot):
         unavailable.update(dict.fromkeys("AREMCDVUW", "Sign in or import an account first."))
     if not snapshot["features"]["relay"]:
         unavailable["L"] = "Relay is disabled. Open Settings, then Manage features to enable it."
-    shortcut, _, description = menu.items[menu.row]
-    notes = []
-    if split:
-        notes = textwrap.wrap(unavailable.get(shortcut, description), min(65, inner - action_width - 5))
     for i in range(first, first + capacity):
         key, label, _ = menu.items[i]
         selected = menu.row == i
         marker = "> " if selected else "  "
-        text = marker + _fit_cell(toggle.get(key, label), action_width - 5)
-        attr = _severity_attr("bad" if key == "D" else "muted")
+        text = marker + _fit_cell(toggle.get(key, label), inner - 5)
+        attr = hotkey if key == "D" else normal
         if key in unavailable:
             attr |= curses.A_DIM
         if selected:
             attr = curses.A_REVERSE | curses.A_BOLD
-        key_attr = attr if selected or key in unavailable else _severity_attr("info", bold=True)
+        key_attr = attr if selected or key in unavailable else hotkey
         segments = [("|", border), (text, attr), (f" {key} ", key_attr), ("|", border)]
-        if split:
-            note = notes[i - first] if i - first < len(notes) else ""
-            style = "warn" if shortcut in unavailable else "muted"
-            segments.extend([(("  " + note).ljust(inner - action_width - 1), _severity_attr(style)), ("|", border)])
-        _draw_segments(stdscr, y + 1 + i - first, segments)
+        _draw_segments(stdscr, y + 1 + i - first, segments, x=x)
+    bottom = y + capacity + 1
+    # Keep the help area a constant height while moving through the choices.
+    if inner >= 34 and bottom + 3 < overview_top:
+        shortcut, _, description = menu.items[menu.row]
+        notes = textwrap.wrap(unavailable.get(shortcut, description), inner - 2)
+        if bottom + 4 < overview_top:
+            _safe_addstr(stdscr, bottom, x, "|" + "-" * inner + "|", normal)
+            bottom += 1
+        for line in range(3):
+            note = notes[line] if line < len(notes) else ""
+            _safe_addstr(stdscr, bottom + line, x, "| " + note.ljust(inner - 2) + " |", normal)
+        bottom += 3
     progress = f" {menu.row + 1}/{len(menu.items)} " if capacity < len(menu.items) else ""
-    _safe_addstr(stdscr, y + capacity + 1, 0, "+" + progress.rjust(inner, "-") + "+", border)
+    _safe_addstr(stdscr, bottom, x, "+" + progress.rjust(inner, "-") + "+", border)
     return True
 
 
@@ -2242,6 +2252,9 @@ def _dashboard(stdscr, paths) -> int:
     curses.curs_set(0)
     stdscr.nodelay(True)
     stdscr.keypad(True)
+    # Avoid the default one-second wait to distinguish Esc from a function key.
+    if "ESCDELAY" not in os.environ and hasattr(curses, "set_escdelay"):
+        curses.set_escdelay(150)
 
     refresh_options = [5, 10, 15, 30]
     refresh_idx = 0
@@ -2309,17 +2322,13 @@ def _dashboard(stdscr, paths) -> int:
         height, width = stdscr.getmaxyx()
 
         action_y = _draw_dashboard_header(stdscr, snapshot, SORT_MODES[sort_idx][1], interval, watch_label)
-        _draw_action_bar(stdscr, action_y, menu)
-        if menu:
-            # Reflow the table below the menu so the selected row remains in view.
-            header_y = action_y + len(menu.items) + 3
-        else:
-            divider_y = action_y + 1
-            if height >= 17:
-                _draw_quick_actions(stdscr, divider_y, bool(accounts))
-                divider_y += 1
-            _draw_hline(stdscr, divider_y)
-            header_y = divider_y + 1
+        menu_x = _draw_action_bar(stdscr, action_y, menu)
+        divider_y = action_y + 1
+        if height >= 17:
+            _draw_quick_actions(stdscr, divider_y, bool(accounts))
+            divider_y += 1
+        _draw_hline(stdscr, divider_y)
+        header_y = divider_y + 1
         pools = _table_pools(snapshot)
         policy = snapshot["quota_policy"]
         account_layout = _account_table_layout(width, pools)
@@ -2375,8 +2384,7 @@ def _dashboard(stdscr, paths) -> int:
         overview_rows.append(("Quota B/F", _quota_policy_summary(snapshot["quota_policy"]), _severity_attr("info")))
         overview_layout = _overview_layout(height, width, header_y, len(overview_rows), overview_page,
                                            account_count=len(accounts))
-        if not menu:
-            overview_page = overview_layout['page']
+        overview_page = overview_layout['page']
         overview_top = overview_layout['top']
         max_list_rows = overview_layout['list_rows']
         scroll_offset = 0
@@ -2431,11 +2439,11 @@ def _dashboard(stdscr, paths) -> int:
 
         _draw_hline(stdscr, height - 2, "=")
         _safe_addstr(stdscr, height - 2, 0, f"{problem_summary} ", _problem_summary_attr(problem_counts))
-        menu_visible = menu and _draw_menu_panel(stdscr, action_y + 1, menu, snapshot)
+        menu_visible = menu and _draw_dropdown(stdscr, action_y + 1, menu_x, menu, snapshot, overview_top)
         if menu:
-            hint = "Left/Right menu   Up/Down choose   Enter run   Esc close"
+            hint = "Esc close   Tab or Left/Right menu   Up/Down choose   Enter run"
             if width <= len(hint):
-                hint = "Tab next   Enter run   Esc close"
+                hint = "Esc close   Tab next   Enter run"
             if not menu_visible:
                 hint = "Esc close | Resize for menu"
             _safe_addstr(stdscr, height - 1, 0, hint, _severity_attr("info", bold=True))

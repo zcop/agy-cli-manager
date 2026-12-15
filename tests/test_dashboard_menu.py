@@ -24,10 +24,23 @@ class DashboardMenuTests(unittest.TestCase):
         ))
         self.activate = Mock(return_value="a")
 
-    def dashboard(self, *keys, size=(24, 80)):
+    def dashboard(self, *keys, size=(24, 80), frames=None):
         screen = Mock()
         screen.getmaxyx.return_value = size
         screen.getch.side_effect = [*keys, ord("q")]
+        if frames is not None:
+            height, width = size
+            rows = []
+
+            def erase():
+                rows[:] = [" " * width] * height
+
+            def paint(y, x, text, attr):
+                rows[y] = rows[y][:x] + text + rows[y][x + len(text):]
+
+            screen.erase.side_effect = erase
+            screen.addstr.side_effect = paint
+            screen.refresh.side_effect = lambda: frames.append(tuple(rows))
         with (patch.object(cli, "_init_dashboard_colors"), patch.object(curses, "curs_set"),
               patch.object(cli, "_color_attr", return_value=0),
               patch.object(cli, "switch_account", self.activate),
@@ -49,12 +62,16 @@ class DashboardMenuTests(unittest.TestCase):
         self.activate.assert_not_called()
 
     def test_bar_keeps_complete_labels_on_one_line(self):
+        menus = [dashboard_menu.Menu(group, "a") for group in range(4)]
         for width in range(20, 180):
-            for group in range(4):
-                menu = dashboard_menu.Menu(group, "a")
+            closed = list(dashboard_menu.bar(width, None))
+            for menu in [None, *menus]:
                 items = list(dashboard_menu.bar(width, menu))
-                self.assertEqual(items[0][1], "[Tab] ")
-                self.assertEqual(items[-1][1], "[Q] ")
+                opener = ("[Esc] ", "Close") if menu else ("[Tab] ", "Menu")
+                self.assertEqual(items[0][1:3], opener)
+                self.assertEqual(items[-1][1:3], ("[Q] ", "Quit"))
+                if len(closed) == 6:
+                    self.assertEqual(items[1:], closed[1:])
                 end = 0
                 for x, key, label, _ in items:
                     self.assertGreaterEqual(x, end)
@@ -73,6 +90,51 @@ class DashboardMenuTests(unittest.TestCase):
                 self.assertEqual(dashboard_menu.navigate(menu, 10, "a"), (None, ord(shortcut)))
                 keys.append(shortcut)
         self.assertCountEqual(keys, "NIAREMCDVUFB1?WLGPSTY")
+
+    def test_dropdown_overlays_the_existing_rows_and_escape_restores_the_page(self):
+        frames = []
+        self.dashboard(curses.KEY_DOWN, curses.KEY_RIGHT, curses.KEY_F2,
+                       curses.KEY_RIGHT, curses.KEY_RIGHT, curses.KEY_RIGHT, 27, frames=frames)
+        _, _, before, *menus, restored = frames
+        self.assertEqual(restored, before)
+        self.assertEqual(len(menus), 4)
+        self.activate.assert_not_called()
+        table = next(i for i, row in enumerate(before) if row.startswith("Accounts"))
+        selected = next(i for i, row in enumerate(before) if row.split()[:2] == [">", "b"])
+        overview = next(i for i, row in enumerate(before) if row.startswith("Overview"))
+        for frame in menus:
+            self.assertTrue(frame[table].startswith("Accounts"))
+            self.assertEqual(frame[selected].split()[:2], [">", "b"])
+            self.assertEqual(frame[overview].rstrip(), before[overview].split(" | Left/Right")[0])
+            self.assertEqual(frame[overview + 1], before[overview + 1])
+
+    def test_dropdown_tracks_its_tab_and_moves_left_to_fit_the_right_edge(self):
+        for width in (80, 120):
+            frames = []
+            self.dashboard(curses.KEY_F2, curses.KEY_F5, 27, size=(24, width), frames=frames)
+            for frame, tab, label in [(frames[1], "[F2]", "Accounts"), (frames[2], "[F5]", "Settings")]:
+                with self.subTest(width=width, label=label):
+                    y = next(i for i, row in enumerate(frame) if tab in row)
+                    anchor = frame[y].index(tab)
+                    heading = frame[y + 1]
+                    left = heading.index("+ " + label)
+                    right = heading.index("+", left + 1)
+                    self.assertGreater(left, 0)
+                    popup_width = right - left + 1
+                    self.assertLess(popup_width, width * 2 // 3)
+                    self.assertEqual(left, min(anchor, width - 1 - popup_width))
+
+    def test_active_function_key_closes_the_dropdown_without_dispatching(self):
+        for key in (curses.KEY_F2, curses.KEY_F3, curses.KEY_F4, curses.KEY_F5):
+            with self.subTest(key=key):
+                frames = []
+                self.dashboard(key, curses.KEY_DOWN, key, size=(14, 42), frames=frames)
+                closed, opened, moved, restored = frames
+                self.assertIn("[Tab] Menu", "\n".join(closed))
+                for frame in (opened, moved):
+                    self.assertIn("[Esc] Close", "\n".join(frame))
+                self.assertEqual(restored, closed)
+        self.activate.assert_not_called()
 
     def test_selected_action_and_help_fit_when_scrolling_or_resizing(self):
         wide = self.dashboard(curses.KEY_F3, curses.KEY_DOWN)

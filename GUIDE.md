@@ -107,10 +107,13 @@ Run `agy-cli-manager` or `agy-cli-manager dashboard`. Use ↑/↓ or `k`/`j` to
 highlight an account and ←/→ to page through its details. Press **Enter**
 to activate the highlighted account. Press `Q` to quit the dashboard.
 
-**Press Tab to open Accounts.** Use Tab or → for the next menu and
-Shift+Tab or ← for the previous one. Use ↑/↓ or `k`/`j` to highlight an
-action, Enter to run it, or Esc to close the menu. Tab works even when a
-narrow terminal hides the function keys.
+**Tab opens the menu. Esc closes it.** You can also press a menu's function
+key once to open it and again to close it. The menu drops over the dashboard
+and leaves your selected account and details page in place.
+
+Use Tab or → for the next menu and Shift+Tab or ← for the previous one.
+Use ↑/↓ or `k`/`j` to highlight an action and Enter to run it. Tab works
+even when a narrow terminal hides the function keys.
 
 The shortcuts below also work with the menu closed.
 

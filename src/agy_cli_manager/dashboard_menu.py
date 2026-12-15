@@ -53,14 +53,17 @@ def navigate(menu: Menu | None, key: int, selected: str | None) -> tuple[Menu | 
     """Consume navigation and return an ordinary dashboard key for an action."""
     target = menu.account if menu else selected
     if key in FUNCTION_KEYS:
-        return Menu(FUNCTION_KEYS.index(key), target), None
+        group = FUNCTION_KEYS.index(key)
+        if menu and menu.group == group:
+            return None, None
+        return Menu(group, target), None
     if key in (9, curses.KEY_BTAB) or (menu and key in (curses.KEY_LEFT, curses.KEY_RIGHT)):
         step = -1 if key in (curses.KEY_BTAB, curses.KEY_LEFT) else 1
         start = menu.group if menu else (-1 if step == 1 else 0)
         return Menu((start + step) % len(GROUPS), target), None
     if menu is None:
         return None, key
-    if key == 27:
+    if key in (27, curses.KEY_EXIT):
         return None, None
     if key in (curses.KEY_DOWN, ord("j"), ord("J"), curses.KEY_UP, ord("k"), ord("K")):
         step = 1 if key in (curses.KEY_DOWN, ord("j"), ord("J")) else -1
@@ -75,15 +78,16 @@ def navigate(menu: Menu | None, key: int, selected: str | None) -> tuple[Menu | 
 def bar(width: int, menu: Menu | None):
     """Keep each key and label together, dropping function keys first on narrow screens."""
     tabs = [(f"F{i + 2}", name, i) for i, (name, _) in enumerate(GROUPS)]
-    opener = ("Tab", "Menu", None)
+    opener = ("Esc", "Close", None) if menu else ("Tab", "Menu", None)
+    tab_start = len("[Esc] Close ")  # Keep the tabs stationary as the first label changes.
     quit_item = ("Q", "Quit", None)
     compact = [(None, label, i) for _, label, i in tabs]
     current = [tabs[menu.group]] if menu else [("1", "Setup", None)]
     for groups in (tabs, compact, current, []):
         items = [opener, *groups, quit_item]
         labels = [(f"[{key}] " if key else "", name, i) for key, name, i in items]
-        used = sum(len(key) + len(name) for key, name, _ in labels)
-        if used + 2 * (len(items) - 1) <= width:
+        used = tab_start + sum(len(key) + len(name) for key, name, _ in labels[1:])
+        if used + 2 * len(groups) <= width:
             break
     x = 0
     for key, name, i in labels:
@@ -91,4 +95,4 @@ def bar(width: int, menu: Menu | None):
             x = max(x, width - len(key) - len(name))
         if x + len(key) + len(name) <= width:
             yield x, key, name, i
-        x += len(key) + len(name) + 2
+        x = tab_start if x == 0 else x + len(key) + len(name) + 2
