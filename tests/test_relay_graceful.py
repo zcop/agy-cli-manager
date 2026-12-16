@@ -19,6 +19,7 @@ from uuid import uuid4
 
 from agy_cli_manager import manager
 from agy_cli_manager.relay import commands, coordination, decisions, graceful, quota, rules, runtime, server, shared
+from agy_cli_manager.relay.display import ChatStream
 from agy_cli_manager.relay.sessions import Turn, TurnBlocked
 
 
@@ -84,11 +85,11 @@ class GracefulTests(unittest.TestCase):
             self.assertTrue(self.release.wait(5))
         return str(uuid4()), "ok"
 
-    def send(self, prompt, peer=None, failover=False):
+    def send(self, prompt, peer=None, failover=False, *, progress=None):
         with closing(sqlite3.connect(":memory:")) as db:
             turn = Turn(db, str(uuid4()), str(uuid4()))
             _, reply = server.backend("fake", prompt, None, root=self.paths.root, turn=turn, peer=peer,
-                                      failover=failover)
+                                      failover=failover, progress=progress)
             self.assertEqual(db.execute("SELECT count(completed) FROM turns").fetchone(), (1,))
             return reply
 
@@ -360,6 +361,37 @@ class GracefulTests(unittest.TestCase):
         self.assertEqual(self.calls, [("b", "first")])
         self.assertEqual(self.state()["switch_history"][0]["reason"], "threshold")
         self.assertNotIn("relay_graceful_standby_at", self.state())
+        self.refresh.assert_not_called()
+
+    def test_held_prompt_shows_one_notice_before_generation_across_rechecks(self):
+        import fcntl
+
+        running = self.busy()
+        self.configure("hold")
+        frames = []
+        notice = "· Message queued locally. Waiting for other chats to finish before switching accounts.\n"
+        checks = 0
+
+        def display(text):
+            with (self.paths.root / "relay/admission.lock").open("a+") as gate:
+                fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                frames.append(text)
+
+        def wait(*args):
+            nonlocal checks
+            checks += 1
+            self.assertLessEqual(checks, 2)
+            self.assertEqual(frames, [notice])
+            self.assertEqual(self.calls, [("a", "busy")])
+            if checks == 2:
+                self.release.set()
+                self.assertEqual(running.result(timeout=3), "ok")
+
+        with patch.object(graceful, "_wait_for_change", wait):
+            self.assertEqual(self.send("held", progress=ChatStream(display)), "ok")
+        self.assertEqual(checks, 2)
+        self.assertEqual(frames, [notice])
+        self.assertEqual(self.calls, [("a", "busy"), ("b", "held")])
         self.refresh.assert_not_called()
 
     def test_fresh_zero_holds_new_prompt_until_busy_chat_finishes(self):

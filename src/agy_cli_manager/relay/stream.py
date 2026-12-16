@@ -12,6 +12,7 @@ from .quota import WorkerFailure, classify
 
 
 QUIET_SECONDS = 300
+DISPLAY_QUIET_SECONDS = 60
 
 # Compact labels omit raw names and arguments, which can contain private
 # data. A tool request alone does not mean it was approved.
@@ -44,39 +45,58 @@ TOOL_LABELS = {
 class ToolActivity:
     """Report each backend action once, even when it has several updates."""
 
-    def __init__(self, notify, chat=None):
+    def __init__(self, notify, chat=None, progress=None):
         self.notify = chat.activity if chat else notify
         self.chat = chat
+        self.progress = progress
         self.seen = {}
 
-    def report(self, key, name, parameters=None, *, failed=False):
-        if not self.notify:
+    def report(self, key, name, parameters=None, *, state, output=None):
+        if not self.notify or name in ("ask_question", "request_permission", "ask_permission",
+                                       "ask_custom_permission"):
             return
-        # A failure can arrive without parameters. Retain only the display
-        # label, never the arguments. None marks an already reported failure.
+        # Keep only the public label and its position. Never save arguments
+        # or results here. AGY can omit parameters on completion.
+        previous = None
         if key in self.seen:
-            label = self.seen[key]
-            if not failed or label is None:
+            if not self.seen[key] or state in ("ACTIVE", "in_progress"):
                 return
+            label, previous, file_read = self.seen[key]
         else:
-            if not isinstance(name, str) or name in ("ask_question", "request_permission", "ask_permission",
-                                                      "ask_custom_permission"):
+            if not isinstance(name, str):
                 return
             label = TOOL_LABELS.get(name, "Backend tool")
+            file_read = name in ("read_file", "view_file")
             if self.chat:
                 label = self.chat.tool_label(name, parameters, label)
-        self.seen[key] = None if failed else label
-        self.notify(label + (" failed" if failed else ""))
+        result = {"DONE": "done", "completed": "done", "ERROR": "failed",
+                  "failed": "failed", "cancelled": "cancelled"}.get(state)
+        if self.progress:
+            if file_read and result == "done" and self.chat:
+                result = self.chat.read_summary(output)
+            position = self.progress.action(label, result, previous=previous)
+        else:
+            # Preserve the original activity callback for library callers.
+            if result != "done" or key not in self.seen:
+                self.notify(label + (f" {result}" if result in ("failed", "cancelled") else ""))
+            position = None
+        self.seen[key] = None if result else (label, position, file_read)
 
 
 class TurnTimer:
-    """One optional work limit per prompt, independent of silence and user input."""
+    """One work limit per prompt. Track visible progress separately from worker traffic."""
 
-    def __init__(self, timeout=None, *, on_quiet=None):
+    def __init__(self, timeout=None, *, on_quiet=None, progress=None):
         self.timeout = timeout
-        self.last_event = monotonic()
-        self.deadline = self.last_event + timeout if timeout else None
+        self.started = monotonic()
+        self.deadline = self.started + timeout if timeout else None
+        # Library callbacks measure worker silence. The interactive display
+        # can stay quiet even while background metadata keeps arriving.
         self.on_quiet = on_quiet
+        self.last_event = self.started
+        self.progress = progress
+        self.reminded = False
+        self.reset_wait(self.started)
 
     @classmethod
     def for_worker(cls, timeout):
@@ -93,15 +113,32 @@ class TurnTimer:
         try:
             yield
         finally:
-            self.last_event = monotonic()
+            now = monotonic()
+            self.last_event = now
+            self.started += now - start
             if self.deadline is not None:
-                self.deadline += self.last_event - start
+                self.deadline += now - start
+            if self.progress:
+                self.progress.after_decision()
+            self.reset_wait(now)
+
+    def reset_wait(self, now):
+        self.visible = self.progress.output_count if self.progress else 0
+        self.quiet_since = now
 
     def check_quiet(self):
-        # Emit at most one informational notice, never a synthetic worker event.
         if self.on_quiet and monotonic() - self.last_event >= QUIET_SECONDS:
             self.on_quiet()
             self.on_quiet = None
+        if self.progress is None or self.reminded:
+            return
+        now = monotonic()
+        if self.progress.output_count != self.visible:
+            self.reset_wait(now)
+            return
+        quiet = int(now - self.quiet_since)
+        if quiet >= DISPLAY_QUIET_SECONDS:
+            self.reminded = self.progress.waiting(int(now - self.started))
 
 
 def write_input(proc, data):
@@ -115,6 +152,7 @@ def write_input(proc, data):
 def events(proc, timeout, peer=None, *, input_data=None, rpc_id=None, stop=None):
     timer = TurnTimer.for_worker(timeout)
     buf = bytearray()
+    finished = False
     with selectors.DefaultSelector() as selector:
         selector.register(proc.stdout, selectors.EVENT_READ)
         if input_data is not None:
@@ -149,7 +187,6 @@ def events(proc, timeout, peer=None, *, input_data=None, rpc_id=None, stop=None)
                 raise SwitchInterrupted
             if not ready:
                 timer.check()
-                timer.check_quiet()
             for key, _ in ready:
                 if key.fileobj is proc.stdin:
                     count = write_input(proc, remaining_input)
@@ -183,19 +220,24 @@ def events(proc, timeout, peer=None, *, input_data=None, rpc_id=None, stop=None)
                         timer.last_event = monotonic()
                         terminal = (event.get("event") == "result" if rpc_id is None
                                     else "method" not in event and event.get("id") == rpc_id)
+                        finished |= terminal
                         if input_data is not None and terminal:
                             if remaining_input or buf.strip():
                                 raise ValueError("Unexpected AGY turn boundary")
                             yield event
                             return
                         yield event
+            # Background metadata may arrive continuously without producing
+            # any visible output. Check only after consuming ready events.
+            if not finished:
+                timer.check_quiet()
 
 
-def response(events, previous, turn=None, emit=None, *, on_activity=None, on_update=None, chat=None):
+def response(events, previous, turn=None, emit=None, *, on_activity=None, on_update=None, chat=None, progress=None):
     sid = previous
     result = None
     failure = "unknown"
-    activity = ToolActivity(on_activity, chat)
+    activity = ToolActivity(on_activity, chat, progress)
     active_text = []
     checkpoint = getattr(turn, "checkpoint", None)
     for event in events:
@@ -227,8 +269,12 @@ def response(events, previous, turn=None, emit=None, *, on_activity=None, on_upd
             kind, state = step.get("step_type"), step.get("state")
             current = sid and step.get("conversation_id") == sid and result is None
             answer = kind == "agent_response" and state in ("ACTIVE", "DONE")
-            if current and chat and kind == "thinking":
-                chat.thinking(step.get("text_delta"))
+            if current and kind == "thinking":
+                chunk = step.get("text_delta")
+                if progress and not on_update and (not chat or chat.thought_delta) and (state == "ACTIVE" or chunk):
+                    progress.thinking_started()
+                if chat:
+                    chat.thinking(chunk)
             if current and on_update and not answer:
                 if kind == "thinking" and isinstance(step.get("text_delta"), str):
                     on_update("thinking", step["text_delta"])
@@ -244,7 +290,11 @@ def response(events, previous, turn=None, emit=None, *, on_activity=None, on_upd
                             turn.tool_error = True
                     info = step.get("tool_info")
                     params = info.get("parameters") if isinstance(info, dict) else None
-                    activity.report(key, step.get("tool_name"), params, failed=state == "ERROR")
+                    name = step.get("tool_name")
+                    if not name and isinstance(info, dict):
+                        name = info.get("name")
+                    output = info.get("output") if isinstance(info, dict) else None
+                    activity.report(key, name, params, state=state, output=output)
                 continue
             if not answer:
                 continue

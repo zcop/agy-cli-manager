@@ -68,7 +68,7 @@ class ApprovalTests(unittest.TestCase):
                 pending = pool.submit(decisions.permission, back, self.paths.root, operation,
                                       monotonic() + 5, worker._progress)
                 picker = decisions._line(front, monotonic() + 2)
-                decisions._send(front, {"picker": picker["id"], "answer": "A1: Allow once"})
+                decisions._send(front, {"picker": picker["id"], "answer": "A1: Review in manager"})
                 notice = decisions._line(front, monotonic() + 2)["delta"]
                 _, preview = self.show(27)
                 self.assertNotIn("a   b.txt", preview)

@@ -220,7 +220,8 @@ class PersistentWorker:
         payload = {"event": "user", "message": {"role": "user", "content": prompt}}
         data = json.dumps(payload, ensure_ascii=False).encode() + b"\n"
         records = events(self.proc, timeout, peer, input_data=data, stop=getattr(turn, "stop", None))
-        return response(records, previous, turn, emit, on_activity=on_activity, on_update=on_update, chat=chat)
+        return response(records, previous, turn, emit, on_activity=on_activity, on_update=on_update, chat=chat,
+                        progress=getattr(timeout, "progress", None))
 
     def run(self, command, prompt, previous, env, *, timeout=None, turn=None, emit=None, peer=None,
             on_activity=None, on_update=None, chat=None):

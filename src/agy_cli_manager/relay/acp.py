@@ -26,7 +26,7 @@ class ACPWorker(PersistentWorker):
 
     def _exchange(self, prompt, previous, timeout, turn, emit, peer, on_activity, on_update, chat):
         timer = TurnTimer.for_worker(timeout)
-        activity = ToolActivity(on_activity, chat)
+        activity = ToolActivity(on_activity, chat, timer.progress)
         stop = getattr(turn, "stop", None)
         sid = previous
         text = []
@@ -145,12 +145,17 @@ class ACPWorker(PersistentWorker):
                         status = update.get("status")
                         finished = status in ("completed", "failed", "cancelled")
                         self._progress("generating" if finished else "tool")
-                        if isinstance(key, str) and key in calls and status in ("in_progress", "completed", "failed"):
-                            activity.report(key, *calls[key], failed=status == "failed")
-                    elif chat and kind == "agent_thought_chunk":
+                        if isinstance(key, str) and key in calls and status in (
+                                "in_progress", "completed", "failed", "cancelled"):
+                            activity.report(key, *calls[key], state=status, output=update.get("rawOutput"))
+                    elif kind == "agent_thought_chunk":
                         content = update.get("content")
                         if isinstance(content, dict) and content.get("type") == "text":
-                            chat.thinking(content.get("text"))
+                            chunk = content.get("text")
+                            if timer.progress and not on_update and (not chat or chat.thought_delta) and chunk:
+                                timer.progress.thinking_started()
+                            if chat:
+                                chat.thinking(chunk)
                     elif kind == "agent_message_chunk" and update["content"]["type"] == "text":
                         if not questions:
                             chunk = update["content"]["text"]

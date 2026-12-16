@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from agy_cli_manager.relay import server, stream
+from agy_cli_manager.relay.display import ChatStream
 
 
 class TurnTimerTests(unittest.TestCase):
@@ -35,17 +36,96 @@ class TurnTimerTests(unittest.TestCase):
         self.assertEqual(warnings, [540])
         self.assertEqual(records, [{"event": "step_update"}, {"event": "result"}])
 
-    def test_user_input_pauses_but_does_not_reset_the_task_limit(self):
-        warn = Mock()
+    def test_reminders_follow_visible_output_and_stop_at_result_even_before_eof(self):
+        proc = Mock()
+        proc.poll.return_value = None
+        ready = [(Mock(fileobj=proc.stdout), 1)]
+        with (patch.object(stream, "monotonic", return_value=0) as clock,
+              patch.object(stream.selectors, "DefaultSelector") as select,
+              patch.object(stream.os, "read", side_effect=[b'{"event":"metadata"}\n'] * 2 + [
+                                                         b'{"event":"result"}\n', b""])):
+            ticks = iter([(59, ready), (60, ready), (120, []),
+                          (300, []), (301, []), (600, []), (7200, ready), (7201, []), (7202, ready)])
+            warnings = []
+
+            def advance(wait):
+                self.assertLessEqual(wait, .5)
+                clock.return_value, result = next(ticks)
+                return result
+
+            select.return_value.__enter__.return_value.select.side_effect = advance
+            chat = ChatStream(lambda line: warnings.append((clock(), line)))
+            timer = stream.TurnTimer(progress=chat)
+            records = list(stream.events(proc, timer))
+        self.assertEqual(warnings, [(60, "· 1m elapsed · Waiting for AGY to reply · Ctrl+C to interrupt\n")])
+        self.assertEqual([event["event"] for event in records], ["metadata", "metadata", "result"])
+        self.assertEqual(chat.finish("Done."), "\nDone.")
+
+    def test_tool_status_is_private_and_never_splits_an_answer(self):
+        sid = str(uuid4())
+        frames = []
+        chat = ChatStream(frames.append)
         with patch.object(stream, "monotonic", return_value=0) as clock:
-            timer = stream.TurnTimer(120, on_quiet=warn)
-            clock.return_value = 90
+            timer = stream.TurnTimer(progress=chat)
+
+            def records():
+                for now, state in ((12, "ACTIVE"), (33, "DONE")):
+                    clock.return_value = now
+                    step = dict(conversation_id=sid, step_type="tool", step_index=0, state=state,
+                                tool_name="run_command", tool_info={"parameters": {"command": "private"}})
+                    yield {"event": "step_update", "step_update": step}
+                    timer.check_quiet()
+                    clock.return_value = now + (20 if state == "ACTIVE" else 60)
+                    timer.check_quiet()
+                for text in ("~~~\n", "sample\n~~~"):
+                    yield dict(event="step_update", step_update=dict(
+                        conversation_id=sid, step_type="agent_response", state="ACTIVE", text_delta=text))
+                    timer.check_quiet()
+                    clock.return_value += 400
+                    timer.check_quiet()
+                yield dict(event="result", result=dict(status="SUCCESS", conversation_id=sid,
+                                                        response="~~~\nsample\n~~~"))
+
+            _, reply = stream.response(records(), sid, emit=chat.emit, on_activity=chat.activity, progress=chat)
+        self.assertEqual("".join(frames) + chat.finish(reply), "· Shell command · done\n"
+                         "· 1m 33s elapsed · Last update — Shell command · done · Ctrl+C to interrupt\n"
+                         "\n~~~\nsample\n~~~")
+
+    def test_reminders_do_not_count_as_worker_output_or_assistant_text(self):
+        frames, thoughts = [], []
+        chat = ChatStream(frames.append, thought_delta=thoughts.append)
+        with patch.object(stream, "monotonic", return_value=0) as clock:
+            timer = stream.TurnTimer(progress=chat)
+            chat.thinking_started()
+            chat.thinking("private")
+            timer.check_quiet()
+            clock.return_value = 36
+            timer.check_quiet()
+            clock.return_value = 3600
+            timer.check_quiet()
+            timer.check_quiet()
+        self.assertEqual(len(frames), 2)
+        self.assertEqual(frames[0], "· Thinking\n")
+        self.assertIn("Last update — Thinking", frames[1])
+        self.assertNotIn("private", "".join(frames))
+        self.assertEqual(thoughts, ["private"])
+        self.assertEqual(chat.streamed, [])
+        self.assertIn("without a reply", chat.finish("", interactive_turn=Mock(saw_tool=False, tool_error=False)))
+
+    def test_user_input_pauses_but_does_not_reset_the_task_limit(self):
+        frames = []
+        with patch.object(stream, "monotonic", return_value=0) as clock:
+            timer = stream.TurnTimer(120, progress=ChatStream(frames.append))
+            clock.return_value = 50
             with timer.pause():
                 clock.return_value += 43200
-            clock.return_value += 29
+            clock.return_value += 59
             timer.check()
             timer.check_quiet()
-            warn.assert_not_called()
+            self.assertEqual(frames, [])
+            clock.return_value += 10
+            timer.check_quiet()
+            self.assertEqual(frames, ["· 1m 59s elapsed · Waiting for AGY to reply · Ctrl+C to interrupt\n"])
             clock.return_value += 1
             with self.assertRaises(subprocess.TimeoutExpired):
                 timer.check()

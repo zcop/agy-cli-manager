@@ -201,7 +201,7 @@ def _wait_for_change(paths, peer, snapshot):
 
 
 @contextmanager
-def admit(paths, binary, turn, peer):
+def admit(paths, binary, turn, peer, *, on_hold=None):
     """Hold only the caller's unstarted prompt, releasing both locks between checks."""
     held = False
     last_stop = None
@@ -232,9 +232,12 @@ def admit(paths, binary, turn, peer):
                     if turn.started:
                         _finish(paths, group, binary, source, turn)
                 return
-            held = True
             last_stop = state.get(switch_pause.LAST_STOP)
             snapshot = paths.state_file.stat().st_ino
+        # A slow frontend must not prevent the other chats from finishing.
+        if not held and on_hold is not None:
+            on_hold()
+        held = True
         _wait_for_change(paths, peer, snapshot)
 
 

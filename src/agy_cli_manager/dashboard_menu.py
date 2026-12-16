@@ -40,7 +40,7 @@ GROUPS = (
         ("2", "Start AGY with relay", "Open a chat in this folder with the active account. Quit AGY to return here."),
         ("L", "Relay settings", "Set how new relay chats handle quota exhaustion and interrupted tasks."),
         ("3", "Active sessions", "See open chats, activity and failover across your folders."),
-        ("7", "Approvals", "Review a tool request after choosing Allow once in a relay chat."),
+        ("7", "Approvals", "Review a tool request sent from a relay chat."),
         ("4", "Check requirements", "Check local relay requirements without starting a chat."),
         ("6", "Automatic startup...", "Make agy open a relay chat in new Bash terminals while the manager runs."),
         ("5", "Enable or disable relay", "Choose whether you can start relay chats. Standalone AGY stays available."),

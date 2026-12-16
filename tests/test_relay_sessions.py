@@ -107,6 +107,34 @@ class SessionTests(unittest.TestCase):
 
 
 class StreamingTests(unittest.TestCase):
+    def test_live_actions_pair_interleaved_results_and_never_print_arguments(self):
+        sid = str(uuid4())
+        frames = []
+        chat = ChatStream(frames.append)
+
+        def tool(key, state, **info):
+            return dict(event="step_update", step_update=dict(
+                conversation_id=sid, step_type="tool", step_index=key, state=state, tool_info=info))
+
+        def records():
+            yield tool(1, "ACTIVE", name="read_file", parameters={"Path": "/private/demo.py"})
+            self.assertEqual(frames, ["· Reading demo.py"])
+            yield tool(1, "DONE", output="11 lines, 540 bytes")
+            yield tool(1, "DONE", output="11 lines, 540 bytes")
+            yield tool(2, "ACTIVE", name="run_command", parameters={"CommandLine": "git diff -- private"})
+            yield tool(3, "ACTIVE", name="search_web", parameters={"query": "private"})
+            yield tool(2, "ERROR", error="private")
+            yield tool(3, "DONE", output="private")
+            yield tool(4, "DONE", name="run_command", parameters={"CommandLine": "python3 -m pytest private"})
+            yield tool(5, "DONE", name="read_file", output="13 lines, 123 bytes\nprivate")
+            yield dict(event="result", result=dict(status="SUCCESS", conversation_id=sid, response="Done."))
+
+        _, reply = response(records(), sid, chat=chat, progress=chat)
+        self.assertEqual("".join(frames) + chat.finish(reply),
+                         "· Reading demo.py · 11 lines\n· Git diff\n· Searching the web\n"
+                         "· Git diff · failed\n· Searching the web · done\n· Tests · done\n"
+                         "· File read · done\n\nDone.")
+
     def test_chat_shows_a_single_file_read_and_the_reply(self):
         sid = str(uuid4())
         events = [dict(event="init", conversation_id=sid,

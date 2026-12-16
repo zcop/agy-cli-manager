@@ -124,9 +124,9 @@ def permission(peer, root, call, deadline, progress=None, *, stop=None, proc=Non
         return cancel("The tool request was too large to review. No approval was requested.")
     directory = root / "relay" / "confirm"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    label = (f"Backend permission request {operation}\n"
-             "Allow once also requires confirmation in the manager dashboard or another terminal.")
-    args = {"questions": [{"question": label, "options": ["Deny", "Allow once"]}]}
+    label = ("To approve, choose Review in manager, then press 7 in the dashboard.\n"
+             f"Backend permission request {operation}")
+    args = {"questions": [{"question": label, "options": ["Deny", "Review in manager"]}]}
     choice, reason = _pick(peer, args, deadline, stop=stop, proc=proc, permission_prompt=True)
     if reason == "unrecognized" and retry_unrecognized:
         # A single fresh picker can recover an unreadable selection. The
@@ -142,7 +142,7 @@ def permission(peer, root, call, deadline, progress=None, *, stop=None, proc=Non
         return cancel("AGY reported a skipped choice. No approval was requested.")
     if reason == "empty":
         return cancel("AGY returned a blank choice. No approval was requested.")
-    if choice not in ("Allow once", "Review"):
+    if choice not in ("Review in manager", "Review"):
         return cancel("The relay could not read the picker answer. No approval was requested.")
     # Only expose the one-use socket after the chat has requested approval.
     key = str(uuid4())
@@ -156,8 +156,10 @@ def permission(peer, root, call, deadline, progress=None, *, stop=None, proc=Non
             command = shlex.join([*prefix, "relay", "confirm", key])
             if progress:
                 progress("confirmation", confirmation_id=key)
-            _send(peer, {"delta": f"Review #{key[:8]} in the manager dashboard under Relay > Approvals (7) "
-                                   f"or run this command in another terminal.\n{command}\n"})
+            _send(peer, {"delta": "**Paused — waiting for your approval**\n\n"
+                                  f"Press **7** in the manager dashboard (Relay > Approvals). "
+                                  f"Review **#{key[:8]}** and approve or cancel.\n\n"
+                                  f"Or run this in another terminal.\n{command}\n\n"})
             ready = _wait([listener, peer], deadline, stop, proc)
             if peer in ready or listener not in ready:
                 return cancel("The approval request closed before confirmation.")

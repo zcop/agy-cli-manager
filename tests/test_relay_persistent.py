@@ -329,7 +329,7 @@ for line in sys.stdin:
                 if view == "full":
                     self.assertIn("Thinking\nBlue sample.", text)
                 else:
-                    self.assertEqual(text, "Ready.")
+                    self.assertEqual(text, "· Thinking\n\nReady." if interactive else "Ready.")
 
     def test_replacement_resumes_selected_chat_only_after_new_input(self):
         profile, state, worker, config, ask = self.relay_setup()
@@ -383,11 +383,12 @@ for line in sys.stdin:
                 with client.makefile("rb") as stream:
                     try:
                         self.assertEqual(json.loads(stream.readline()), {"delta": "Checking.\n"})
-                        self.assertEqual(json.loads(stream.readline()), {"delta": "\n· File read\n"})
+                        self.assertEqual(json.loads(stream.readline()), {"delta": "\n· File read"})
                     finally:
                         (self.root / "proceed").touch()
                     rest = [json.loads(line) for line in stream]
-                    self.assertEqual(rest, [{"delta": "\nReady."}, {"delta": "\n"}, {"final": ""}])
+                    self.assertEqual(rest, [{"delta": " · done\n"}, {"delta": "\nReady."},
+                                            {"delta": "\n"}, {"final": ""}])
         row, = sessions.list_sessions(state / "sessions.sqlite")
         self.assertEqual(row["completed_turns"], 1)
 
@@ -398,7 +399,8 @@ for line in sys.stdin:
         with closing(server._relay_hosts(self.root, worker, **config)) as hosts:
             next(hosts)
             frames = ask("progress")
-        self.assertEqual(frames, [{"delta": "Checking.\n"}, {"delta": "\n· Reading demo.txt\n"},
+        self.assertEqual(frames, [{"delta": "Checking.\n"}, {"delta": "\n· Reading demo.txt"},
+                                  {"delta": " · done\n"},
                                   {"delta": "\nReady."}, {"delta": "\n"}, {"final": ""}])
 
     def test_success_without_a_reply_gives_one_local_notice_and_never_replays(self):

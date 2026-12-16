@@ -246,7 +246,7 @@ def _validate_choices(choices):
 
 def backend(binary, prompt, previous, *, root=None, turn=None, emit=None, peer=None, failover=False, registration=None,
             choices=None, persistent=None, images=None, continuation_mode=None, check_model=None,
-            task_timeout_seconds=0, on_quiet=None, on_activity=None, on_update=None, chat=None):
+            task_timeout_seconds=0, on_quiet=None, on_activity=None, on_update=None, chat=None, progress=None):
     _validate_choices(choices)
     mode = continuation.effective_mode(failover, continuation_mode, decisions=isinstance(persistent, ACPWorker))
     content = prompt
@@ -258,7 +258,8 @@ def backend(binary, prompt, previous, *, root=None, turn=None, emit=None, peer=N
         except ValueError as exc:
             raise AccountError("Invalid image attachment. Your message stayed local.") from exc
     paths = build_paths(root or default_root())
-    with (graceful.admit(paths, binary, turn, peer) if turn else manager_lock(paths)) as admission:
+    on_hold = progress.queued if progress else None
+    with (graceful.admit(paths, binary, turn, peer, on_hold=on_hold) if turn else manager_lock(paths)) as admission:
         if peer is not None and select.select([peer], [], [], 0)[0]:
             raise AccountError("The frontend disconnected before generation.")
         if turn:
@@ -299,7 +300,7 @@ def backend(binary, prompt, previous, *, root=None, turn=None, emit=None, peer=N
             control = (registration.cancellable(turn.request, peer)
                        if registration and turn and peer is not None else nullcontext())
             with control:
-                timer = TurnTimer(task_timeout_seconds, on_quiet=on_quiet)
+                timer = TurnTimer(task_timeout_seconds, on_quiet=on_quiet, progress=progress)
                 options = dict(turn=turn, emit=emit, peer=peer, registration=registration,
                                choices=choices, persistent=persistent, timeout=timer, on_activity=on_activity,
                                on_update=on_update, chat=chat)
@@ -346,6 +347,8 @@ def backend(binary, prompt, previous, *, root=None, turn=None, emit=None, peer=N
                         raise ConnectionAbortedError
                     timer.check()
                     turn.transfer(home.name, replacement.name)
+                    if progress:
+                        progress.last_action = "Switched accounts and requested continuation"
                     try:
                         with group.running(turn):
                             back, reply = worker_turn(binary, "continue", previous,
@@ -409,7 +412,8 @@ def execute_worker(command, prompt, previous, env, *, timeout=None, turn=None, e
             lifetime = registration.worker(proc.pid, turn.request) if registration and turn else nullcontext()
             with lifetime:
                 records = events(proc, timeout, peer, stop=getattr(turn, "stop", None))
-                result = response(records, previous, turn, emit, on_activity=on_activity, on_update=on_update, chat=chat)
+                result = response(records, previous, turn, emit, on_activity=on_activity, on_update=on_update,
+                                  chat=chat, progress=getattr(timeout, "progress", None))
         except BaseException:
             # Tool subprocesses can outlive AGY and retain the pipe after timeout.
             with suppress(ProcessLookupError):
@@ -438,11 +442,6 @@ class Request(socketserver.StreamRequestHandler):
             # Keep this separate from the streamed text used to deduplicate replies.
             notice = "Backend AGY stopped unexpectedly while idle. No turn was interrupted.\n\n"
             self.wfile.write(json.dumps({"delta": notice}).encode() + b"\n")
-
-    def _quiet_notice(self):
-        # Keep relay notices out of backend text and response deduplication.
-        notice = "\n\nNo update from AGY for 5 minutes. Still waiting. Press Ctrl+C to interrupt.\n\n"
-        self.wfile.write(json.dumps({"delta": notice}).encode() + b"\n")
 
     def _with_notice(self, reply, turn):
         if not getattr(self.server, "show_notices", False) or not isinstance(self.server.worker, ManagedWorker):
@@ -534,7 +533,7 @@ class Request(socketserver.StreamRequestHandler):
                     if view == "chat" and worker.model_ids:
                         chat.thought_delta = thought_delta
                     back, reply = worker(prompt, None, turn=turn, images=images, emit=chat.emit if streaming else None,
-                                         on_quiet=self._quiet_notice if notices else None,
+                                         progress=chat if notices else None,
                                          on_activity=chat.activity if view == "compact" else None,
                                          chat=chat if view == "chat" else None,
                                          on_update=chat.update if view == "full" else None,

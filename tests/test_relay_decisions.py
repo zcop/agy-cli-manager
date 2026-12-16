@@ -86,7 +86,7 @@ class DecisionTests(unittest.TestCase):
                     future = self.pool.submit(decisions.permission, peer, self.root, CALL, None)
                     question = decisions._line(front, monotonic() + 2)
                     if confirm:
-                        decisions._send(front, {"picker": question["id"], "answer": "A1: Allow once"})
+                        decisions._send(front, {"picker": question["id"], "answer": "A1: Review in manager"})
                         self.assertIn("relay confirm", decisions._line(front, monotonic() + 2)["delta"])
                     with self.assertRaises(ValueError):
                         runtime.cancel(self.root, str(uuid4()))
@@ -106,7 +106,7 @@ class DecisionTests(unittest.TestCase):
         self.assertFalse(list((self.root / "relay/confirm").iterdir()))
 
     def test_permission_padding_only_reaches_the_independent_review(self):
-        for answer in ("A1:  Allow\u00a0once", " A1:\tAllow once  "):
+        for answer in ("A1:  Review\u00a0in manager", " A1:\tReview in manager  "):
             with self.subTest(answer=answer):
                 pending = self.pool.submit(decisions.permission, self.peer, self.root, CALL, monotonic() + 3)
                 self.send(answer)
@@ -139,7 +139,7 @@ class DecisionTests(unittest.TestCase):
         decisions._send(self.front, {"picker": first["id"], "answer": "A1: Review"})
         second = json.loads(self.reader.readline())
         self.assertNotEqual(first["id"], second["id"])
-        decisions._send(self.front, {"picker": first["id"], "answer": "A1: Allow once"})
+        decisions._send(self.front, {"picker": first["id"], "answer": "A1: Review in manager"})
         with self.assertRaisesRegex(ValueError, "Unrelated picker"):
             pending.result(timeout=2)
         self.assertFalse(list((self.root / "relay/confirm").iterdir()))
@@ -151,7 +151,7 @@ class DecisionTests(unittest.TestCase):
                 future = self.pool.submit(decisions.permission, self.peer, self.root, CALL, None, stop=stop)
                 question = json.loads(self.reader.readline())
                 if phase != "picker":
-                    decisions._send(self.front, {"picker": question["id"], "answer": "A1: Allow once"})
+                    decisions._send(self.front, {"picker": question["id"], "answer": "A1: Review in manager"})
                     key = json.loads(self.reader.readline())["delta"].split()[-1]
                     if phase == "connected":
                         host.connect(str(self.root / "relay/confirm" / key))
@@ -241,8 +241,8 @@ for line in sys.stdin:
                 ("A1: User Skipped", "cancelled", "skipped choice"),
                 ("A1: ", "cancelled", "blank choice"),
                 ("A1: private-write-in", "cancelled", "could not read"),
-                ("A1: Allow once\nA2: Deny", "cancelled", "could not read"),
-                ("A1: Allow once", "cancelled", "cancelled during manager review")):
+                ("A1: Review in manager\nA2: Deny", "cancelled", "could not read"),
+                ("A1: Review in manager", "cancelled", "cancelled during manager review")):
             with self.subTest(answer=answer):
                 worker = ACPWorker(self.root, idle_seconds=0)
                 self.addCleanup(worker.close)
@@ -251,9 +251,9 @@ for line in sys.stdin:
                                            timeout=3, chat=ChatStream(lambda text: None))
                 self.send(answer)
                 if reason == "could not read":
-                    retry = self.send("A1: Allow once")
+                    retry = self.send("A1: Review in manager")
                     self.assertEqual(retry["options"], ["Deny", "Review"])
-                if answer == "A1: Allow once":
+                if answer == "A1: Review in manager":
                     key = json.loads(self.reader.readline())["delta"].split()[-1]
                     self.assertFalse(decisions.review(self.root, key, lambda operation: False))
                 _, reply = pending.result(timeout=4)
@@ -327,11 +327,13 @@ for line in sys.stdin:
         binary = self.fake_acp()
         worker = ACPWorker(self.root, idle_seconds=0)
         self.addCleanup(worker.close)
+        notices = []
         with (patch.object(stream, "monotonic", return_value=10) as clock,
               patch.object(decisions, "monotonic", clock), socket.socket(socket.AF_UNIX) as host):
+            timer = stream.TurnTimer(30, progress=ChatStream(notices.append))
             future = self.pool.submit(worker.run, [binary], "demo", None,
-                                      {"HOME": str(self.root), "PHASE": "review"}, timeout=30, peer=self.peer)
-            for answer in ("Green", "Allow once"):
+                                      {"HOME": str(self.root), "PHASE": "review"}, timeout=timer, peer=self.peer)
+            for answer in ("Green", "Review in manager"):
                 picker = json.loads(self.reader.readline())
                 clock.return_value += 43200
                 decisions._send(self.front, {"picker": picker["id"], "answer": "A1: " + answer})
@@ -342,6 +344,7 @@ for line in sys.stdin:
             clock.return_value += 43200
             decisions._send(host, {"allow": key})
             self.assertEqual(future.result(timeout=2)[1], "Turn complete.")
+        self.assertEqual(notices, [])
         self.assertFalse(list((self.root / "relay/confirm").iterdir()))
 
     def test_switch_after_confirmation_prevents_delivery_to_the_old_worker(self):
@@ -373,7 +376,7 @@ for line in sys.stdin:
                     picker = json.loads(self.reader.readline())
                     self.assertIn("picker", picker)
                     if phase in ("confirmation", "connected"):
-                        decisions._send(self.front, {"picker": picker["id"], "answer": "A1: Allow once"})
+                        decisions._send(self.front, {"picker": picker["id"], "answer": "A1: Review in manager"})
                         key = json.loads(self.reader.readline())["delta"].split()[-1]
                         if phase == "connected":
                             host.connect(str(self.root / "relay/confirm" / key))
@@ -387,7 +390,7 @@ for line in sys.stdin:
 
     def test_picker_alone_does_not_authorize(self):
         future = self.permission(timeout=.3)
-        self.send("A1: Allow once")
+        self.send("A1: Review in manager")
         self.assertIn("relay confirm", json.loads(self.reader.readline())["delta"])
         self.assertEqual(future.result(), "cancelled")
         self.assertFalse(list((self.root / "relay/confirm").iterdir()))
@@ -404,8 +407,11 @@ for line in sys.stdin:
             self.assertEqual(before["phase"], "permission")
             self.assertNotIn("confirmation_id", before)
             self.assertFalse(list((self.root / "relay/confirm").glob("*")))
-            decisions._send(self.front, {"picker": picker["id"], "answer": "A1: Allow once"})
+            decisions._send(self.front, {"picker": picker["id"], "answer": "A1: Review in manager"})
             notice = json.loads(self.reader.readline())["delta"]
+            self.assertEqual(picker["picker"]["questions"][0]["options"], ["Deny", "Review in manager"])
+            self.assertIn("Paused", notice)
+            self.assertIn("Press **7**", notice)
             self.assertIn("Relay > Approvals", notice)
             waiting, = runtime.workers(self.root)
             key = waiting["confirmation_id"]
@@ -436,7 +442,7 @@ for line in sys.stdin:
         for value in (False, None, 1, "ALLOW"):
             with self.subTest(value=value):
                 pending = self.pool.submit(decisions.permission, self.peer, self.root, CALL, monotonic() + 3)
-                self.send("A1: Allow once")
+                self.send("A1: Review in manager")
                 key = json.loads(self.reader.readline())["delta"].split()[-1]
                 self.assertFalse(decisions.review(self.root, key, lambda _: value))
                 self.assertEqual(pending.result(timeout=2), "cancelled")
@@ -480,7 +486,7 @@ for line in sys.stdin:
         stop, trigger = socket.socketpair()
         with stop, trigger:
             pending = self.pool.submit(decisions.permission, self.peer, self.root, CALL, None, stop=stop)
-            self.send("A1: Allow once")
+            self.send("A1: Review in manager")
             key = json.loads(self.reader.readline())["delta"].split()[-1]
 
             def choose(operation):
@@ -494,7 +500,7 @@ for line in sys.stdin:
 
     def test_host_confirmation_is_single_use(self):
         future = self.permission()
-        self.send("A1: Allow once")
+        self.send("A1: Review in manager")
         key = json.loads(self.reader.readline())["delta"].split()[-1]
         with patch.object(sys.stdin, "isatty", return_value=True), patch.object(sys.stdout, "isatty", return_value=True), \
                 patch("builtins.input", return_value="ALLOW"), patch("builtins.print"):

@@ -14,6 +14,28 @@ _FILE_ACTIONS = {
     "list_dir": "Listing",
 }
 
+# Describe only recognized command prefixes. Arguments can include credentials,
+# project paths, queries and arbitrary user input.
+_COMMAND_LABELS = {
+    "git status": "Git status",
+    "git diff": "Git diff",
+    "git log": "Git history",
+    "git grep": "Code search",
+    "rg": "Code search",
+    "grep": "Text search",
+    "find": "File search",
+    "ls": "Directory listing",
+    "pytest": "Tests",
+    "python -m pytest": "Tests",
+    "python3 -m pytest": "Tests",
+    "python -m unittest": "Tests",
+    "python3 -m unittest": "Tests",
+    "npm test": "Tests",
+    "npm run build": "Project build",
+    "cargo test": "Tests",
+    "go test": "Tests",
+}
+
 
 def _filename(parameters):
     """Only display a short, plain filename from a known file operation."""
@@ -34,6 +56,13 @@ def _plain(value):
     return "".join(c if c.isprintable() or c in "\n\t" else ascii(c)[1:-1] for c in value)
 
 
+def _duration(seconds):
+    minutes, seconds = divmod(seconds, 60)
+    if not minutes:
+        return f"{seconds}s"
+    return f"{minutes}m {seconds}s" if seconds else f"{minutes}m"
+
+
 class ChatStream:
     def __init__(self, delta, *, thought_delta=None):
         self.delta = delta
@@ -41,12 +70,16 @@ class ChatStream:
         self.streamed = []
         self.section = None
         self.gap = ""
+        self.output_count = 0
+        self.last_action = None
+        self.in_thought = False
 
     @property
     def started(self):
         return self.section is not None
 
     def _send(self, section, text):
+        self.output_count += 1
         if self.started and self.section != section:
             text = self.gap + text
         self.section = section
@@ -59,6 +92,7 @@ class ChatStream:
             self.delta(text[start:start + 4096])
 
     def emit(self, text):
+        self.in_thought = False
         self.streamed.append(text)
         # ACP sometimes sends a paragraph break after a tool in a separate
         # chunk. The section transition already provides that space.
@@ -67,14 +101,70 @@ class ChatStream:
         if text:
             self._send("answer", text)
 
+    def _line(self, text):
+        prefix = "\n" if self.section == "activity" and self.gap == "\n\n" else ""
+        self._send("activity", f"{prefix}· {text}")
+
     def activity(self, label):
-        self._send("activity", f"· {label}\n")
+        self._line(label + "\n")
+
+    def action(self, label, result=None, *, previous=None):
+        """Stream a single action line. Parallel tools can finish out of order."""
+        self.in_thought = False
+        self.last_action = label + (f" · {result}" if result else "")
+        if result and previous == self.output_count:
+            self._send("activity", f" · {result}\n")
+        else:
+            self._line(self.last_action + ("\n" if result else ""))
+        return self.output_count
+
+    def thinking_started(self):
+        """AGY may collapse its native thinking display. Mark a live phase once."""
+        if not self.in_thought and self.section not in ("answer", "thinking"):
+            self.in_thought = True
+            self.last_action = "Thinking"
+            self.activity("Thinking")
+
+    def queued(self):
+        self.activity("Message queued locally. Waiting for other chats to finish before switching accounts.")
+
+    def after_decision(self):
+        # A native picker ends the current response. Never append a suffix
+        # from a pending tool to a new response or the confirmation command.
+        self.output_count += 1
+        self.in_thought = False
+        self.last_action = None
+
+    def waiting(self, elapsed):
+        # Relay lines are ordinary text in the frontend. Never insert one
+        # between pieces of an answer, a code block or a thinking paragraph.
+        if self.section in ("answer", "thinking"):
+            return False
+        detail = f"Last update — {self.last_action}" if self.last_action else "Waiting for AGY to reply"
+        self.activity(f"{_duration(elapsed)} elapsed · {detail} · Ctrl+C to interrupt")
+        return True
 
     @staticmethod
     def tool_label(name, parameters, fallback):
         if name in _FILE_ACTIONS and (filename := _filename(parameters)):
             return f"{_FILE_ACTIONS[name]} {filename}"
+        if name == "search_web":
+            return "Searching the web"
+        if name == "run_command" and isinstance(parameters, dict):
+            command = parameters.get("CommandLine")
+            if isinstance(command, str):
+                words = command[:128].split()
+                for n in range(min(3, len(words)), 0, -1):
+                    if label := _COMMAND_LABELS.get(" ".join(words[:n])):
+                        return label
         return fallback
+
+    @staticmethod
+    def read_summary(output):
+        if isinstance(output, str) and (match := re.fullmatch(r"([0-9]{1,9}) lines?, [0-9]{1,12} bytes?", output)):
+            lines = int(match[1])
+            return f"{lines} line" if lines == 1 else f"{lines} lines"
+        return "done"
 
     def thinking(self, text):
         if not isinstance(text, str) or not text:

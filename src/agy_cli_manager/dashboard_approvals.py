@@ -96,7 +96,7 @@ def show(screen, paths, style):
                     draw(4 + i - first, mark + item.label, "selected" if i == selected else "info")
             else:
                 draw(2, "No requests awaiting confirmation.")
-                draw(3, "Choose Allow once in a decision chat.", "muted")
+                draw(3, "Choose Review in manager in a decision chat.", "muted")
             draw(height - 1, footer, "label")
         screen.refresh()
         key = screen.getch()

@@ -371,9 +371,9 @@ failover off and restore the defaults. See the
 In **Relay settings → Chat stream**, choose what appears in interactive chats.
 
 - **Compact** (default) shows replies and short labels like `· File read`.
-- **Chat** shows one line per action, such as `· Reading AGENTS.md`.
-  It flags failures and hides tool output, command lists and usage reports.
-  File names and any thinking text AGY sends can be visible.
+- **Chat** shows live actions such as `· Reading AGENTS.md · 11 lines` and
+  `· Searching the web · done`. It labels familiar commands like Git checks
+  and tests without printing arguments. AGY can show filenames and thinking text.
 - **Full** shows all updates for troubleshooting. Tool arguments and results
   can reveal secrets and file contents to anyone viewing the chat.
 
@@ -400,9 +400,10 @@ display and fill the frontend history sooner.
 
 ### Task time limit
 
-**Unlimited** is the default. After five minutes without a backend update,
-interactive chats show one reminder and keep waiting. The idle worker
-timer starts only after a reply finishes.
+**Unlimited** is the default. After a minute without a visible update,
+the relay can show one reminder per turn. It avoids interrupting streamed
+answers. A queued message waits locally for the account switch.
+The idle worker timer starts only after a reply finishes.
 
 To limit work per prompt, change **Task time limit** in Relay settings.
 Questions, approvals and terminal confirmations pause the clock.
@@ -585,7 +586,7 @@ An old approval cannot authorize a replacement worker.
 - If the relay cannot read a selection, it asks once more. Choose **Review**
   to send the same request to the manager or **Deny** to stop. A blank
   reply or a second unreadable choice cancels the request.
-- **Allow once** in chat requests a second confirmation. Open **Relay →
+- **Review in manager** pauses AGY. Open **Relay →
   Approvals** (`7`) in the dashboard. Match the short ID to the chat, then
   press Enter to review the operation. Scroll to the end and select
   **Allow once** to approve. **Cancel** is selected by default.
