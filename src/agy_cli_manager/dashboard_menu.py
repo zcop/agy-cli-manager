@@ -38,7 +38,7 @@ GROUPS = (
     )),
     ("Relay", (
         ("2", "Start AGY with relay", "Open a chat in this folder with the active account. Quit AGY to return here."),
-        ("L", "Relay settings", "Set how new relay chats handle quota exhaustion and interrupted tasks."),
+        ("L", "Relay settings", "Choose follow-up delivery, chat stream, task time limit and failover for new chats."),
         ("3", "Active sessions", "See open chats, activity and failover across your folders."),
         ("7", "Approvals", "Review a tool request sent from a relay chat."),
         ("4", "Check requirements", "Check local relay requirements without starting a chat."),

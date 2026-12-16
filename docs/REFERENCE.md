@@ -285,6 +285,12 @@ Set the [interactive chat stream](RELAY.md#chat-stream) with
 for file names or `full` for diagnostics. Use `relay run --stream full`
 for one diagnostic launch. JSON omits `stream` for Compact, the default.
 
+Both `relay settings` and `relay run` accept `--follow-up queue` or
+`--follow-up immediate` for [interactive follow-ups](RELAY.md#follow-ups).
+JSON omits `follow_up` for Queue, the default. Immediate enables ACP
+and requires manual resume after failover. The saved `continuation`
+value still describes the preference for Queue.
+
 Use `relay settings --task-timeout-seconds N` to save a
 [task time limit](RELAY.md#task-time-limit) or `relay run --task-timeout-seconds N`
 to override it for one launch. A positive whole number limits each prompt

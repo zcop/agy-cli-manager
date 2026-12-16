@@ -262,6 +262,9 @@ def _review_rows(result):
             limit = ("Includes tool use. Review partial replies and approvals." if values["include_tool_work"]
                      else "Only before AGY replies, uses tools or asks permission.")
             notes = ("Automatic resume after a switch sends 'continue' once.", limit)
+            if result["current"].get("relay_settings", {}).get("follow_up") == "immediate":
+                notes = ("Immediate follow-ups require manual resume.",
+                         "Queued follow-ups use automatic resume.", *notes)
         else:
             notes = ("Manual resume. You decide when to continue.",)
         yield "Interrupted chats", notes, "info"

@@ -1,9 +1,10 @@
-"""Opt-in AGY ACP worker. One active prompt and at most one pending choice."""
+"""Opt-in AGY ACP worker. One active turn and at most one pending choice."""
 import json
 import os
 from uuid import UUID
 
 from . import decisions
+from .follow_up import FollowUp
 from .persistent import PersistentWorker
 from .quota import WorkerFailure, classify
 from .stream import ToolActivity, TurnTimer, events, write_input
@@ -15,6 +16,7 @@ class QuestionPaused(ValueError):
 
 class ACPWorker(PersistentWorker):
     local_review = None
+    follow_up = "queue"
 
     def _arguments(self, command, previous):
         self.sequence = 0
@@ -71,21 +73,43 @@ class ACPWorker(PersistentWorker):
             message = None
             on_update(kind, fields)
 
-        def rpc(method, **params):
+        def rpc(method, *, follow=False, **params):
             self.sequence += 1
             request = dict(jsonrpc="2.0", id=self.sequence, method=method, params=params)
             data = json.dumps(request).encode() + b"\n"
+            extra = None
+            if follow and self.follow_up == "immediate" and self.local_review is not None and peer is not None:
+                extra = FollowUp(self.local_review, sid, self.sequence)
+            try:
+                return receive(method, data, extra)
+            finally:
+                if extra:
+                    extra.close()
+
+        def receive(method, data, extra):
             missing = object()
             result = missing
             starting = []
-            for event in events(self.proc, timer, peer, input_data=data, rpc_id=self.sequence, stop=stop):
+            for event in events(self.proc, timer, peer, input_data=data, rpc_id=self.sequence,
+                                stop=stop, follow_up=extra):
+                if extra:
+                    self.sequence = extra.current
                 if "method" not in event:
-                    if event.get("id") != self.sequence or result is not missing:
+                    # AGY ends the previous RPC when it accepts new input, even
+                    # while it is still streaming the original assistant step.
+                    older = extra is not None and extra.superseded is not None
+                    expected = extra.superseded if older else self.sequence
+                    if type(event.get("id")) is not int or event["id"] != expected or result is not missing:
                         raise ValueError("Unexpected ACP reply")
                     if "error" in event:
                         if on_update and method == "session/prompt":
                             on_update("Error", event["error"])
                         raise WorkerFailure(classify(event["error"]))
+                    if older:
+                        if not isinstance(event.get("result"), dict) or event["result"].get("stopReason") != "end_turn":
+                            raise WorkerFailure("unknown")
+                        extra.superseded = None
+                        continue
                     result = event["result"]
                     continue
                 payload = event.get("params", {})
@@ -95,6 +119,8 @@ class ACPWorker(PersistentWorker):
                         raise ValueError("Unsupported ACP request")
                     call = payload["toolCall"]
                     key = call["toolCallId"]
+                    if extra:
+                        extra.pause(key)
                     options = {opt["kind"]: opt["optionId"] for opt in payload["options"]}
                     if (key in seen or not key or calls.get(key) != (call["name"], call["rawInput"])
                             or len(options) != len(payload["options"]) or len(set(options.values())) != len(options)):
@@ -148,6 +174,8 @@ class ACPWorker(PersistentWorker):
                     if kind in ("tool_call", "tool_call_update"):
                         key = update.get("toolCallId")
                         status = update.get("status")
+                        if extra:
+                            extra.tool(key, calls.get(key, (None,))[0], status)
                         finished = status in ("completed", "failed", "cancelled")
                         self._progress("generating" if finished else "tool")
                         if isinstance(key, str) and key in calls and status in (
@@ -198,10 +226,10 @@ class ACPWorker(PersistentWorker):
                 rpc("session/set_model", sessionId=sid, modelId=self.model)
         if turn:
             turn.initialized(sid)
-        for _ in range(10):
+        for index in range(10):
             # A picker answer is a new text prompt. Never resend the original images.
             blocks = prompt if isinstance(prompt, list) else [{"type": "text", "text": prompt}]
-            result = rpc("session/prompt", sessionId=sid, prompt=blocks)
+            result = rpc("session/prompt", sessionId=sid, prompt=blocks, follow=index == 0)
             if result.get("stopReason") != "end_turn":
                 raise WorkerFailure("unknown")
             if not questions:

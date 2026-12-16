@@ -149,10 +149,11 @@ def write_input(proc, data):
         raise WorkerFailure("exited") from exc
 
 
-def events(proc, timeout, peer=None, *, input_data=None, rpc_id=None, stop=None):
+def events(proc, timeout, peer=None, *, input_data=None, rpc_id=None, stop=None, follow_up=None):
     timer = TurnTimer.for_worker(timeout)
     buf = bytearray()
     finished = False
+    remaining_input = None
     with selectors.DefaultSelector() as selector:
         selector.register(proc.stdout, selectors.EVENT_READ)
         if input_data is not None:
@@ -165,8 +166,16 @@ def events(proc, timeout, peer=None, *, input_data=None, rpc_id=None, stop=None)
             selector.register(stop, selectors.EVENT_READ)
         while True:
             timer.check()
+            # AGY stdout, cancellation and switches always win over a follow-up.
+            # Never mix a new request with a partial input or output record.
+            channel = follow_up.offer() if follow_up and not remaining_input and not buf else None
+            if channel is not None:
+                selector.register(channel, selectors.EVENT_READ)
             wait = .5 if timer.deadline is None else min(.5, timer.deadline - monotonic())
             ready = selector.select(max(0, wait))
+            if channel is not None:
+                # Processing AGY output below can revoke this one-use socket.
+                selector.unregister(channel)
             # Tools may inherit stdout, keeping the pipe open after AGY
             # exits. Give any buffered result or switch notification priority.
             if not ready and proc.poll() is not None:
@@ -188,6 +197,11 @@ def events(proc, timeout, peer=None, *, input_data=None, rpc_id=None, stop=None)
             if not ready:
                 timer.check()
             for key, _ in ready:
+                if key.fileobj is channel:
+                    if len(ready) == 1:
+                        follow_up.deliver(proc, timer, peer, stop)
+                        rpc_id = follow_up.current
+                    continue
                 if key.fileobj is proc.stdin:
                     count = write_input(proc, remaining_input)
                     remaining_input = remaining_input[count:]

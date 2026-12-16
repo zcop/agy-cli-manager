@@ -72,7 +72,7 @@ def forget_trust(workspace):
 
 
 @contextmanager
-def track(root, folder, *, workspace=None, project=None):
+def track(root, folder, *, workspace=None, project=None, immediate=False):
     """Seed a fresh private home and observe only preferences changed in this session."""
     path = root / "relay" / "appearance.json"
     saved = _read(path) or {}
@@ -85,9 +85,13 @@ def track(root, folder, *, workspace=None, project=None):
     marker = workspace / "frontend-trust.json" if identity else None
     trusted = marker is not None and _read(marker) == identity
     initial = dict(previous or {})
+    if immediate:
+        # Native drafts still belong to AGY. Ask it to release them at its
+        # earliest opportunity. Never forward copies from the input history.
+        initial["queuedMessages"] = "send-immediately"
     if trusted:
         initial["trustedWorkspaces"] = [str(project)]
-    if previous is not None or trusted:
+    if previous is not None or initial:
         (folder / "settings.json").write_text(json.dumps(initial))
     if previous is not None:
         (cache / "onboarding.json").write_text(json.dumps({_COMPLETE: True}))

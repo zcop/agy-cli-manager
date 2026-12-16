@@ -100,6 +100,8 @@ class RelaySettingsTests(unittest.TestCase):
             self.assertIn("--include-tool-work", output)
             self.assertIn("--task-timeout-seconds N", output)
             self.assertIn("--stream {compact,chat,full}", output)
+            self.assertIn("--follow-up {queue,immediate}", output)
+            self.assertIn(cli.FOLLOW_UP_WARNING, " ".join(output.split()))
             for tip in (*cli.STREAM_DESCRIPTIONS.values(), *cli.STREAM_WARNINGS.values(), cli.STREAM_THINKING):
                 self.assertIn(tip, " ".join(output.split()))
             self.assertIn("Idle and finished chats wait", output)
@@ -159,7 +161,8 @@ class RelaySettingsTests(unittest.TestCase):
         self.assertNotIn("relay_options", manager.load_state(self.paths))
 
     def test_display_options_can_never_authorize_a_switch(self):
-        for invalid in ({"failover": True}, {"stream": "unknown"}, {"stream": "full", "continuation": "tools"}):
+        for invalid in ({"failover": True}, {"stream": "unknown"}, {"stream": "full", "continuation": "tools"},
+                        {"follow_up": True}, {"follow_up": "unknown"}):
             state = dict(relay_options=invalid)
             self.assertEqual(settings.get_settings(state), self.defaults)
             state["relay_settings"] = dict(failover=True, continuation="text")
@@ -181,6 +184,57 @@ class RelaySettingsTests(unittest.TestCase):
             self.assertEqual(worker.stream, stream)
         self.reject("run", "--stream", "unknown")
         self.assertEqual(self.settings(), saved)
+
+    def test_follow_up_choice_preserves_queue_resume_and_other_options(self):
+        self.assertEqual(tuple(cli.FOLLOW_UP_LABELS), settings.FOLLOW_UP_CHOICES)
+        self.assertIn(cli.FOLLOW_UP_QUEUE, self.invoke("settings"))
+        queued = self.settings("--failover", "on", "--include-tool-work", "--stream", "chat")
+        immediate = self.settings("--follow-up", "immediate")
+        self.assertEqual(immediate, dict(queued, follow_up="immediate"))
+        self.assertEqual(manager.load_state(self.paths)["relay_options"], dict(stream="chat", follow_up="immediate"))
+        text = self.invoke("settings")
+        self.assertIn("Send immediately", text)
+        self.assertIn(cli.FOLLOW_UP_WARNING, text)
+        self.assertIn(cli.FOLLOW_UP_IMMEDIATE, text)
+        self.assertIn("Manual resume", text)
+        self.assertNotIn("Automatic resume", text)
+        self.assertNotIn("Include tasks", text)
+        self.reject("settings", "--follow-up", "unknown")
+        self.reject("settings", "--reset", "--follow-up", "queue")
+        self.assertEqual(self.settings(), immediate)
+        self.assertEqual(self.settings("--follow-up", "queue"), queued)
+        self.assertIn("Automatic resume", self.invoke("settings"))
+        self.assertEqual(manager.load_state(self.paths)["relay_options"], dict(stream="chat"))
+        self.settings("--follow-up", "immediate")
+        self.assertEqual(self.settings("--reset"), self.defaults)
+        self.assertNotIn("relay_options", manager.load_state(self.paths))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux relay")
+    def test_immediate_launch_uses_decisions_and_queue_override_restores_resume(self):
+        self.assertEqual(self.launch_worker().follow_up, "queue")
+        self.settings("--failover", "on", "--include-tool-work")
+        worker = self.launch_worker("--follow-up", "immediate")
+        self.assertEqual((worker.follow_up, worker.decisions), ("immediate", True))
+        self.assertEqual(self.launch(), (True, "tools"))
+        saved = self.settings("--follow-up", "immediate")
+        self.assertEqual(self.launch_worker().follow_up, "immediate")
+        self.assertTrue(self.launch_worker().decisions)
+        self.assertEqual(self.launch(), (True, "off"))
+        self.assertEqual(self.launch("--follow-up", "queue"), (True, "tools"))
+        self.assertEqual(self.launch("--follow-up", "queue", "--decisions"), (True, "off"))
+        self.reject("run", "--continuation", "automatic")
+        self.reject("run", "--follow-up", "unknown")
+        self.assertEqual(self.settings(), saved)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux relay")
+    def test_immediate_setting_only_changes_interactive_chats(self):
+        self.settings("--follow-up", "immediate", "--failover", "on")
+        for flags in (("-p", "demo"), ("--output-format", "json"), ("--input-format", "stream-json"),
+                      ("acp",), ("--version",), ("models",)):
+            with self.subTest(flags=flags):
+                worker = self.launch_worker("--", *flags)
+                self.assertFalse(worker.decisions)
+                self.assertEqual(worker.follow_up, "queue")
 
     def test_task_limit_preserves_failover_and_zero_restores_unlimited(self):
         old = self.settings("--failover", "on", "--continuation", "tools")
@@ -348,6 +402,47 @@ class RelaySettingsTests(unittest.TestCase):
                   patch.object(cli.dashboard_dialog, "click", side_effect=[(x, 6), (16, 13)])):
                 self.dashboard(ord("l"), cli.curses.KEY_MOUSE, cli.curses.KEY_MOUSE, ord("q"), size=(14, 42))
                 self.assertEqual(self.settings().get("stream", "compact"), stream)
+
+    def test_dashboard_follow_up_checkbox_focus_cancel_and_reset(self):
+        manager.update_features(self.paths, {"log-watch": False, "auto-refresh": False})
+        saved = self.settings("--failover", "on", "--include-tool-work")
+        select = [ord("l")] + [ord("j")] * 5
+        text = self.dashboard(*select, ord(" "), 27, ord("q"), size=(14, 42))
+        self.assertIn("> [ ] Send follow-ups immediately", text)
+        self.assertIn("> [x] Send follow-ups immediately", text)
+        self.assertIn("Manual resume (ACP)", text)
+        for line in (cli.FOLLOW_UP_QUEUE, cli.FOLLOW_UP_WARNING, cli.FOLLOW_UP_IMMEDIATE):
+            self.assertIn(line, " ".join(text.split()))
+        self.assertEqual(self.settings(), saved)
+        self.dashboard(*select, cli.curses.KEY_RIGHT, ord("s"), ord("q"))
+        immediate = dict(saved, follow_up="immediate")
+        self.assertEqual(self.settings(), immediate)
+        text = self.dashboard(ord("l"), ord("j"), ord(" "), ord("s"), ord("q"))
+        self.assertIn("Turn off immediate follow-ups", text)
+        self.assertNotIn("Include tasks that used tools", text)
+        self.assertEqual(self.settings(), immediate)
+        text = self.dashboard(*select[:-1], cli.curses.KEY_LEFT, ord("s"), ord("q"))
+        self.assertIn("> [ ] Send follow-ups immediately", text)
+        self.assertIn("[x] Include tasks that used tools", text)
+        self.assertEqual(self.settings(), saved)
+        self.settings("--follow-up", "immediate")
+        self.dashboard(ord("l"), ord("d"), ord("s"), ord("q"))
+        self.assertEqual(self.settings(), self.defaults)
+
+    def test_dashboard_mouse_and_launch_review_follow_up_choice(self):
+        manager.update_features(self.paths, {"log-watch": False, "auto-refresh": False})
+        for y, choice in ((7, "immediate"), (6, "queue")):
+            with (self.subTest(choice=choice),
+                  patch.object(cli.dashboard_dialog, "click", side_effect=[(4, y), (16, 13)])):
+                self.dashboard(ord("l"), cli.curses.KEY_MOUSE, cli.curses.KEY_MOUSE, ord("q"), size=(14, 42))
+                self.assertEqual(self.settings().get("follow_up", "queue"), choice)
+                review = self.dashboard(ord("2"), 27, ord("q"))
+                self.assertIn("Follow-ups       " + cli.FOLLOW_UP_LABELS[choice], review)
+                self.assertEqual(cli.FOLLOW_UP_WARNING in review, choice == "immediate")
+                with patch.object(Path, "cwd", return_value=Path("/work")):
+                    narrow = self.dashboard(ord("2"), 27, ord("q"), size=(14, 42))
+                first_page = " ".join(line.strip("| ") for line in narrow.splitlines())
+                self.assertEqual(cli.FOLLOW_UP_WARNING in first_page, choice == "immediate")
 
     def test_dashboard_launch_reviews_the_saved_stream_warning(self):
         manager.update_features(self.paths, {"log-watch": False, "auto-refresh": False})

@@ -8,6 +8,9 @@ from . import coordination
 
 DEFAULTS = {"failover": False, "continuation": "text"}
 DEFAULT_STREAM = "compact"
+FOLLOW_UP_CHOICES = ("queue", "immediate")
+DEFAULT_FOLLOW_UP = "queue"
+_OPTIONS = {"task_timeout_seconds", "stream", "follow_up"}
 MODES = ("off", "text", "tools")
 REQUIREMENTS = ("Failover needs Auto mode, auto-refresh, an enabled quota policy and shared history. "
                 "The manager checks that another account has quota before switching.")
@@ -25,8 +28,14 @@ def validate_stream(stream):
     return stream
 
 
+def validate_follow_up(mode):
+    if mode not in FOLLOW_UP_CHOICES:
+        raise ValueError("Choose queue or immediate for follow-up messages.")
+    return mode
+
+
 def _validated(values):
-    if (not isinstance(values, dict) or values.keys() - {"task_timeout_seconds", "stream"} != DEFAULTS.keys()
+    if (not isinstance(values, dict) or values.keys() - _OPTIONS != DEFAULTS.keys()
             or type(values["failover"]) is not bool or values["continuation"] not in MODES):
         raise ValueError("Invalid relay launch settings.")
     result = values.copy()
@@ -35,6 +44,8 @@ def _validated(values):
         result.pop("task_timeout_seconds", None)
     if validate_stream(result.get("stream", DEFAULT_STREAM)) == DEFAULT_STREAM:
         result.pop("stream", None)
+    if validate_follow_up(result.get("follow_up", DEFAULT_FOLLOW_UP)) == DEFAULT_FOLLOW_UP:
+        result.pop("follow_up", None)
     return result
 
 
@@ -45,7 +56,7 @@ def get_settings(state):
     except ValueError:
         return DEFAULTS.copy()
     options = state.get("relay_options", {})
-    if isinstance(options, dict) and options.keys() <= {"stream", "task_timeout_seconds"}:
+    if isinstance(options, dict) and options.keys() <= _OPTIONS:
         try:
             return _validated({**saved, **options})
         except ValueError:

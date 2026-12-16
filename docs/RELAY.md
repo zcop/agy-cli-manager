@@ -398,6 +398,41 @@ Displaying an update cannot run or approve a tool. Print and JSON output
 keep their usual format. Long tool results and command lists can slow the
 display and fill the frontend history sooner.
 
+### Follow-ups
+
+In **Relay settings** (`L`), choose how to send a message while AGY works.
+Press `S` to save. The choice applies to new interactive chats.
+
+- **Unchecked** (default). AGY queues messages in the frontend. Press Up to
+  edit a queued message before the current reply finishes.
+- **Send follow-ups immediately**. Start typing plain text during a task.
+  In **Send now**, press Enter to send it directly to the running backend
+  or Esc to cancel. AGY decides when to use it. It can combine the message
+  with a tool result in the same turn.
+
+Try it for one launch or save it for new chats.
+
+```bash
+agy-cli-manager relay run --follow-up immediate
+agy-cli-manager relay settings --follow-up immediate
+```
+
+Use `--follow-up queue` to return to the editable queue. Immediate mode
+uses [ACP approvals](#tool-approvals) in a foreground Linux terminal.
+Resume manually after failover. Your saved automatic resume choice still
+applies when you return to Queue.
+
+Only **Send now** bypasses the frontend queue. It accepts one line of text
+up to 2,048 UTF-8 bytes. Direct messages skip the frontend transcript.
+Commands starting with `/`, `!` or `@`, attachments and existing drafts
+stay with AGY's editor. Opening a native menu can keep typing in that
+editor for the rest of the task. Immediate also asks AGY to release queued
+messages as soon as it can. AGY may wait until the reply ends.
+
+If the task ends or asks for approval, the input box closes. Unsent drafts
+are discarded. If delivery is unclear, check the conversation before
+retrying. The manager never resends the message automatically.
+
 ### Task time limit
 
 **Unlimited** is the default. After a minute without a visible update,
@@ -583,8 +618,8 @@ over the chat. Read the exact operation and scroll to the end. Tab selects
 Esc cancels. Either choice returns you to the chat. Ordinary questions
 still appear in AGY.
 
-The manager passes terminal input and output through to AGY during chat.
-During review it takes over the keyboard and screen. A private connection
+The manager takes over the keyboard and screen for review and for
+[immediate follow-ups](#follow-ups). A private connection
 delivers your choice to the waiting worker. Chat text cannot approve a tool.
 Review details may contain sensitive arguments.
 

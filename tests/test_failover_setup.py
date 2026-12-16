@@ -94,6 +94,17 @@ class FailoverSetupTests(unittest.TestCase):
         manager.save_state(self.paths, state)
         return state
 
+    def test_immediate_followups_keep_automatic_resume_for_queued_chats_only(self):
+        state = self.profiles()
+        state["relay_options"] = {"follow_up": "immediate"}
+        manager.save_state(self.paths, state)
+        result = configure(self.paths, "balanced", apply=True)
+        self.assertTrue(result["applied"])
+        self.assertIn("Immediate follow-ups require manual resume.", "\n".join(summary(result)))
+        saved = manager.load_state(self.paths)
+        self.assertEqual(saved["relay_options"], {"follow_up": "immediate"})
+        self.assertEqual(saved["relay_settings"], dict(failover=True, continuation="text"))
+
     def test_changing_failover_preset_preserves_task_limit_and_chat_stream(self):
         state = self.profiles()
         state["relay_settings"] = dict(failover=False, continuation="off", task_timeout_seconds=1200)

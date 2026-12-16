@@ -410,6 +410,12 @@ to list commands.
 Press `L` in the dashboard to choose a [chat stream](docs/RELAY.md#chat-stream)
 or set a [task time limit](docs/RELAY.md#task-time-limit).
 Tasks and approvals can wait indefinitely by default.
+
+By default you can edit queued messages. To send a [follow-up](docs/RELAY.md#follow-ups)
+during a task, press `L`, check **Send follow-ups immediately** and save with `S`.
+Open a new chat. Type while AGY works, then press Enter in **Send now**.
+This mode requires manual resume after failover.
+
 For approvals in the same terminal, run `agy-cli-manager relay run --decisions`.
 Review the operation, use Tab to select **Allow once**, then press Enter.
 Esc cancels. See [tool approvals](docs/RELAY.md#tool-approvals) for the dashboard fallback.

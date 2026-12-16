@@ -94,6 +94,14 @@ No service, firewall change, shell hook or sudo request is part of relay run."""
 IDLE_CHATS = "Idle and finished chats wait for your next message."
 TOOL_WARNING = "AGY may repeat an action. Recommended only for tasks safe to repeat."
 TASK_TIMEOUT_HELP = "Limit work per prompt in seconds. Use 0 for no limit. The clock pauses for questions and approvals."
+FOLLOW_UP_LABELS = {"queue": "Queue", "immediate": "Send immediately"}
+FOLLOW_UP_WARNING = "Immediate uses ACP for approvals. Resume manually after failover."
+FOLLOW_UP_QUEUE = "Edit queued messages while AGY works. AGY sends them when the task ends."
+FOLLOW_UP_IMMEDIATE = ("While AGY works, type to open Send now. Press Enter to send plain text. "
+                       "AGY decides when to use it.")
+FOLLOW_UP_HELP = ("Interactive chats only. Queue (default) keeps follow-ups editable until the task ends. "
+                  "Immediate sends plain text to the running task in this terminal. "
+                  f"AGY decides when to use it. {FOLLOW_UP_WARNING}")
 STREAM_DESCRIPTIONS = {
     "compact": "Compact shows replies and tool labels.",
     "chat": "Chat adds brief tool details like file names and hides diagnostics.",
@@ -250,6 +258,7 @@ def build_parser() -> argparse.ArgumentParser:
     _resume_arguments(relay_settings)
     relay_settings.add_argument("--task-timeout-seconds", type=int, metavar="N", help=TASK_TIMEOUT_HELP)
     relay_settings.add_argument("--stream", choices=STREAM_CHOICES, help=STREAM_HELP)
+    relay_settings.add_argument("--follow-up", choices=tuple(FOLLOW_UP_LABELS), help=FOLLOW_UP_HELP)
     relay_settings.add_argument("--reset", action="store_true", help="Restore defaults and turn off failover")
     relay_settings.add_argument("--json", action="store_true", help="Print saved defaults as JSON")
     graceful = relay_commands.add_parser(
@@ -285,6 +294,8 @@ def build_parser() -> argparse.ArgumentParser:
                            help="Override the saved limit for this launch. " + TASK_TIMEOUT_HELP)
     relay_run.add_argument("--stream", choices=STREAM_CHOICES,
                            help="Override the saved chat stream for this launch. " + STREAM_HELP)
+    relay_run.add_argument("--follow-up", choices=tuple(FOLLOW_UP_LABELS),
+                           help="Override the saved follow-up setting for this launch. " + FOLLOW_UP_HELP)
     relay_run.add_argument("--failover", action=argparse.BooleanOptionalAction,
                            help="Override the saved failover setting for this launch (default off)")
     _resume_arguments(relay_run)
@@ -2169,17 +2180,25 @@ def _dashboard_relay_action(stdscr, paths, key) -> str:
     values = settings.get_settings(state)
     active = state.get("active")
     stream = values.get("stream", settings.DEFAULT_STREAM)
+    follow_up = values.get("follow_up", settings.DEFAULT_FOLLOW_UP)
     rows = [
         ("Project folder   " + str(Path.cwd()), "label"),
         ("Active account   " + active, "active") if active else
         ("No active account. Use Accounts to sign in or activate a profile before sending prompts.", "warn"),
+        ("Follow-ups       " + FOLLOW_UP_LABELS[follow_up], "info"),
+    ]
+    if follow_up == "immediate":
+        rows.append((FOLLOW_UP_WARNING, "warn"))
+    rows.extend([
         ("Quota failover   " + ("On, requires an eligible standby" if values["failover"] else "Off"), "info"),
         ("Task time limit  " + _task_limit_label(values.get("task_timeout_seconds", 0)), "info"),
         ("Chat stream      " + stream.capitalize(), "info"),
         ("", "muted"),
-    ]
+    ])
     if stream in STREAM_WARNINGS:
         rows.append((STREAM_WARNINGS[stream], "warn"))
+    if follow_up == "immediate":
+        rows.append((FOLLOW_UP_IMMEDIATE, "info"))
     rows.extend([
         ("Use a trusted folder. AGY can run tools, edit files and send project context to Google.", "warn"),
         ("Enter /quit in AGY to return to this dashboard.", "info"),
@@ -2204,8 +2223,10 @@ def _relay_settings_dashboard(stdscr, paths) -> str:
     from agy_cli_manager.relay import settings
 
     saved = settings.configure(paths)
-    original = {"task_timeout_seconds": 0, "stream": settings.DEFAULT_STREAM, **saved}
+    original = {"task_timeout_seconds": 0, "stream": settings.DEFAULT_STREAM,
+                "follow_up": settings.DEFAULT_FOLLOW_UP, **saved}
     stream = original["stream"]
+    immediate = original["follow_up"] == "immediate"
     timeout = original["task_timeout_seconds"]
     limits = sorted({0, 300, 900, 1800, 3600, 7200, 14400, timeout})
     enabled = original["failover"]
@@ -2214,7 +2235,9 @@ def _relay_settings_dashboard(stdscr, paths) -> str:
     selected = 0
     while True:
         mode = ("tools" if include_tools else "text") if automatic else "off"
-        draft = {"failover": enabled, "continuation": mode, "task_timeout_seconds": timeout, "stream": stream}
+        # Keep the saved resume preference for future chats using Queue.
+        draft = {"failover": enabled, "continuation": mode, "task_timeout_seconds": timeout, "stream": stream,
+                 "follow_up": "immediate" if immediate else "queue"}
         height, width = stdscr.getmaxyx()
         stdscr.erase()
         title = "Relay Settings | New sessions" + (" | Unsaved" if draft != original else "")
@@ -2222,13 +2245,15 @@ def _relay_settings_dashboard(stdscr, paths) -> str:
         failover = "Failover        " + ("ON" if enabled else "OFF")
         if width >= 65:
             failover += "    Switch on a verified AGY quota error"
-        if width >= 64:
+        if immediate:
+            action = "Manual resume (ACP)"
+        elif width >= 64:
             manual, auto = ("( )", "(*)") if automatic else ("(*)", "( )")
             action = f"{manual} Manual resume    {auto} Automatic resume"
         else:
             action = "Automatic resume" if automatic else "Manual resume"
         fields = [failover, f"After failover  {action}"]
-        if automatic:
+        if automatic and not immediate:
             fields.append(f"  [{'x' if include_tools else ' '}] Include tasks that used tools")
         timeout_row = len(fields)
         fields.append("Task time limit " + _task_limit_label(timeout))
@@ -2245,20 +2270,27 @@ def _relay_settings_dashboard(stdscr, paths) -> str:
             fields.append(stream_label[:-1])
         else:
             fields.append(stream_label + stream.capitalize())
+        follow_up_row = len(fields)
+        fields.append(f"[{'x' if immediate else ' '}] Send follow-ups immediately")
         for i, label in enumerate(fields):
             mark = ">" if selected == i else " "
             _safe_addstr(stdscr, 2 + i, 0, f"{mark} {label}",
                          _severity_attr("selected" if selected == i else "info"))
 
-        if selected == stream_row:
+        if selected == follow_up_row:
+            tips = ([FOLLOW_UP_WARNING, FOLLOW_UP_IMMEDIATE] if immediate else
+                    [FOLLOW_UP_QUEUE, "Check to send plain text during the task.", FOLLOW_UP_WARNING])
+        elif selected == stream_row:
             tips = _stream_details(stream)
             tips.append("Print and JSON output stay unchanged.")
         elif selected == timeout_row:
             tips = ["Left/Right changes the time allowed for each prompt.",
                     "The clock pauses for questions and approvals.",
                     "At the limit, the relay stops the task. Review any tool actions before retrying."]
+        elif selected == 1 and immediate:
+            tips = [FOLLOW_UP_WARNING, "Turn off immediate follow-ups to change resume settings."]
         else:
-            tips = _resume_details(mode)
+            tips = _resume_details("off" if immediate else mode)
             if not enabled:
                 tips.insert(0, "Resume choices apply only during failover.")
             else:
@@ -2266,9 +2298,9 @@ def _relay_settings_dashboard(stdscr, paths) -> str:
             tips.extend(["", settings.REQUIREMENTS])
         tips.append("Open chats keep their settings.")
         buttons = (("[D Defaults]", ord("d")), ("[S Save]", ord("s")), ("[Esc Cancel]", 27))
-        y = 3 + len(fields)
+        y = len(fields) + (3 if height > 14 else 2)
         for tip in tips:
-            style = "warn" if tip == TOOL_WARNING or tip in STREAM_WARNINGS.values() else "muted"
+            style = "warn" if tip in (TOOL_WARNING, FOLLOW_UP_WARNING) or tip in STREAM_WARNINGS.values() else "muted"
             for line in textwrap.wrap(tip, max(1, width - 1)) or [""]:
                 if y >= height - 1:
                     break
@@ -2297,7 +2329,7 @@ def _relay_settings_dashboard(stdscr, paths) -> str:
                 if selected == stream_row and stream_targets:
                     stream = next((name for name, area in stream_targets.items() if x in area), stream)
                     continue
-                if selected == 1 and width >= 64 and x >= 18:
+                if selected == 1 and not immediate and width >= 64 and x >= 18:
                     key = curses.KEY_RIGHT if x >= 2 + fields[1].rindex("(") else curses.KEY_LEFT
             else:
                 continue
@@ -2311,7 +2343,14 @@ def _relay_settings_dashboard(stdscr, paths) -> str:
             if selected == 0:
                 enabled = not enabled
             elif selected == 1:
-                automatic = not automatic if key == ord(" ") else key == curses.KEY_RIGHT
+                if not immediate:
+                    automatic = not automatic if key == ord(" ") else key == curses.KEY_RIGHT
+            elif selected == follow_up_row:
+                new_value = not immediate if key == ord(" ") else key == curses.KEY_RIGHT
+                # The tool-work option appears only when automatic resume is available.
+                if automatic and new_value != immediate:
+                    selected += -1 if new_value else 1
+                immediate = new_value
             elif selected == stream_row:
                 step = -1 if key == curses.KEY_LEFT else 1
                 stream = STREAM_CHOICES[(STREAM_CHOICES.index(stream) + step) % len(STREAM_CHOICES)]
@@ -2326,6 +2365,7 @@ def _relay_settings_dashboard(stdscr, paths) -> str:
             include_tools = settings.DEFAULTS["continuation"] == "tools"
             timeout = 0
             stream = settings.DEFAULT_STREAM
+            immediate = settings.DEFAULT_FOLLOW_UP == "immediate"
             selected = 0
         elif key in (ord("s"), ord("S")):
             if draft == original:
@@ -3370,6 +3410,8 @@ def main() -> int:
                     changes["task_timeout_seconds"] = args.task_timeout_seconds
                 if args.stream is not None:
                     changes["stream"] = args.stream
+                if args.follow_up is not None:
+                    changes["follow_up"] = args.follow_up
                 mode = _resume_mode(args)
                 if mode is not None:
                     changes["continuation"] = mode
@@ -3383,6 +3425,14 @@ def main() -> int:
                     print("Chat stream    ", stream.capitalize())
                     for line in _stream_details(stream):
                         print("  " + line)
+                    follow_up = values.get("follow_up", settings.DEFAULT_FOLLOW_UP)
+                    print("Follow-ups     ", FOLLOW_UP_LABELS[follow_up])
+                    if follow_up == "immediate":
+                        print("  " + FOLLOW_UP_IMMEDIATE)
+                        print("  " + FOLLOW_UP_WARNING)
+                        mode = "off"
+                    else:
+                        print("  " + FOLLOW_UP_QUEUE)
                     print("Task time limit", _task_limit_label(values.get("task_timeout_seconds", 0)))
                     print("  The clock pauses for questions and approvals.\n")
                     print("Failover       ", "on" if values["failover"] else "off")
@@ -3511,6 +3561,8 @@ def main() -> int:
                 options["task_timeout_seconds"] = args.task_timeout_seconds
             if args.stream is not None:
                 options["stream"] = args.stream
+            if args.follow_up is not None:
+                options["follow_up"] = args.follow_up
             return run_relay(forwarded[1:] if forwarded[:1] == ["--"] else forwarded, root=paths.root, **options)
         if args.command is None:
             if not get_features(paths)["dashboard"]:

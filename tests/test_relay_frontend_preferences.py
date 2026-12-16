@@ -56,6 +56,18 @@ class AppearanceTests(unittest.TestCase):
                 (other / "settings.json").write_text('{"colorScheme":"light"}')
         self.assertEqual(json.loads(self.saved.read_text())["colorScheme"], "light")
 
+    def test_immediate_native_queue_preference_applies_only_to_this_launch(self):
+        with frontend_preferences.track(self.root, self.folder, immediate=True) as capture:
+            self.assertEqual(json.loads(self.settings.read_text()), {"queuedMessages": "send-immediately"})
+            self.assertFalse(capture())
+            self.status.write_text('{"enterpriseOnboardingComplete":true}')
+            self.assertTrue(capture())
+        self.assertEqual(json.loads(self.saved.read_text()), {"enterpriseOnboardingComplete": True})
+        other = self.root / "queued"
+        other.mkdir()
+        with frontend_preferences.track(self.root, other):
+            self.assertEqual(json.loads((other / "settings.json").read_text()), {})
+
     def test_ignore_links_malformed_or_partial_writes_and_keep_default_scheme(self):
         with frontend_preferences.track(self.root, self.folder) as capture:
             self.status.write_text('{"enterpriseOnboardingComplete":true}')

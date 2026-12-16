@@ -332,6 +332,60 @@ for line in sys.stdin:
             self.assertEqual(choose.call_count, 2)
             self.assertFalse(list((self.root / "relay/confirm").glob("*")))
 
+    def test_launcher_follow_up_joins_the_running_backend_turn(self):
+        from agy_cli_manager.relay import follow_up_dialog, local_terminal
+
+        _, state, worker, config, ask = self.relay_setup()
+        worker.decisions = True
+        worker.follow_up = "immediate"
+        self.binary.write_text(f"""#!{sys.executable}
+import json, sys
+from uuid import uuid4
+sid = str(uuid4())
+def send(**data):
+    print(json.dumps(data), flush=True)
+for line in sys.stdin:
+    first = json.loads(line)
+    if first["method"] != "session/prompt":
+        send(id=first["id"], result=dict(sessionId=sid))
+        continue
+    second = json.loads(sys.stdin.readline())
+    assert second["method"] == "session/prompt"
+    assert first["params"]["sessionId"] == second["params"]["sessionId"] == sid
+    send(id=first["id"], result=dict(stopReason="end_turn"))
+    text = " + ".join(req["params"]["prompt"][0]["text"] for req in (first, second))
+    send(method="session/update", params=dict(sessionId=sid, update=dict(
+        sessionUpdate="agent_message_chunk", content=dict(type="text", text=text))))
+    send(id=second["id"], result=dict(stopReason="end_turn"))
+""")
+        host, relay = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        config["review_fd"] = relay.fileno()
+        terminal = local_terminal.Terminal.__new__(local_terminal.Terminal)
+        terminal.immediate, terminal.receiver = True, host
+        terminal.resize = terminal._display = Mock()
+        terminal._read_output = Mock(return_value=b"")
+        self.addCleanup(terminal._close_input)
+        frontend = Mock()
+        frontend.poll.return_value = None
+
+        def compose(first_char, active, deliver):
+            self.assertTrue(active())
+            self.assertEqual(deliver(first_char + "econd"), "sent")
+
+        with (host, relay, closing(server._relay_hosts(self.root, worker, **config)) as hosts,
+              ThreadPoolExecutor(1) as pool, patch.object(local_terminal, "_foreground", return_value=True),
+              patch.object(local_terminal.tty, "setraw"), patch.object(follow_up_dialog, "compose", compose)):
+            next(hosts)
+            future = pool.submit(ask, "first")
+            self.assertTrue(select.select([host], [], [], 3)[0])
+            terminal._review(frontend)
+            self.assertFalse(future.done())
+            terminal._compose(frontend, "s")
+            self.assertEqual(future.result(timeout=3), [{"delta": "first + second"}, {"final": ""}])
+            row, = sessions.list_sessions(state / "sessions.sqlite")
+            self.assertEqual(row["completed_turns"], 1)
+            self.assertFalse(row["pending_request"])
+
     def test_open_frontend_can_select_a_replacement_accounts_model(self):
         _, state, worker, config, ask = self.relay_setup()
         worker.model_ids = ("original-high",)

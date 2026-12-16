@@ -209,6 +209,7 @@ class ManagedWorker:
     model_ids: tuple[str, ...] = ()
     task_timeout_seconds: int = 0
     stream: str = settings.DEFAULT_STREAM
+    follow_up: str = settings.DEFAULT_FOLLOW_UP
 
     def active_models(self, refresh=False):
         try:
@@ -616,6 +617,7 @@ def _request_server(path, root, worker, aliases, choices, show_notices, initial_
         if isinstance(worker, ManagedWorker) and worker.decisions:
             worker.persistent = ACPWorker(root, registration, idle_seconds=worker.idle_seconds)
             worker.persistent.local_review = local_review
+            worker.persistent.follow_up = worker.follow_up
         elif isinstance(worker, ManagedWorker) and worker.idle_seconds:
             worker.persistent = PersistentWorker(root, registration, idle_seconds=worker.idle_seconds)
         relay.registration = registration
@@ -700,7 +702,7 @@ def _relay_process(root, worker, **config):
     # backend workers. A replacement receives the listener, never active IPC.
     config.update(root=str(root), binary=str(worker.binary), options=dict(
         failover=worker.failover, idle_seconds=worker.idle_seconds, decisions=worker.decisions,
-        task_timeout_seconds=worker.task_timeout_seconds, stream=worker.stream,
+        task_timeout_seconds=worker.task_timeout_seconds, stream=worker.stream, follow_up=worker.follow_up,
         continuation_mode=worker.continuation_mode, catalog_account=worker.catalog_account,
         model_ids=worker.model_ids))
     command = [sys.executable, "-I", "-S", "-B", "-c",
@@ -835,6 +837,12 @@ def _run_frontend(cmd, hosts, *, first_setup=None, terminal=None):
                 frontend.wait()
 
 
+def _interactive_chat(args):
+    return (not (args and args[0] in ("acp", "models", "help", "version")) and
+            not any(name in ("p", "print", "prompt", "input-format", "output-format", "h", "help", "version")
+                    for name, _ in commands.launch_options(args)))
+
+
 def run(binary, root, args, worker, *, keep_titles=False):
     choices = commands.launch_choices(args)
     if not binary or not Path(binary).is_file():
@@ -842,8 +850,7 @@ def run(binary, root, args, worker, *, keep_titles=False):
     if not sys.platform.startswith("linux") or not Path("/usr/bin/bwrap").is_file():
         raise ValueError("Relay mode requires Linux and /usr/bin/bwrap.")
     # Preserve exact replies for print mode and structured integrations.
-    show_notices = not any(name in ("p", "print", "prompt", "input-format", "output-format")
-                           for name, _ in commands.launch_options(args))
+    show_notices = _interactive_chat(args)
     paths = build_paths(root)
     snapshot = (_frontend_models(paths, Path(binary), args, show_notices)
                 if isinstance(worker, ManagedWorker) else None)
@@ -893,6 +900,12 @@ def run(binary, root, args, worker, *, keep_titles=False):
                 root, worker, path=path, aliases=aliases, choices=choices,
                 review_fd=terminal.sender.fileno() if terminal else None,
                 show_notices=show_notices, initial_titles=initial_titles)) as hosts:
+            if own_terminal and worker.follow_up == "immediate":
+                if terminal is None or not terminal.enable_immediate():
+                    raise ValueError("Immediate follow-ups require a foreground terminal. "
+                                     "Use agy-cli-manager relay run --follow-up queue.")
+                print("Immediate follow-ups · Type while AGY works to open the manager input box. "
+                      "Enter sends directly to AGY. Resume manually after a switch.", file=sys.stderr, flush=True)
             args = commands.frontend_args(args, model_ids=worker.model_ids if snapshot else ())
             cmd = sandbox_command(binary, ("frontend.py", "translator.py", "isolation.py",
                                            "frontend_log.py", "picker.py", "titles.py"))
@@ -915,7 +928,8 @@ def run(binary, root, args, worker, *, keep_titles=False):
                 # A fallback /work confirmation cannot identify the host folder.
                 project_path = directory if can_mirror(directory) else None
                 with frontend_preferences.track(root, (profile / CONVERSATIONS).parent,
-                                                workspace=state, project=project_path) as first_setup:
+                                                workspace=state, project=project_path,
+                                                immediate=worker.follow_up == "immediate") as first_setup:
                     code = _run_frontend(cmd, hosts, first_setup=first_setup, **terminal_options)
             else:
                 code = _run_frontend(cmd, hosts, **terminal_options)
@@ -925,7 +939,7 @@ def run(binary, root, args, worker, *, keep_titles=False):
 
 
 def main(args, *, root=None, failover=None, worker_idle_seconds=300, decisions=False, keep_titles=False,
-         continuation_mode=None, task_timeout_seconds=None, stream=None):
+         continuation_mode=None, task_timeout_seconds=None, stream=None, follow_up=None):
     # Reject unsupported options before reading any profile or resolving AGY.
     # Direct callers of run() also enter through the same argument check.
     commands.launch_choices(args)
@@ -936,6 +950,16 @@ def main(args, *, root=None, failover=None, worker_idle_seconds=300, decisions=F
     if stream is None:
         stream = defaults.get("stream", settings.DEFAULT_STREAM)
     settings.validate_stream(stream)
+    if follow_up is None:
+        follow_up = defaults.get("follow_up", settings.DEFAULT_FOLLOW_UP)
+    settings.validate_follow_up(follow_up)
+    if not _interactive_chat(args):
+        follow_up = settings.DEFAULT_FOLLOW_UP
+    if follow_up == "immediate":
+        decisions = True
+        if continuation_mode not in (None, "off"):
+            raise ValueError("Immediate follow-ups require manual resume. Use --continuation manual "
+                             "or --follow-up queue.")
     if task_timeout_seconds is None:
         task_timeout_seconds = defaults.get("task_timeout_seconds", 0)
     settings.validate_task_timeout(task_timeout_seconds)
@@ -965,7 +989,7 @@ def main(args, *, root=None, failover=None, worker_idle_seconds=300, decisions=F
             worker_idle_seconds = 0
         worker = ManagedWorker(binary, root, failover, worker_idle_seconds, decisions=decisions,
                                continuation_mode=continuation_mode, task_timeout_seconds=task_timeout_seconds,
-                               stream=stream)
+                               stream=stream, follow_up=follow_up)
         return run(binary, root, args, worker, keep_titles=keep_titles)
     finally:
         os.umask(previous_mask)
