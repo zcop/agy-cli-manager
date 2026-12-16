@@ -14,6 +14,8 @@ class QuestionPaused(ValueError):
 
 
 class ACPWorker(PersistentWorker):
+    local_review = None
+
     def _arguments(self, command, previous):
         self.sequence = 0
         self.model = command[command.index("--model") + 1] if "--model" in command else None
@@ -103,10 +105,13 @@ class ACPWorker(PersistentWorker):
                         self._progress("permission")
                         # Both the picker and the separate host confirmation are
                         # human decisions. Neither consumes the task time limit.
-                        with timer.pause():
+                        # The local dialog leaves the same frontend response
+                        # open, so the result can finish the original tool line.
+                        with timer.pause(picker=self.local_review is None):
                             decision = decisions.permission(peer, self.root, call, None, self._progress,
                                                             stop=stop, proc=self.proc, on_cancel=cancelled,
-                                                            retry_unrecognized=interactive)
+                                                            retry_unrecognized=interactive,
+                                                            local_review=self.local_review)
                         self._progress("tool" if decision == "allow_once" else "generating")
                         if decision == "reject_once":
                             cancelled("Permission denied in chat.")

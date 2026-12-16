@@ -107,7 +107,7 @@ class TurnTimer:
             raise subprocess.TimeoutExpired("agy", self.timeout)
 
     @contextmanager
-    def pause(self):
+    def pause(self, *, picker=True):
         self.check()
         start = monotonic()
         try:
@@ -118,7 +118,7 @@ class TurnTimer:
             self.started += now - start
             if self.deadline is not None:
                 self.deadline += now - start
-            if self.progress:
+            if self.progress and picker:
                 self.progress.after_decision()
             self.reset_wait(now)
 

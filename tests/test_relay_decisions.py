@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import select
 import socket
 import sys
 import tempfile
@@ -104,6 +105,122 @@ class DecisionTests(unittest.TestCase):
         self.assertIn("preview", question["question"])
         self.assertEqual(future.result(), "reject_once")
         self.assertFalse(list((self.root / "relay/confirm").iterdir()))
+
+    def local_channel(self, host):
+        host.settimeout(2)
+        marker, descriptors, flags, _ = socket.recv_fds(host, 1, 1)
+        self.assertEqual((marker, len(descriptors)), (b"R", 1))
+        self.assertFalse(flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC))
+        client = socket.socket(fileno=descriptors[0])
+        client.set_inheritable(False)
+        client.settimeout(2)
+        return client
+
+    def test_local_review_bypasses_frontend_and_dashboard_and_requires_explicit_true(self):
+        relay, host = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        with relay, host:
+            for choice in (True, False, 1, "ALLOW"):
+                with self.subTest(choice=choice):
+                    progress = Mock()
+                    pending = self.pool.submit(decisions.permission, self.peer, self.root, CALL,
+                                               monotonic() + 3, progress, local_review=relay)
+                    with self.local_channel(host) as client:
+                        progress.assert_called_once_with("review")
+                        self.assertFalse((self.root / "relay/confirm").exists())
+                        self.assertFalse(select.select([self.front], [], [], 0)[0])
+                        choose = Mock(return_value=choice)
+                        self.assertIs(decisions.review_local(client, choose), choice is True)
+                        choose.assert_called_once()
+                        self.assertEqual(json.loads(choose.call_args.args[0]),
+                                         {"tool": CALL["name"], "arguments": CALL["rawInput"]})
+                        expected = "allow_once" if choice is True else "cancelled"
+                        self.assertEqual(pending.result(timeout=2), expected)
+                        self.assertEqual(client.recv(1), b"")
+        self.assertFalse(select.select([self.front], [], [], 0)[0])
+
+    def test_local_acp_review_keeps_questions_in_chat_and_pauses_the_task_limit(self):
+        relay, host = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        with (relay, host, runtime.Registration(self.root).active() as reg,
+              patch.object(stream, "monotonic", return_value=10) as clock):
+            worker = ACPWorker(self.root, reg, idle_seconds=0)
+            self.addCleanup(worker.close)
+            worker.local_review = relay
+            turn = Mock(request=str(uuid4()), stop=None)
+            pending = self.pool.submit(worker.run, [self.fake_acp()], "demo", None,
+                                       {"HOME": str(self.root), "PHASE": "review"}, timeout=30,
+                                       peer=self.peer, turn=turn)
+            self.assertEqual(self.send("A1: Green")["options"], ["Blue", "Green"])
+            with self.local_channel(host) as client:
+                active, = runtime.workers(self.root)
+                self.assertEqual(active["phase"], "review")
+                self.assertNotIn("confirmation_id", active)
+                self.assertNotIn("preview", reg.info.read_text())
+                self.assertFalse(select.select([self.front], [], [], 0)[0])
+                clock.return_value += 43200
+                self.assertTrue(decisions.review_local(client, lambda _: True))
+            self.assertEqual(pending.result(timeout=2)[1], "Turn complete.")
+            self.assertEqual(runtime.workers(self.root), [])
+
+    def test_local_review_rejects_ambiguous_or_unrelated_approval_and_lost_reviewer(self):
+        relay, host = socket.socketpair()
+        with relay, host:
+            previous = None
+            for issue in ("disconnect", "stale", "extra", "duplicate"):
+                with self.subTest(issue=issue):
+                    pending = self.pool.submit(decisions.permission, self.peer, self.root, CALL,
+                                               monotonic() + 3, local_review=relay)
+                    with self.local_channel(host) as client:
+                        key = decisions._line(client, monotonic() + 2)["id"]
+                        self.assertNotEqual(previous, key)
+                        if issue == "stale":
+                            decisions._send(client, {"allow": previous})
+                        elif issue == "extra":
+                            decisions._send(client, {"allow": key, "extra": True})
+                        elif issue == "duplicate":
+                            client.sendall(b'{"allow":null,"allow":"' + key.encode() + b'"}\n')
+                        previous = key
+                    self.assertEqual(pending.result(timeout=2), "cancelled")
+            self.assertEqual(decisions.permission(self.peer, self.root, CALL, 0, local_review=relay), "cancelled")
+            self.assertFalse(select.select([self.front, host], [], [], 0)[0])
+            self.assertFalse((self.root / "relay/confirm").exists())
+
+    def test_local_review_ignores_frontend_grant_and_invalidates_late_host_reply(self):
+        for issue, error in (("frontend", ConnectionAbortedError), ("switch", coordination.SwitchInterrupted),
+                             ("exit", WorkerFailure)):
+            relay, host = socket.socketpair()
+            stop, trigger = socket.socketpair()
+            peer, front = socket.socketpair()
+            worker = Mock()
+            worker.poll.return_value = None
+            with self.subTest(issue=issue), relay, host, stop, trigger, peer, front:
+                pending = self.pool.submit(decisions.permission, peer, self.root, CALL, None,
+                                           local_review=relay, stop=stop, proc=worker)
+                with self.local_channel(host) as client:
+                    key = decisions._line(client, monotonic() + 2)["id"]
+                    if issue == "frontend":
+                        # Even a correct UUID on the chat socket cannot approve.
+                        decisions._send(front, {"allow": key})
+                    elif issue == "switch":
+                        trigger.sendall(b"switch")
+                    else:
+                        worker.poll.return_value = 1
+                    with self.assertRaises(error):
+                        pending.result(timeout=2)
+                    self.assertEqual(client.recv(1), b"")
+
+    def test_local_reviewer_rejects_malformed_requests_before_display(self):
+        choose = Mock(return_value=True)
+        key = str(uuid4())
+        for request in ({"id": "unknown", "operation": "preview"},
+                        {"id": key, "operation": "preview\x1b[2J"},
+                        {"id": key, "operation": "preview", "extra": True}):
+            relay, host = socket.socketpair()
+            with relay, host:
+                decisions._send(relay, request)
+                with self.assertRaises(ValueError):
+                    decisions.review_local(host, choose)
+                self.assertFalse(select.select([relay], [], [], 0)[0])
+        choose.assert_not_called()
 
     def test_permission_padding_only_reaches_the_independent_review(self):
         for answer in ("A1:  Review\u00a0in manager", " A1:\tReview in manager  "):

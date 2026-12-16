@@ -277,7 +277,8 @@ def build_parser() -> argparse.ArgumentParser:
     approval = relay_commands.add_parser("confirm", help="Review a pending one-time backend permission")
     approval.add_argument("request_id")
     relay_run.add_argument("--titles", action="store_true", help="Remember frontend titles in local workspace history")
-    relay_run.add_argument("--decisions", action="store_true", help="Use experimental ACP decisions and inline PNG/JPEG forwarding")
+    relay_run.add_argument("--decisions", action="store_true",
+                           help="Review tool requests in this terminal, answer questions and send inline PNG/JPEG images (experimental ACP)")
     relay_run.add_argument("--worker-idle-seconds", type=int, default=None,
                            help="Keep the backend warm between turns (default 300, 0 launches per turn)")
     relay_run.add_argument("--task-timeout-seconds", type=int, metavar="N",

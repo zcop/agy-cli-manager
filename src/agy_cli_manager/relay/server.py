@@ -600,7 +600,7 @@ def list_history(paths):
 
 @contextmanager
 def _request_server(path, root, worker, aliases, choices, show_notices, initial_titles, *,
-                    listener_fd=None, restart=None):
+                    listener_fd=None, restart=None, local_review=None):
     state = workspace_dir(root)
     database = state / "sessions.sqlite"
     if isinstance(worker, ManagedWorker):
@@ -615,6 +615,7 @@ def _request_server(path, root, worker, aliases, choices, show_notices, initial_
         registration.bind_frontend(path)
         if isinstance(worker, ManagedWorker) and worker.decisions:
             worker.persistent = ACPWorker(root, registration, idle_seconds=worker.idle_seconds)
+            worker.persistent.local_review = local_review
         elif isinstance(worker, ManagedWorker) and worker.idle_seconds:
             worker.persistent = PersistentWorker(root, registration, idle_seconds=worker.idle_seconds)
         relay.registration = registration
@@ -666,7 +667,12 @@ def _serve_child():
     config = json.loads(sys.stdin.buffer.readline())
     root = Path(config.pop("root"))
     worker = ManagedWorker(Path(config.pop("binary")), root, **config.pop("options"))
-    with _request_server(root=root, worker=worker, **config) as relay:
+    fd = config.pop("review_fd", None)
+    channel = socket.socket(fileno=fd) if fd is not None else None
+    if channel is not None:
+        channel.set_inheritable(False)
+    with (channel or nullcontext()), _request_server(
+            root=root, worker=worker, local_review=channel, **config) as relay:
         os.write(1, b"1")
         # EOF on the launcher's pipe ends the session after the frontend exits.
         while 0 not in select.select([0, relay], [], [])[0]:
@@ -675,6 +681,8 @@ def _serve_child():
 
 @contextmanager
 def _relay_process(root, worker, **config):
+    if config.get("review_fd") is None:
+        config.pop("review_fd", None)
     if not isinstance(worker, ManagedWorker):
         # In-process library callers can supply a custom Python callback.
         with _request_server(root=root, worker=worker, **config) as relay:
@@ -699,7 +707,7 @@ def _relay_process(root, worker, **config):
                "import sys; sys.path.insert(0, sys.argv[1]); "
                "from agy_cli_manager.relay.server import _serve_child; _serve_child()",
                str(Path(__file__).resolve().parents[2])]
-    fds = (config["listener_fd"],) if "listener_fd" in config else ()
+    fds = tuple(config[name] for name in ("listener_fd", "review_fd") if config.get(name) is not None)
     with start_worker(command, os.environ, stdin=subprocess.PIPE, stdout=subprocess.PIPE, pass_fds=fds) as proc:
         try:
             try:
@@ -786,14 +794,29 @@ def _offline_request(listener, hosts):
     return active
 
 
-def _run_frontend(cmd, hosts, *, first_setup=None):
+def _run_frontend(cmd, hosts, *, first_setup=None, terminal=None):
     host = next(hosts)
-    with subprocess.Popen(cmd, env={"PATH": "/usr/bin:/bin"}) as frontend:
+    launch = terminal.launch(cmd) if terminal else subprocess.Popen(cmd, env={"PATH": "/usr/bin:/bin"})
+    with launch as frontend:
+        next_capture = 0
         try:
             # Reap an unexpectedly stopped relay without writing over the TUI.
             while host is not None:
-                if first_setup and first_setup():
-                    first_setup = None
+                if first_setup and monotonic() >= next_capture:
+                    next_capture = monotonic() + .5
+                    if first_setup():
+                        first_setup = None
+                if terminal:
+                    terminal.pump(frontend)
+                    if frontend.poll() is not None:
+                        terminal.drain()
+                        return frontend.returncode
+                    if isinstance(host, socket.socket):
+                        if select.select([host], [], [], 0)[0]:
+                            host = _offline_request(host, hosts)
+                    elif host.poll() is not None:
+                        host = next(hosts, None)
+                    continue
                 if isinstance(host, socket.socket):
                     if frontend.poll() is not None:
                         return frontend.returncode
@@ -863,8 +886,13 @@ def run(binary, root, args, worker, *, keep_titles=False):
                 initial_titles = titles.prepare((profile / CONVERSATIONS).parent, database, aliases)
             except (OSError, sqlite3.Error) as exc:
                 raise ValueError("Could not prepare workspace titles. Retry without --titles.") from exc
-        with closing(_relay_hosts(root, worker, path=path, aliases=aliases, choices=choices,
-                                  show_notices=show_notices, initial_titles=initial_titles)) as hosts:
+        from .local_terminal import interactive
+
+        own_terminal = show_notices and isinstance(worker, ManagedWorker) and worker.decisions
+        with interactive(own_terminal) as terminal, closing(_relay_hosts(
+                root, worker, path=path, aliases=aliases, choices=choices,
+                review_fd=terminal.sender.fileno() if terminal else None,
+                show_notices=show_notices, initial_titles=initial_titles)) as hosts:
             args = commands.frontend_args(args, model_ids=worker.model_ids if snapshot else ())
             cmd = sandbox_command(binary, ("frontend.py", "translator.py", "isolation.py",
                                            "frontend_log.py", "picker.py", "titles.py"))
@@ -882,14 +910,15 @@ def run(binary, root, args, worker, *, keep_titles=False):
                         "--setenv", "HOME", "/home/frontend", "--setenv", "TERM", os.getenv("TERM", "xterm"),
                         *workspace_args(directory if snapshot else None), "--", "/usr/bin/python3", "-B",
                         "/app/frontend.py", *args])
+            terminal_options = {"terminal": terminal} if terminal else {}
             if snapshot:
                 # A fallback /work confirmation cannot identify the host folder.
                 project_path = directory if can_mirror(directory) else None
                 with frontend_preferences.track(root, (profile / CONVERSATIONS).parent,
                                                 workspace=state, project=project_path) as first_setup:
-                    code = _run_frontend(cmd, hosts, first_setup=first_setup)
+                    code = _run_frontend(cmd, hosts, first_setup=first_setup, **terminal_options)
             else:
-                code = _run_frontend(cmd, hosts)
+                code = _run_frontend(cmd, hosts, **terminal_options)
             if show_notices and code not in (0, 130, -signal.SIGINT):
                 print("\nThe AGY chat window closed unexpectedly.", RECOVERY, file=sys.stderr)
             return code

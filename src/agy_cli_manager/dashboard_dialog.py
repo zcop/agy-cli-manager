@@ -45,14 +45,17 @@ def footer_key(text, x):
     return None
 
 
-def show(screen, title, rows, style, *, action=None, refresh=None, cancel_first=False, operation=None):
+def show(screen, title, rows, style, *, action=None, refresh=None, cancel_first=False, operation=None, active=None):
     """Show an opaque dialog. Only explicit activation returns True."""
     buttons = (action, "Cancel") if action else (("Refresh", "Close") if refresh else ("Close",))
     focus = int(cancel_first or refresh is not None)
     offset = 0
     previous = None
     previous_page = 0
+    flush_input = active is not None
     while True:
+        if active is not None and not active():
+            return False
         height, width = screen.getmaxyx()
         if previous != (height, width):
             if previous:
@@ -96,6 +99,8 @@ def show(screen, title, rows, style, *, action=None, refresh=None, cancel_first=
                 try:
                     screen.addstr(top + row, left, text, attr)
                 except curses.error:
+                    if active is not None:
+                        raise  # An incomplete operation must never be approved.
                     # A resize or a wide character can exceed the last terminal cell.
                     pass
 
@@ -119,11 +124,16 @@ def show(screen, title, rows, style, *, action=None, refresh=None, cancel_first=
                 hits[index] = range(x, x + len(text))
                 x -= 1
         screen.refresh()
+        if flush_input:
+            # Ignore keystrokes meant for AGY before the host took the terminal.
+            curses.flushinp()
+            flush_input = False
         key = screen.getch()
-        if key in (27, curses.KEY_EXIT, ord("q"), ord("Q")):
+        if key in (27, curses.KEY_EXIT, ord("q"), ord("Q")) or (active is not None and key in (3, 4)):
             return False
         if key == -1:
-            time.sleep(.1)
+            if active is None:
+                time.sleep(.1)
             continue
         if key == curses.KEY_MOUSE:
             point = click()

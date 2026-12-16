@@ -14,6 +14,19 @@ from agy_cli_manager.relay.display import ChatStream
 
 
 class TurnTimerTests(unittest.TestCase):
+    def test_local_dialog_preserves_tool_line_but_frontend_picker_ends_it(self):
+        for picker in (True, False):
+            with self.subTest(picker=picker):
+                frames = []
+                chat = ChatStream(frames.append)
+                timer = stream.TurnTimer(progress=chat)
+                position = chat.action("Reading demo.txt")
+                with timer.pause(picker=picker):
+                    pass
+                chat.action("Reading demo.txt", "done", previous=position)
+                self.assertEqual("".join(frames).count("Reading demo.txt"), 2 if picker else 1)
+                self.assertTrue("".join(frames).endswith("Reading demo.txt · done\n"))
+
     def test_silent_worker_warns_once_and_can_finish_hours_later(self):
         proc = Mock()
         proc.poll.return_value = None

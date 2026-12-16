@@ -573,14 +573,28 @@ a picker. If AGY finishes without a reply, the relay shows a local notice.
 An empty answer alone cannot tell you whether a tool ran. Check what
 changed before retrying. The relay does not repeat the request.
 
-Use `agy-cli-manager relay run --decisions` for experimental approval and
-question forwarding. The frontend can display sensitive tool arguments.
-Resume interrupted tasks manually. AGY's approval events lack the step
-numbers the relay uses to verify saved progress.
+Use `agy-cli-manager relay run --decisions` for experimental approvals and
+questions. Resume interrupted tasks manually. AGY's approval events lack
+the step numbers the relay uses to verify saved progress.
+
+**In an interactive Linux terminal**, the manager opens a review dialog
+over the chat. Read the exact operation and scroll to the end. Tab selects
+**Allow once** and Enter confirms. **Cancel** is selected by default.
+Esc cancels. Either choice returns you to the chat. Ordinary questions
+still appear in AGY.
+
+The manager passes terminal input and output through to AGY during chat.
+During review it takes over the keyboard and screen. A private connection
+delivers your choice to the waiting worker. Chat text cannot approve a tool.
+Review details may contain sensitive arguments.
 
 You can leave a decision open. A graceful switch waits for it. Cancellation,
 a disconnect, worker failure or an immediate switch invalidates the request.
 An old approval cannot authorize a replacement worker.
+
+**Dashboard fallback.** If the manager cannot take over the terminal, AGY
+shows a permission picker instead. The spinner can keep moving while the
+worker waits for you.
 
 - **Deny** rejects once. Skipping a permission cancels it.
 - If the relay cannot read a selection, it asks once more. Choose **Review**

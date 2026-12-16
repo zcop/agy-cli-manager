@@ -3,6 +3,7 @@ from contextlib import closing
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import socket
 import subprocess
@@ -271,6 +272,65 @@ for line in sys.stdin:
 
         config = dict(path=path, aliases={}, choices={}, show_notices=True, initial_titles=None)
         return profile, state, worker, config, ask
+
+    def test_relay_child_routes_only_live_permissions_to_the_host_terminal(self):
+        from agy_cli_manager.relay import local_terminal, review_dialog
+
+        _, _, worker, config, ask = self.relay_setup()
+        worker.decisions = True
+        self.binary.write_text(f"""#!{sys.executable}
+import json, sys
+from uuid import uuid4
+sid = str(uuid4())
+def send(**data):
+    print(json.dumps(data), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    if req["method"] != "session/prompt":
+        send(id=req["id"], result=dict(sessionId=sid))
+        continue
+    call = dict(toolCallId="call", name="demo", rawInput=dict(file="private.txt"))
+    send(method="session/update", params=dict(sessionId=sid, update=dict(sessionUpdate="tool_call", **call)))
+    options = [dict(kind=k, optionId=k) for k in ("reject_once", "allow_once")]
+    send(method="session/request_permission", id=55,
+         params=dict(sessionId=sid, toolCall=call, options=options))
+    answer = json.loads(sys.stdin.readline())["result"]["outcome"]
+    text = answer.get("optionId", answer["outcome"])
+    send(method="session/update", params=dict(sessionId=sid, update=dict(
+         sessionUpdate="agent_message_chunk", content=dict(type="text", text=text))))
+    send(id=req["id"], result=dict(stopReason="end_turn"))
+""")
+        host, relay = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        config["review_fd"] = relay.fileno()
+        # Exercise the real launcher/relay fd boundary without driving any terminal.
+        terminal = local_terminal.Terminal.__new__(local_terminal.Terminal)
+        terminal.receiver = host
+        terminal.resize = Mock()
+        frontend = Mock()
+        frontend.poll.return_value = None
+        with (host, relay, closing(server._relay_hosts(self.root, worker, **config)) as hosts,
+              ThreadPoolExecutor(1) as pool, patch.object(local_terminal, "_foreground", return_value=True),
+              patch.object(local_terminal.termios, "tcflush"), patch.object(local_terminal.tty, "setraw"),
+              patch.object(review_dialog, "choose", side_effect=[True, False]) as choose):
+            proc = next(hosts)
+            for expected in ("allow_once", "cancelled"):
+                terminal.pending = b"unrelated typeahead"
+                future = pool.submit(ask, "demo")
+                self.assertTrue(select.select([host], [], [], 3)[0])
+                self.assertFalse(future.done())
+                terminal._review(frontend)
+                self.assertEqual(terminal.pending, b"")
+                self.assertIn("private.txt", choose.call_args.args[0])
+                frames = future.result(timeout=3)
+                if expected == "cancelled":
+                    self.assertIn("Relay restarted", frames.pop(0)["delta"])
+                self.assertEqual(frames, [{"delta": expected}, {"final": ""}])
+                if expected == "allow_once":
+                    proc.kill()
+                    proc.wait(timeout=3)
+                    proc = next(hosts)
+            self.assertEqual(choose.call_count, 2)
+            self.assertFalse(list((self.root / "relay/confirm").glob("*")))
 
     def test_open_frontend_can_select_a_replacement_accounts_model(self):
         _, state, worker, config, ask = self.relay_setup()

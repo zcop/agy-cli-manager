@@ -44,6 +44,13 @@ def check_active(peer, stop, proc):
         raise ConnectionAbortedError("Frontend closed")
 
 
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Ambiguous reply")
+    return fields
+
+
 def _line(channel, deadline, peer=None, *, stop=None, proc=None):
     data = bytearray()
     while len(data) <= 65536:
@@ -60,7 +67,7 @@ def _line(channel, deadline, peer=None, *, stop=None, proc=None):
         if b"\n" in data:
             if data.count(b"\n") != 1 or not data.endswith(b"\n"):
                 raise ValueError("Ambiguous reply")
-            return json.loads(data)
+            return json.loads(data, object_pairs_hook=_unique_fields)
     raise ValueError("Oversized reply")
 
 
@@ -110,7 +117,7 @@ def ask(peer, args, deadline, *, stop=None, proc=None):
 
 
 def permission(peer, root, call, deadline, progress=None, *, stop=None, proc=None,
-               on_cancel=None, retry_unrecognized=False):
+               on_cancel=None, retry_unrecognized=False, local_review=None):
     """Only explicit manager review can grant one-time approval."""
     def cancel(message):
         if on_cancel:
@@ -122,6 +129,38 @@ def permission(peer, root, call, deadline, progress=None, *, stop=None, proc=Non
     operation = json.dumps({"tool": call["name"], "arguments": call["rawInput"]}, ensure_ascii=True)
     if len(operation) > 3500:
         return cancel("The tool request was too large to review. No approval was requested.")
+    if local_review is not None:
+        # Only the launcher receives the one-use endpoint. A later reviewer
+        # cannot answer this operation over the persistent notification socket.
+        check_active(peer, stop, proc)
+        if deadline is not None and monotonic() >= deadline:
+            return cancel("The approval request expired.")
+        if progress:
+            progress("review")
+        key = str(uuid4())
+        parent, child = socket.socketpair()
+        with parent:
+            try:
+                with child:
+                    if socket.send_fds(local_review, [b"R"], [child.fileno()]) != 1:
+                        return cancel("The manager could not open the approval request.")
+                _send(parent, {"id": key, "operation": operation})
+                answer = _line(parent, deadline, peer, stop=stop, proc=proc)
+            except WorkerFailure:
+                raise
+            except (OSError, ValueError, RecursionError):
+                # A lost review can cancel just this tool. A disconnected
+                # frontend, switch or worker exit must still stop the turn.
+                check_active(peer, stop, proc)
+                return cancel("The manager could not verify the approval.")
+        check_active(peer, stop, proc)
+        if deadline is not None and monotonic() >= deadline:
+            return cancel("The approval request expired.")
+        if answer == {"allow": key}:
+            return "allow_once"
+        if answer == {"allow": None}:
+            return cancel("Approval cancelled during manager review.")
+        return cancel("The manager could not verify the approval.")
     directory = root / "relay" / "confirm"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     label = ("To approve, choose Review in manager, then press 7 in the dashboard.\n"
@@ -179,6 +218,29 @@ def permission(peer, root, call, deadline, progress=None, *, stop=None, proc=Non
             (directory / key).unlink(missing_ok=True)
 
 
+def _review_request(client, choose, *, expected=None):
+    request = _line(client, monotonic() + 10)
+    if not isinstance(request, dict) or set(request) != {"id", "operation"}:
+        raise ValueError("Unexpected permission request")
+    key, operation = request["id"], request["operation"]
+    if (not isinstance(key, str) or len(key) != 36 or str(UUID(key)) != key
+            or (expected is not None and key != expected)
+            or not isinstance(operation, str) or not 0 < len(operation) <= 3500
+            or not operation.isascii() or not operation.isprintable()):
+        raise ValueError("Unexpected permission request")
+    allow = choose(operation) is True
+    _send(client, {"allow": key if allow else None})
+    return allow
+
+
+def review_local(client, choose):
+    """Review one private launcher request. The caller owns the received socket."""
+    try:
+        return _review_request(client, choose)
+    except (OSError, EOFError) as exc:
+        raise ValueError("The local approval request is no longer available.") from exc
+
+
 def review(root, key, choose):
     """Review one operation on the host. Only an explicit True allows it once."""
     key = str(UUID(key))
@@ -186,14 +248,7 @@ def review(root, key, choose):
         with socket.socket(socket.AF_UNIX) as client, _address(root / "relay/confirm", key) as address:
             client.settimeout(5)
             client.connect(address)
-            request = _line(client, monotonic() + 10)
-            operation = request.get("operation") if isinstance(request, dict) else None
-            if (not isinstance(operation, str) or not 0 < len(operation) <= 3500
-                    or not operation.isascii() or not operation.isprintable() or request.get("id") != key):
-                raise ValueError("Unexpected permission request")
-            allow = choose(operation) is True
-            _send(client, {"allow": key if allow else None})
-            return allow
+            return _review_request(client, choose, expected=key)
     except (OSError, EOFError) as exc:
         raise ValueError("No matching pending approval. Check the manager root and request ID.") from exc
 

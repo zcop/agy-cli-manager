@@ -410,8 +410,9 @@ to list commands.
 Press `L` in the dashboard to choose a [chat stream](docs/RELAY.md#chat-stream)
 or set a [task time limit](docs/RELAY.md#task-time-limit).
 Tasks and approvals can wait indefinitely by default.
-In a [decision chat](docs/RELAY.md#tool-approvals), choose **Review in manager**.
-Press `7` in the dashboard, review the operation and choose **Allow once** or **Cancel**.
+For approvals in the same terminal, run `agy-cli-manager relay run --decisions`.
+Review the operation, use Tab to select **Allow once**, then press Enter.
+Esc cancels. See [tool approvals](docs/RELAY.md#tool-approvals) for the dashboard fallback.
 
 The relay checks the threshold when a prompt arrives or a task finishes.
 An immediate switch can interrupt work in other projects. After a successful

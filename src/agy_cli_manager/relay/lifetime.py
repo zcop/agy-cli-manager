@@ -107,6 +107,14 @@ def _exec_worker(owner, command):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "terminal":
+        # The interactive child has its own controlling terminal. It never
+        # inherits the host review channel or the user's real terminal.
+        import fcntl
+        import termios
+
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+        os.execv(sys.argv[2], sys.argv[2:])
     if sys.argv[1] == "frontend":
         _watch_frontend(int(sys.argv[2]), sys.argv[3])
     elif sys.argv[1] == "worker":
