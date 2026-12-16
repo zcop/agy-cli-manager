@@ -6,6 +6,10 @@ from contextlib import closing
 from uuid import UUID
 
 
+class InvalidConversation(ValueError):
+    """The request does not identify exactly one frontend chat."""
+
+
 class AmbiguousHistory(ValueError):
     """A previous input cannot be verified against the frontend snapshot."""
 
@@ -95,11 +99,11 @@ def conversation_id(body):
             for part in instructions
             for value in re.findall(r"^Conversation ID: ([^\n]+)$", part["text"], re.M)
         ]
-        if len(ids) != 1:
-            raise ValueError("Expected one conversation ID")
-        return str(UUID(ids[0]))
-    except (TypeError, KeyError, IndexError, AttributeError) as exc:
-        raise ValueError("Invalid Gemini conversation") from exc
+        if len(ids) == 1:
+            return str(UUID(ids[0]))
+    except (TypeError, KeyError, IndexError, AttributeError, ValueError) as exc:
+        raise InvalidConversation("Invalid Gemini conversation") from exc
+    raise InvalidConversation("Expected one conversation ID")
 
 
 def image_blocks(images):

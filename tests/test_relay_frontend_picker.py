@@ -43,18 +43,74 @@ class FrontendPickerTests(unittest.TestCase):
                                "name": "ask_question", "id": self.picker.call["id"],
                                "response": {"output": "A1: Allow once"}}}]}]}
 
-    def post(self, body, *, header="X-Goog-Api-Key: synthetic", model="/model"):
+    def post(self, body, *, header="X-Goog-Api-Key: synthetic", model="/model", disconnect=False):
         data = json.dumps(body).encode()
         client, handler = socket.socketpair()
         client.settimeout(2)
         with client, handler:
             client.sendall(f"POST {model}:streamGenerateContent HTTP/1.0\r\n{header}\r\n".encode()
                            + f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
+            if disconnect:
+                client.close()
             Frontend(handler, ("local", 0), self.server)
+            if disconnect:
+                return
             handler.shutdown(socket.SHUT_WR)
             with HTTPResponse(client) as response:
                 response.begin()
                 return response.status, response.read().decode()
+
+    def test_disconnected_queued_requests_cannot_answer_or_start_work(self):
+        self.post(self.answer, disconnect=True)
+        self.assertEqual(self.server.pending_picker, (self.channel, self.picker))
+        with ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(self.post, self.answer)
+            try:
+                self.assertEqual(json.loads(self.manager.recv(4096))["answer"], "A1: Allow once")
+                self.manager.sendall(b'{"final":"done"}\n')
+            finally:
+                self.manager.shutdown(socket.SHUT_WR)
+            self.assertEqual(pending.result(), (200, encode_reply("done").decode()))
+        self.assertEqual(self.manager.recv(1), b"")
+        self.answer["contents"] = [{"role": "user", "parts": [
+            {"text": "<USER_REQUEST>\n/relay switch\n</USER_REQUEST>"}]}]
+        with patch.object(socket.socket, "connect") as connect:
+            self.post(self.answer, disconnect=True)
+            connect.assert_not_called()
+
+    def test_disconnect_while_returning_local_error_does_not_escape_handler(self):
+        self.server.pending_picker = None
+        data = json.dumps({"systemInstruction": {"parts": [{"text": "No chat here"}]}}).encode()
+        client, handler = socket.socketpair()
+
+        class LateDisconnect(Frontend):
+            def request_error(self, message):
+                client.close()
+                super().request_error(message)
+
+        with client, handler, patch.object(socket.socket, "connect") as connect:
+            client.sendall(b"POST /model:streamGenerateContent HTTP/1.0\r\nX-Goog-Api-Key: synthetic\r\n"
+                           + f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
+            LateDisconnect(handler, ("local", 0), self.server)
+            self.assertEqual(client.fileno(), -1)
+            connect.assert_not_called()
+
+    def test_missing_invalid_or_duplicate_chat_id_returns_a_local_error(self):
+        self.server.pending_picker = None
+        self.answer["contents"] = [{"role": "user", "parts": [
+            {"text": "<USER_REQUEST>\nprivate-marker\n</USER_REQUEST>"}]}]
+        line = f"Conversation ID: {self.sid}\n"
+        with patch.object(socket.socket, "connect") as connect:
+            for text in ("No chat here", "Conversation ID: invalid", line * 2):
+                self.answer["systemInstruction"]["parts"][0]["text"] = text
+                status, result = self.post(self.answer)
+                self.assertEqual(status, 400)
+                message = json.loads(result)["error"]["message"]
+                self.assertIn("identify the chat", message)
+                self.assertIn("stayed local", message)
+                self.assertNotIn(self.sid, message)
+                self.assertNotIn("private-marker", message)
+            connect.assert_not_called()
 
     def test_gateway_requires_its_local_key_and_stops_unknown_variants_before_ipc(self):
         self.server.model_ids = ("gemini-4-neon-high",)

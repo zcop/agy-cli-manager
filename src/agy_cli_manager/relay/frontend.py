@@ -19,13 +19,15 @@ if __package__:
     from .picker import Picker
     from .frontend_log import frontend_logs
     from .isolation import verify_offline
-    from .translator import AmbiguousHistory, conversation_id, encode_reply, extract_prompt, observed_effort, observed_model
+    from .translator import (AmbiguousHistory, InvalidConversation, conversation_id, encode_reply,
+                             extract_prompt, observed_effort, observed_model)
 else:  # Direct script execution inside the frontend sandbox.
     from titles import collect
     from picker import Picker
     from frontend_log import frontend_logs
     from isolation import verify_offline
-    from translator import AmbiguousHistory, conversation_id, encode_reply, extract_prompt, observed_effort, observed_model
+    from translator import (AmbiguousHistory, InvalidConversation, conversation_id, encode_reply,
+                            extract_prompt, observed_effort, observed_model)
 
 
 class Frontend(BaseHTTPRequestHandler):
@@ -34,6 +36,12 @@ class Frontend(BaseHTTPRequestHandler):
 
     def log_message(self, *args):
         pass
+
+    def handle(self):
+        # AGY can cancel even while we send a local error. Keep client disconnects
+        # out of socketserver's traceback handler, which shares AGY's terminal.
+        with suppress(BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            super().handle()
 
     def start_stream(self):
         self.send_response(200)
@@ -104,6 +112,11 @@ class Frontend(BaseHTTPRequestHandler):
             if size <= 0:
                 raise ValueError
             raw = self.rfile.read(size)
+            # Requests can queue behind a long stream. As in forward(), AGY
+            # uses one request per connection. Check for cancellation before
+            # claiming a picker or sending a new command to the manager.
+            if len(raw) != size or select.select([self.connection], [], [], 0)[0]:
+                return
             body = json.loads(raw)
             if not isinstance(body, dict):
                 raise ValueError
@@ -170,6 +183,10 @@ class Frontend(BaseHTTPRequestHandler):
                 if images:
                     message.append(images)
                 channel = socket.socket(socket.AF_UNIX)
+        except InvalidConversation:
+            self.request_error("Relay couldn't identify the chat. Check /resume before retrying. "
+                               "This request stayed local.")
+            return
         except AmbiguousHistory:
             self.request_error("Relay could not separate your message from earlier chat history. "
                                "Reopen AGY and use /resume to review the chat. This request stayed local.")
