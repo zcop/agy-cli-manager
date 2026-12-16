@@ -1,7 +1,90 @@
 """Translate AGY's local Gemini-format generation requests."""
 import base64
 import re
+import sqlite3
+from contextlib import closing
 from uuid import UUID
+
+
+class AmbiguousHistory(ValueError):
+    """A previous input cannot be verified against the frontend snapshot."""
+
+
+def _bytes_field(data, number):
+    """Read one length-delimited protobuf field, without searching nested metadata."""
+    pos = 0
+    value = None
+
+    def varint():
+        nonlocal pos
+        result = 0
+        for shift in range(0, 64, 7):
+            byte = data[pos]
+            pos += 1
+            result |= (byte & 127) << shift
+            if byte < 128:
+                return result
+        raise ValueError("Invalid field length")
+
+    while pos < len(data):
+        tag, wire = divmod(varint(), 8)
+        if not 0 < tag < 2**29 or (tag == number and (wire != 2 or value is not None)):
+            raise ValueError("Invalid or duplicate field")
+        if wire == 0:
+            varint()
+        elif wire in (1, 5):
+            pos += 8 if wire == 1 else 4
+        elif wire == 2:
+            size = varint()
+            if tag == number:
+                value = data[pos:pos + size]
+            pos += size
+        else:
+            raise ValueError("Unsupported wire type")
+    if pos != len(data) or value is None:
+        raise ValueError("Missing or truncated field")
+    return value
+
+
+def _saved_input(history, conversation, prompt):
+    """AGY can resume with a saved user step that has no following model turn."""
+    if history is None:
+        return False
+    path = history / f"{conversation}.db"
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        uri = path.absolute().as_uri() + "?mode=ro&immutable=1"
+        with closing(sqlite3.connect(uri, uri=True, timeout=.2)) as db:
+            row = db.execute("""SELECT step_type, status,
+                                CASE WHEN length(step_payload) <= ? THEN step_payload END
+                                FROM steps ORDER BY idx DESC LIMIT 1""", (4 * 1024**2,)).fetchone()
+        # AGY 1.5.31 stores user_input (field 19) with text in field 2.
+        if not row or row[:2] != (14, 3) or not isinstance(row[2], bytes):
+            return False
+        return _bytes_field(_bytes_field(row[2], 19), 2) == prompt.encode()
+    except (OSError, sqlite3.Error, IndexError, ValueError):
+        return False
+
+
+def _past_tool_pair(item, reply):
+    """A gateway tool result can have the user role. Require its matching call."""
+    parts = item.get("parts")
+    if (item.get("role") != "model" or not isinstance(parts, list) or not parts
+            or any(set(p) != {"text"} or not isinstance(p["text"], str) for p in parts[:-1])
+            or set(parts[-1]) not in ({"functionCall"}, {"functionCall", "thoughtSignature"})
+            or not isinstance(parts[-1].get("thoughtSignature", ""), str)):
+        return False
+    call = parts[-1]["functionCall"]
+    if (not isinstance(call, dict) or not isinstance(reply, dict)
+            or not isinstance(call.get("args"), dict) or not isinstance(reply.get("response"), dict)
+            or not isinstance(call.get("name"), str) or not call["name"]
+            or call["name"] != reply.get("name")):
+        return False
+    if "id" in call or "id" in reply:
+        return (isinstance(call.get("id"), str) and bool(call["id"])
+                and call["id"] == reply.get("id"))
+    return True
 
 
 def conversation_id(body):
@@ -49,30 +132,38 @@ def extract_turn(body):
     return sid, text
 
 
-def extract_prompt(body):
+def extract_prompt(body, *, history=None):
     """Return the current user envelope and its inline images, excluding earlier turns."""
     try:
         conversation = conversation_id(body)
         prompts = []
         images = []
         summary = False
-        for index, item in enumerate(reversed(body["contents"])):
+        contents = body["contents"]
+        if not isinstance(contents, list):
+            raise ValueError("Invalid messages")
+        for index in range(len(contents) - 1, -1, -1):
+            item = contents[index]
             if item["role"] == "model":
                 break
             parts = item["parts"]
             if item["role"] != "user" or not isinstance(parts, list) or not parts:
                 raise ValueError("Unsupported message")
             part = parts[0]
+            if prompts and len(parts) == 1 and set(part) == {"functionResponse"}:
+                if index and _past_tool_pair(contents[index - 1], part["functionResponse"]):
+                    break
+                raise AmbiguousHistory("Unmatched historical tool result")
             if set(part) != {"text"}:
                 raise ValueError("Only plain text input is supported")
             text = part["text"]
             if len(parts) > 1:
-                if (not text.startswith("<USER_REQUEST>\n") or images
+                if (not text.startswith("<USER_REQUEST>\n") or images or prompts
                         or any(set(p) != {"inlineData"} for p in parts[1:])):
                     raise ValueError("Unexpected multipart input")
                 images = [p["inlineData"] for p in parts[1:]]
                 image_blocks(images)
-            if index == 0 and text.startswith(
+            if index == len(contents) - 1 and text.startswith(
                 "You have been working on the task described above but have not yet completed\n"
                 "it. Write a continuation summary"
             ):
@@ -91,8 +182,10 @@ def extract_prompt(body):
             prompts.append(prompt)
         if summary and prompts != ["/compact"]:
             raise ValueError("Unrecognized automatic summary request")
-        if len(prompts) != 1:
+        if not prompts:
             raise ValueError("Expected one new user request")
+        if len(prompts) > 1 and (len(prompts) != 2 or not _saved_input(history, conversation, prompts[1])):
+            raise AmbiguousHistory("Unverified previous input")
         return conversation, prompts[0], images
     except (TypeError, KeyError, IndexError, AttributeError) as exc:
         raise ValueError("Invalid Gemini request") from exc

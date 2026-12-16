@@ -1,4 +1,5 @@
 """Bounded, disposable frontend views of native backend conversations."""
+import json
 import shutil
 import sqlite3
 import time
@@ -11,6 +12,15 @@ from agy_cli_manager.profile_history import CONVERSATIONS
 
 MAX_RECENT = 10
 MAX_BYTES = 32 * 1024**2
+
+
+def prepare_projects(frontend: Path) -> None:
+    """Resolve AGY's built-in project IDs without importing host resources."""
+    directory = frontend / ".gemini/config/projects"
+    directory.mkdir(mode=0o700, parents=True)
+    for project_id in ("default-cli-project", "aicode-consumers"):
+        with (directory / f"{project_id}.json").open("x", encoding="utf-8") as stream:
+            json.dump({"id": project_id, "name": "CLI Project", "projectResources": {}}, stream)
 
 
 def _reader(path):

@@ -552,6 +552,10 @@ Check `/relay current` if unsure. A failed selection blocks
 new prompts until you choose a valid chat, use `/relay current` or start a new
 one. Only one worker can write a given chat at a time.
 
+Exit with `/quit`. AGY treats `.q` as a chat message. If a turn was interrupted,
+review the chat and any tool effects before acknowledging it. Acknowledging
+keeps the saved message in history. The relay sends only your next prompt.
+
 For persistent workspace labels use `agy-cli-manager relay run --titles`,
 rename a chat with `/rename` and exit normally with `/quit`. Use `--titles`
 on subsequent launches to restore labels. Titles of up to 200 printable

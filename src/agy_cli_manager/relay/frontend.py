@@ -19,13 +19,13 @@ if __package__:
     from .picker import Picker
     from .frontend_log import frontend_logs
     from .isolation import verify_offline
-    from .translator import conversation_id, encode_reply, extract_prompt, observed_effort, observed_model
+    from .translator import AmbiguousHistory, conversation_id, encode_reply, extract_prompt, observed_effort, observed_model
 else:  # Direct script execution inside the frontend sandbox.
     from titles import collect
     from picker import Picker
     from frontend_log import frontend_logs
     from isolation import verify_offline
-    from translator import conversation_id, encode_reply, extract_prompt, observed_effort, observed_model
+    from translator import AmbiguousHistory, conversation_id, encode_reply, extract_prompt, observed_effort, observed_model
 
 
 class Frontend(BaseHTTPRequestHandler):
@@ -155,7 +155,7 @@ class Frontend(BaseHTTPRequestHandler):
                     return
                 message = {"picker": picker.call["id"], "answer": answer}
             else:
-                sid, prompt, images = extract_prompt(body)
+                sid, prompt, images = extract_prompt(body, history=getattr(self.server, "history", None))
                 if models:
                     model = observed_model(self.path, body, models)
                     if not model:
@@ -170,6 +170,10 @@ class Frontend(BaseHTTPRequestHandler):
                 if images:
                     message.append(images)
                 channel = socket.socket(socket.AF_UNIX)
+        except AmbiguousHistory:
+            self.request_error("Relay could not separate your message from earlier chat history. "
+                               "Reopen AGY and use /resume to review the chat. This request stayed local.")
+            return
         except (ValueError, RecursionError):
             self.request_error("Relay requires text or a matching picker reply. "
                                "Only inline PNG and JPEG images are supported with --decisions "
@@ -269,6 +273,7 @@ def main():
         settings.write_text('{}' if models else '{"modelProvider":"gemini"}')
     with HTTPServer(("127.0.0.1", 0), Frontend) as server:
         server.key = secrets.token_hex(32)
+        server.history = folder / "conversations"
         server.model_ids = models
         server.interactive = interactive
         server.full_stream = interactive and os.environ.pop("RELAY_FULL_STREAM", None) == "1"

@@ -1,9 +1,13 @@
 """Exercise the sandbox HTTP handler over local sockets without launching AGY."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from copy import deepcopy
 from http.client import HTTPResponse
 import json
+from pathlib import Path
 import socket
+import sqlite3
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -80,6 +84,41 @@ class FrontendPickerTests(unittest.TestCase):
             self.assertEqual(status, 400)
             self.assertIn("Only inline PNG and JPEG", result)
             self.assertNotIn("secret", result)
+
+    def test_resume_forwards_only_new_input_after_cancelled_tool_and_saved_prompt(self):
+        self.server.pending_picker = None
+        self.server.model_ids = ("gemini-4-neon-high",)
+        self.answer["generationConfig"] = {"thinkingConfig": {"thinkingLevel": "HIGH"}}
+        self.answer["contents"] = [
+            {"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"Path": "demo"}}}]},
+            {"role": "user", "parts": [{"functionResponse": {
+                "name": "read_file", "response": {"output": "Cancelled"}}}]},
+            {"role": "user", "parts": [{"text": "<USER_REQUEST>\nunsaved\n</USER_REQUEST>"}]},
+            {"role": "user", "parts": [{"text": "<USER_REQUEST>\nNext\n</USER_REQUEST>"}]},
+        ]
+
+        def post():
+            return self.post(self.answer, model="/v1beta/models/gemini-4-neon",
+                             header="Authorization: Bearer synthetic")
+
+        with TemporaryDirectory() as folder, patch.object(socket.socket, "connect") as connect:
+            self.server.history = Path(folder)
+            with closing(sqlite3.connect(self.server.history / f"{self.sid}.db")) as db:
+                db.execute("CREATE TABLE steps(idx INTEGER, step_type INTEGER, status INTEGER, step_payload BLOB)")
+                db.execute("INSERT INTO steps VALUES(3, 14, 3, ?)", (b"\x9a\x01\x04\x12\x02.q",))
+                db.commit()
+            self.assertEqual(post()[0], 400)
+            connect.assert_not_called()
+
+            self.answer["contents"][-2]["parts"][0]["text"] = "<USER_REQUEST>\n.q\n</USER_REQUEST>"
+            self.manager.sendall(b'{"final":"Done"}\n')
+            with patch("agy_cli_manager.relay.frontend.socket", wraps=socket) as ipc:
+                ipc.socket.return_value = self.channel
+                self.assertEqual(post(), (200, encode_reply("Done").decode()))
+            connect.assert_called_once()
+            sid, prompt, _, selection = json.loads(self.manager.recv(4096))
+            self.assertEqual((sid, prompt, selection), (self.sid, "Next", {"model": "gemini-4-neon-high"}))
+            self.assertEqual(self.manager.recv(1), b"")
 
     def test_background_and_stale_requests_cannot_steal_allow_once(self):
         stale = deepcopy(self.answer)

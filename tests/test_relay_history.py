@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -5,7 +6,7 @@ from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
 
-from agy_cli_manager.relay.history import snapshot_history
+from agy_cli_manager.relay.history import prepare_projects, snapshot_history
 
 
 class SnapshotTests(unittest.TestCase):
@@ -43,6 +44,21 @@ class SnapshotTests(unittest.TestCase):
 
     def test_missing_database_has_no_history(self):
         self.assertEqual(snapshot_history(self.database, self.home, self.root / "temp"), {})
+
+    def test_resume_registers_only_built_in_projects_without_host_resources(self):
+        projects = Path(".gemini/config/projects")
+        backend = self.home / projects
+        backend.mkdir(parents=True)
+        (backend / "aicode-consumers.json").write_text('{"projectResources":{"secret":"private"}}')
+        (backend / "custom.json").write_text("{}")
+        self.source.touch()
+        frontend = self.root / "frontend"
+        self.assertEqual(snapshot_history(self.database, self.home, frontend), {self.back: self.front})
+        prepare_projects(frontend)
+        entries = {p.stem: json.loads(p.read_text()) for p in (frontend / projects).iterdir()}
+        self.assertEqual(set(entries), {"default-cli-project", "aicode-consumers"})
+        for project_id, entry in entries.items():
+            self.assertEqual(entry, {"id": project_id, "name": "CLI Project", "projectResources": {}})
 
     def test_linked_database_refused(self):
         target = self.root / "other"

@@ -35,7 +35,7 @@ from .persistent import PersistentWorker, retire_idle
 from .acp import ACPWorker, QuestionPaused
 from .display import ChatStream
 from .stream import TurnTimer, events, response
-from .history import CONVERSATIONS, catalog, history_selection, resolve_resume_args, snapshot_history
+from .history import CONVERSATIONS, catalog, history_selection, prepare_projects, resolve_resume_args, snapshot_history
 
 MAX_REQUEST_BYTES = 8_000_000
 
@@ -855,12 +855,7 @@ def run(binary, root, args, worker, *, keep_titles=False):
             except (sqlite3.Error, OSError) as exc:
                 raise ValueError("Could not prepare backend conversation history.") from exc
         if aliases:
-            # A fresh frontend has no project registry. Resolve AGY's built-in
-            # default locally without importing host resources or project settings.
-            project = profile / ".gemini/config/projects/default-cli-project.json"
-            project.parent.mkdir(parents=True, mode=0o700)
-            project.write_text(json.dumps({"id": "default-cli-project", "name": "CLI Project",
-                                           "projectResources": {}}))
+            prepare_projects(profile)
         args = resolve_resume_args(args, selection, aliases)
         path = tmp + "/relay.sock"
         initial_titles = None
