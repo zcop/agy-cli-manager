@@ -137,6 +137,7 @@ class FailoverSetupTests(unittest.TestCase):
         self.assertEqual(saved["relay_graceful"]["wait"], "hold")
         self.assertEqual(saved["relay_graceful"]["mode"], "auto")
         self.assertEqual(saved["relay_settings"], {"failover": True, "continuation": "text"})
+        self.assertNotIn("follow_up", saved.get("relay_options", {}))
         for key, value in state.items():
             if key not in ("switch_mode", "features"):
                 self.assertEqual(saved[key], value)

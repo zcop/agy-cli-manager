@@ -287,7 +287,7 @@ for one diagnostic launch. JSON omits `stream` for Compact, the default.
 
 Both `relay settings` and `relay run` accept `--follow-up queue` or
 `--follow-up immediate` for [interactive follow-ups](RELAY.md#follow-ups).
-JSON omits `follow_up` for Queue, the default. Immediate enables ACP
+JSON omits `follow_up` for Queue, the recommended default. Immediate enables ACP
 and requires manual resume after failover. The saved `continuation`
 value still describes the preference for Queue.
 

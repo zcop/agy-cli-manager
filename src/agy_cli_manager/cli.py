@@ -94,12 +94,14 @@ No service, firewall change, shell hook or sudo request is part of relay run."""
 IDLE_CHATS = "Idle and finished chats wait for your next message."
 TOOL_WARNING = "AGY may repeat an action. Recommended only for tasks safe to repeat."
 TASK_TIMEOUT_HELP = "Limit work per prompt in seconds. Use 0 for no limit. The clock pauses for questions and approvals."
-FOLLOW_UP_LABELS = {"queue": "Queue", "immediate": "Send immediately"}
+FOLLOW_UP_LABELS = {"queue": "Queue (recommended default)", "immediate": "Send immediately"}
+FOLLOW_UP_RECOMMENDATION = "Leave unchecked (recommended)"
 FOLLOW_UP_WARNING = "Immediate uses ACP for approvals. Resume manually after failover."
-FOLLOW_UP_QUEUE = "Edit queued messages while AGY works. AGY sends them when the task ends."
+FOLLOW_UP_QUEUE = "Press Up to edit queued messages while AGY works."
 FOLLOW_UP_IMMEDIATE = ("While AGY works, type to open Send now. Press Enter to send plain text. "
                        "AGY decides when to use it.")
-FOLLOW_UP_HELP = ("Interactive chats only. Queue (default) keeps follow-ups editable until the task ends. "
+FOLLOW_UP_HELP = ("Interactive chats only. Queue is the recommended default. "
+                  "You can edit queued messages until the task ends. "
                   "Immediate sends plain text to the running task in this terminal. "
                   f"AGY decides when to use it. {FOLLOW_UP_WARNING}")
 STREAM_DESCRIPTIONS = {
@@ -2271,7 +2273,12 @@ def _relay_settings_dashboard(stdscr, paths) -> str:
         else:
             fields.append(stream_label + stream.capitalize())
         follow_up_row = len(fields)
-        fields.append(f"[{'x' if immediate else ' '}] Send follow-ups immediately")
+        follow_up_label = f"[{'x' if immediate else ' '}] Send follow-ups immediately"
+        fields.append(follow_up_label)
+        hint_x = 2 + len(follow_up_label) + 4
+        show_recommendation = hint_x + len(FOLLOW_UP_RECOMMENDATION) < width
+        if show_recommendation:
+            _safe_addstr(stdscr, 2 + follow_up_row, hint_x, FOLLOW_UP_RECOMMENDATION, _severity_attr("muted"))
         for i, label in enumerate(fields):
             mark = ">" if selected == i else " "
             _safe_addstr(stdscr, 2 + i, 0, f"{mark} {label}",
@@ -2279,7 +2286,9 @@ def _relay_settings_dashboard(stdscr, paths) -> str:
 
         if selected == follow_up_row:
             tips = ([FOLLOW_UP_WARNING, FOLLOW_UP_IMMEDIATE] if immediate else
-                    [FOLLOW_UP_QUEUE, "Check to send plain text during the task.", FOLLOW_UP_WARNING])
+                    [FOLLOW_UP_QUEUE, FOLLOW_UP_WARNING])
+            if not show_recommendation:
+                tips.insert(0, FOLLOW_UP_RECOMMENDATION)
         elif selected == stream_row:
             tips = _stream_details(stream)
             tips.append("Print and JSON output stay unchanged.")

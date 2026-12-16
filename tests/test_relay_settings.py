@@ -101,6 +101,7 @@ class RelaySettingsTests(unittest.TestCase):
             self.assertIn("--task-timeout-seconds N", output)
             self.assertIn("--stream {compact,chat,full}", output)
             self.assertIn("--follow-up {queue,immediate}", output)
+            self.assertIn("Queue is the recommended default.", " ".join(output.split()))
             self.assertIn(cli.FOLLOW_UP_WARNING, " ".join(output.split()))
             for tip in (*cli.STREAM_DESCRIPTIONS.values(), *cli.STREAM_WARNINGS.values(), cli.STREAM_THINKING):
                 self.assertIn(tip, " ".join(output.split()))
@@ -184,6 +185,22 @@ class RelaySettingsTests(unittest.TestCase):
             self.assertEqual(worker.stream, stream)
         self.reject("run", "--stream", "unknown")
         self.assertEqual(self.settings(), saved)
+
+    def test_new_install_recommends_queue_without_saving_a_preference(self):
+        self.paths = manager.build_paths(self.paths.root.parent / "fresh")
+        self.assertFalse(self.paths.root.exists())
+        self.assertIn("Queue (recommended default)", self.invoke("settings"))
+        self.assertEqual(self.settings(), self.defaults)
+        self.assertNotIn("follow_up", manager.load_state(self.paths).get("relay_options", {}))
+
+        manager.update_features(self.paths, {"log-watch": False, "auto-refresh": False})
+        for size in ((24, 80), (14, 42)):
+            with self.subTest(size=size):
+                screen = self.dashboard(ord("l"), *([ord("j")] * 5), 27, ord("q"), size=size)
+                self.assertIn("> [ ] Send follow-ups immediately", screen)
+                self.assertIn("Leave unchecked (recommended)", screen)
+                self.assertNotIn("[x] Send follow-ups immediately", screen)
+        self.assertEqual(self.settings(), self.defaults)
 
     def test_follow_up_choice_preserves_queue_resume_and_other_options(self):
         self.assertEqual(tuple(cli.FOLLOW_UP_LABELS), settings.FOLLOW_UP_CHOICES)

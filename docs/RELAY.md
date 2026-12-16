@@ -403,7 +403,7 @@ display and fill the frontend history sooner.
 In **Relay settings** (`L`), choose how to send a message while AGY works.
 Press `S` to save. The choice applies to new interactive chats.
 
-- **Unchecked** (default). AGY queues messages in the frontend. Press Up to
+- **Unchecked** (recommended default). AGY queues messages in the frontend. Press Up to
   edit a queued message before the current reply finishes.
 - **Send follow-ups immediately**. Start typing plain text during a task.
   In **Send now**, press Enter to send it directly to the running backend
