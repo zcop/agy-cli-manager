@@ -250,6 +250,60 @@ class ManagerRegressionTests(unittest.TestCase):
         self.assertEqual(self.token(self.live_home).read_text(encoding="utf-8"), "token-a")
         self.assertEqual(self.token(m.account_dir(self.paths, "b")).read_text(encoding="utf-8"), "token-b")
 
+    def test_unified_login_switch_and_rollback(self):
+        self.add("a")
+        payload = dict(json.loads(json_token("b")), unified=True, id_token_email="b@example.test")
+
+        def login(home, *args, **kwargs):
+            token = home / ".gemini" / m.UNIFIED_TOKEN
+            token.parent.mkdir(parents=True)
+            token.write_text(json.dumps(payload))
+            (home / ".gemini" / m.UNIFIED_SESSION).touch()
+
+        with mock.patch.object(m.os, "isatty", return_value=True), \
+             mock.patch.object(m, "resolve_agy_binary", return_value="/fake/agy"), \
+             mock.patch.object(m, "_run_interactive_agy_login", side_effect=login), \
+             mock.patch.object(m, "_best_effort_live_identity", side_effect=AssertionError):
+            self.assertEqual(m.login_account(self.paths, "b", None), "b")
+        state = m.load_state(self.paths)
+        self.assertEqual(state["active"], "a")
+        self.assertEqual(state["accounts"]["b"]["identity"]["email"], "b@example.test")
+        self.assertEqual(m._extract_access_token(m.account_dir(self.paths, "b")), "access-b")
+
+        def check(label):
+            for home in (self.live_home, self.paths.runtime_dir):
+                if label == "a":
+                    self.assertEqual(self.token(home).read_text(), "token-a")
+                else:
+                    self.assertEqual(m._extract_access_token(home), "access-b")
+                self.assertEqual(self.token(home).exists(), label == "a")
+                for filename in (m.UNIFIED_TOKEN, m.UNIFIED_SESSION):
+                    self.assertEqual((home / ".gemini" / filename).is_file(), label == "b")
+
+        check("a")
+        m.switch_account(self.paths, "b")
+        check("b")
+        copy_profile = m._copy_account_profile
+
+        def fail_runtime_copy(source, target):
+            copy_profile(source, target)
+            if target == self.paths.runtime_dir:
+                raise OSError("disk full")
+
+        with mock.patch.object(m, "_copy_account_profile", side_effect=fail_runtime_copy):
+            with self.assertRaises(OSError):
+                m.switch_account(self.paths, "a")
+        check("b")
+        m.switch_account(self.paths, "a")
+        check("a")
+
+    def test_session_marker_alone_is_not_a_login(self):
+        profile = self.base / ".gemini"
+        marker = profile / m.UNIFIED_SESSION
+        marker.parent.mkdir(parents=True)
+        marker.touch()
+        self.assertFalse(m.profile_has_login_artifacts(profile))
+
     def test_file_login_does_not_inherit_desktop_credentials_or_xdg_paths(self) -> None:
         self.add("a")
         original_state = self.paths.state_file.read_bytes()

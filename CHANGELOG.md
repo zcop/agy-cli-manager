@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.2.6 - 2026-12-17
+
+- Fix account login and import with AGY's unified Google sign-in. Existing legacy credentials remain supported.
+- Keep the unified session marker with its account during switches and restore both credential formats if copying fails.
+
 ## v0.2.5 - 2026-12-13
 
 - Fix weekly Gemini quota appearing in the five-hour column. The dashboard, CLI and failover now use the same quota response.

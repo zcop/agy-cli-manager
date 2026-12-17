@@ -27,12 +27,11 @@ from agy_cli_manager.watch import get_log_watch_snapshot
 from agy_cli_manager.quota_policy import normalize_policy as _quota_policy, evaluate as evaluate_quota_policy
 
 
-MANAGED_PROFILE_FILES = (
-    "antigravity-cli/antigravity-oauth-token",
-)
-LOGIN_ARTIFACT_SETS = (
-    ("antigravity-cli/antigravity-oauth-token",),
-)
+LEGACY_TOKEN = "antigravity-cli/antigravity-oauth-token"
+UNIFIED_TOKEN = LEGACY_TOKEN + "-unified"
+UNIFIED_SESSION = UNIFIED_TOKEN + "-session"
+MANAGED_PROFILE_FILES = (LEGACY_TOKEN, UNIFIED_TOKEN, UNIFIED_SESSION)
+LOGIN_ARTIFACT_SETS = ((LEGACY_TOKEN,), (UNIFIED_TOKEN,))
 EMAIL_PATTERN = re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.IGNORECASE)
 APPLY_AUTH_EMAIL_PATTERN = re.compile(r"applyAuthResult:\s+email=([^,\s]+)", re.IGNORECASE)
 DEFAULT_REFRESH_POLICY_SECONDS = 1800
@@ -540,11 +539,13 @@ def resolve_agy_binary(agy_binary: str | None = None) -> str:
 
 def _copy_managed_profile_files(source: Path, target: Path) -> None:
     target.mkdir(parents=True, exist_ok=True)
+    # Never carry an old account's fallback credential into a new session.
+    selected = (UNIFIED_TOKEN, UNIFIED_SESSION) if (source / UNIFIED_TOKEN).is_file() else (LEGACY_TOKEN,)
     for name in MANAGED_PROFILE_FILES:
         src = source / name
         dst = target / name
         dst.parent.mkdir(parents=True, exist_ok=True)
-        if src.is_file():
+        if name in selected and src.is_file():
             shutil.copy2(src, dst)
         else:
             dst.unlink(missing_ok=True)
@@ -620,7 +621,9 @@ def _capture_linux_live_credential(profile_dir: Path, state: dict) -> bool:
     from agy_cli_manager.credential_store import read_linux_live_credential
 
     blob = read_linux_live_credential(required=True)
-    _write_private_credential(profile_dir / MANAGED_PROFILE_FILES[0], blob)
+    _write_private_credential(profile_dir / LEGACY_TOKEN, blob)
+    for name in (UNIFIED_TOKEN, UNIFIED_SESSION):
+        (profile_dir / name).unlink(missing_ok=True)
     return True
 
 
@@ -821,7 +824,9 @@ def _read_text_if_exists(path: Path) -> str | None:
 
 
 def _oauth_token_path(home_root: Path) -> Path:
-    return home_root / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+    profile = home_root / ".gemini"
+    unified = profile / UNIFIED_TOKEN
+    return unified if unified.is_file() else profile / LEGACY_TOKEN
 
 
 def _project_id_path(home_root: Path) -> Path:
@@ -1812,7 +1817,7 @@ def refresh_account_usage(
             saved_token = _oauth_token_path(source_home)
             if (initial is not None and live_token.is_file() and saved_token.is_file()
                     and live_token.read_bytes() == initial):
-                shutil.copy2(saved_token, live_token)
+                _copy_account_profile(source_home, live_dir.parent)
     if error is not None:
         _persist_refresh_failure(paths, account_name, str(error))
         try:
@@ -1940,7 +1945,7 @@ def _refresh_cloud_usage(
                 live_token = _oauth_token_path(live_home)
                 saved_token = _oauth_token_path(source_home)
                 if live_token.is_file() and saved_token.is_file() and live_token.read_bytes() == initial_live_token:
-                    shutil.copy2(saved_token, live_token)
+                    _copy_account_profile(source_home, live_home)
             meta["usage_families"] = result.usage_families
             meta["usage_source"] = "cloud_code"
             meta["health_status"] = "healthy"
@@ -2069,6 +2074,10 @@ def _identity_from_oauth_creds(oauth_creds: dict) -> dict | None:
 def _identity_from_antigravity_token(token_state: dict) -> dict | None:
     if not isinstance(token_state, dict):
         return None
+    if token_state.get("unified") and token_state.get("id_token_email"):
+        identity = _identity_from_payload({"email": token_state["id_token_email"]}, "antigravity-oauth-token-unified")
+        if identity:
+            return identity
     direct_identity = _identity_from_payload(token_state, "antigravity-oauth-token")
     if direct_identity:
         return direct_identity
@@ -2861,11 +2870,12 @@ def _activate_account_locked(paths: ManagerPaths, state: dict, name: str) -> dic
             "Exit agy and retry; the next chatbox worker will coordinate this automatically."
         )
 
-    source_token = source_profile / MANAGED_PROFILE_FILES[0]
-    live_token = live_dir / MANAGED_PROFILE_FILES[0] if live_dir is not None else None
-    runtime_token = paths.runtime_dir / ".gemini" / MANAGED_PROFILE_FILES[0]
-    live_snapshot = _snapshot_file(live_token) if live_token is not None else None
-    runtime_snapshot = _snapshot_file(runtime_token)
+    source_token = _oauth_token_path(source_home)
+    snapshots = {
+        profile / filename: _snapshot_file(profile / filename)
+        for profile in (live_dir, paths.runtime_dir / ".gemini") if profile is not None
+        for filename in MANAGED_PROFILE_FILES
+    }
     secret_snapshot = None
 
     if backend == "secret-service" and live_dir is not None:
@@ -2895,9 +2905,8 @@ def _activate_account_locked(paths: ManagerPaths, state: dict, name: str) -> dic
                 restore_linux_live_credential(secret_snapshot)
             except BaseException:
                 pass
-        if live_token is not None and live_snapshot is not None:
-            _restore_file(live_token, live_snapshot)
-        _restore_file(runtime_token, runtime_snapshot)
+        for path, snapshot in snapshots.items():
+            _restore_file(path, snapshot)
         raise
 
     state["active"] = name
