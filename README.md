@@ -1,5 +1,9 @@
 # agy-cli-manager
 
+> [!IMPORTANT]
+> **agy-cli-manager has merged into [Z AI Hub (zss-ai-hub)](https://github.com/zcop/zss-ai-hub).**
+> Follow development and get the latest releases there.
+
 Manage multiple Antigravity CLI (`agy`) accounts from one terminal.
 Keep one account active, see how much quota each profile has left, and switch
 manually or let a quota policy choose a standby.
